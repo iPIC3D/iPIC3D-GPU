@@ -1,18 +1,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <random>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
 
-#include "BuildInfo.h"
 #include "Collective.h"
 #include "Grid3DCU.h"
 #include "MPIdata.h"
@@ -20,6 +17,7 @@
 #include "VCtopology3D.h"
 #include "iPic3D.h"
 #include "outputPrepare.h"
+#include "rankRecords.h"
 #include "threadPool.hpp"
 
 #include "GMM/cudaGMM.cuh"
@@ -109,41 +107,6 @@ void warnKeptAside(int kept, const std::string& folder, int firstCycle,
                  total, folder.c_str(), why, firstCycle);
 }
 
-/** The JSON members of the records files of a rank on its place in the MPI
- *  topology and on the build that wrote them (describeRecords). */
-std::string rankDescription(int rank, const VCtopology3D* vct) {
-  std::ostringstream out;
-  out << "  \"subdomain_rank\": " << rank << ",\n"
-      << "  \"cartesian_rank\": " << vct->getCartesian_rank() << ",\n"
-      << "  \"cartesian_coords\": [" << vct->getCoordinates(0) << ","
-      << vct->getCoordinates(1) << "," << vct->getCoordinates(2) << "],\n"
-      << "  \"topology\": [" << vct->getXLEN() << "," << vct->getYLEN() << ","
-      << vct->getZLEN() << "],\n"
-      << "  \"periodic\": [" << vct->getPERIODICX() << ","
-      << vct->getPERIODICY() << "," << vct->getPERIODICZ() << "],\n"
-      << "  \"ipic3d_version\": \"" << iPic3D::build::version() << "\",\n"
-      << "  \"ipic3d_build\": \"" << iPic3D::build::signature() << "\",\n";
-  return out.str();
-}
-
-/** The decomposition "XLEN YLEN ZLEN" of the records file described by the
- *  JSON at path, its "topology" (rankDescription); "" without one. */
-std::string writtenDecomposition(const std::string& path) {
-  const std::string key = "\"topology\": [";
-  std::ifstream in(path);
-  for (std::string line; std::getline(in, line);) {
-    const size_t at = line.find(key);
-    if (at == std::string::npos)
-      continue;
-    const size_t first = at + key.size();
-    std::string decomposition =
-        line.substr(first, line.find(']', first) - first);
-    std::replace(decomposition.begin(), decomposition.end(), ',', ' ');
-    return decomposition;
-  }
-  return "";
-}
-
 /** Per analysis folder, given by the description of the records of rank 0 in
  *  it, whether its records come from another decomposition (a remapped
  *  restart), whose records of each rank cannot continue: rank 0 reads the
@@ -151,9 +114,7 @@ std::string writtenDecomposition(const std::string& path) {
 std::vector<int>
 decompositionChanged(const std::vector<std::string>& descriptions,
                      VirtualTopology3D* vct, int firstCycle) {
-  const std::string current = std::to_string(vct->getXLEN()) + " " +
-                              std::to_string(vct->getYLEN()) + " " +
-                              std::to_string(vct->getZLEN());
+  const std::string current = currentDecomposition(vct);
   std::vector<int> differs(descriptions.size(), 0);
   if (MPIdata::get_rank() == 0) {
     std::string others; // the descriptions that differ: their decomposition

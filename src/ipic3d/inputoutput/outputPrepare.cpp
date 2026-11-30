@@ -6,7 +6,6 @@
 #include <fstream>
 #include <iterator>
 #include <regex>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -37,6 +36,22 @@ void checkOutputFolder(const std::string& relativePath) {
 
 void ensureOutputFolder(const std::string& relativePath) {
   outputFolder(relativePath);
+}
+
+std::string readTextFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+}
+
+void replaceTextFile(const std::string& path, const std::string& text) {
+  const std::string temporary = path + ".tmp";
+  std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+  out << text;
+  out.close();
+  if (!out)
+    throw std::runtime_error("cannot write " + temporary);
+  fs::rename(temporary, path);
 }
 
 bool keepAside(const std::vector<std::string>& paths, int cycle) {
@@ -88,18 +103,30 @@ filesByRank(const std::string& folder, const std::string& pattern) {
   return files;
 }
 
+std::vector<std::string> recordsStemsIn(const std::string& folder,
+                                        const std::string& stemPattern) {
+  std::vector<std::string> stems;
+  // sorted: the .bin and the .json of a stem follow each other
+  for (const auto& [number, path] :
+       filesByRank(folder, stemPattern + "\\.(json|bin)")) {
+    const std::string stem = fs::path(path).replace_extension().string();
+    if (stems.empty() || stems.back() != stem)
+      stems.push_back(stem);
+  }
+  return stems;
+}
+
+int keepAsideRecords(const std::vector<std::string>& stems, int cycle) {
+  int kept = 0;
+  for (const std::string& stem : stems)
+    kept += keepAside({stem + ".json", stem + ".bin"}, cycle);
+  return kept;
+}
+
 int keepAsideRecords(const std::string& folder, const std::string& name,
                      int cycle) {
-  std::set<int> ranks; // a rank's .json and .bin together
-  for (const auto& [rank, path] :
-       filesByRank(folder, "subDomain([0-9]{1,9})_" + name + "\\.(json|bin)"))
-    ranks.insert(rank);
-  int kept = 0;
-  for (const int rank : ranks) {
-    const std::string stem = recordsStem(folder, name, rank);
-    kept += keepAside({stem + ".json", stem + ".bin"}, cycle);
-  }
-  return kept;
+  return keepAsideRecords(
+      recordsStemsIn(folder, "subDomain([0-9]{1,9})_" + name), cycle);
 }
 
 bool RecordFile::open(const std::string& stem, const std::string& json,
@@ -109,9 +136,7 @@ bool RecordFile::open(const std::string& stem, const std::string& json,
   const std::string jsonPath = stem + ".json";
   bool keptAside = false;
   if (isRestart && fs::exists(binPath)) {
-    std::ifstream in(jsonPath);
-    const std::string old((std::istreambuf_iterator<char>(in)),
-                          std::istreambuf_iterator<char>());
+    const std::string old = readTextFile(jsonPath);
     // the records need the layout and the same format (the "endian" and
     // "record_" lines of describeRecords)
     std::vector<std::string> needed = layout;
@@ -134,14 +159,8 @@ bool RecordFile::open(const std::string& stem, const std::string& json,
     if (!create)
       throw std::runtime_error("RecordFile: cannot create " + binPath);
   }
-  // the description replaced at once: never a partial one beside records
-  const std::string temporary = jsonPath + ".tmp";
-  std::ofstream out(temporary, std::ios::trunc);
-  out << json;
-  out.close();
-  if (!out)
-    throw std::runtime_error("RecordFile: cannot write " + temporary);
-  fs::rename(temporary, jsonPath);
+  // never a partial description beside records
+  replaceTextFile(jsonPath, json);
   return keptAside;
 }
 

@@ -8,6 +8,10 @@
 #include <sstream>
 #include <string>
 
+/** The factor of the charge densities (rho) in the field output and in the
+ *  probes: they are written times 4 pi, with these digits of pi. */
+inline constexpr double kOutputDensityScale = 4 * 3.1415926535897;
+
 /**
  * @brief Parsed FieldOutputTag / MomentsOutputTag: the tokens are split on
  * '+', trimmed and matched exactly; unknown tokens are warned about and

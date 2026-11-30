@@ -21,6 +21,12 @@ inline constexpr std::size_t kRecordAlignment = 8;
  *  (ensureOutputFolder); an error if it is not a folder. */
 void checkOutputFolder(const std::string& relativePath);
 void ensureOutputFolder(const std::string& relativePath);
+/** The content of a text file; "" if it cannot be read. */
+std::string readTextFile(const std::string& path);
+/** Write text as the file at path, replaced at once (written beside it, then
+ *  renamed): a run that ends here leaves the old file or the new one, never
+ *  a part of it. Throws runtime_error if it cannot be written. */
+void replaceTextFile(const std::string& path, const std::string& text);
 /** Rename the files that exist to <stem>_before_cycle<cycle><extension>,
  *  or with _2, _3, ... after the cycle when a file of that name exists, the
  *  same suffix for all (a JSON and its binary): records that a restart does
@@ -36,9 +42,17 @@ filesByRank(const std::string& folder, const std::string& pattern);
  *  .bin): <folder>/subDomain<rank>_<name>. */
 std::string recordsStem(const std::string& folder, const std::string& name,
                         int rank);
-/** Keep aside (keepAside) the records files (recordsStem: .json and .bin)
- *  of every rank that has one of them in folder. @return the ranks that
- *  had. */
+/** The records files (.json or .bin) in folder whose names without the
+ *  extension match stemPattern, a regular expression whose first group is a
+ *  number (filesByRank): their paths without the extension, by number, each
+ *  once. */
+std::vector<std::string> recordsStemsIn(const std::string& folder,
+                                        const std::string& stemPattern);
+/** Keep aside (keepAside) the .json and the .bin of each of the records
+ *  files stems (paths without the extension). @return how many had one. */
+int keepAsideRecords(const std::vector<std::string>& stems, int cycle);
+/** The same for the records files of every rank in folder (recordsStem).
+ *  @return the ranks that had one. */
 int keepAsideRecords(const std::string& folder, const std::string& name,
                      int cycle);
 

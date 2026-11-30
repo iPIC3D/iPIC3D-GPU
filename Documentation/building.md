@@ -79,5 +79,5 @@ The field solver, the mover and the moments run on the GPU. OpenMP parallelises 
 | Level | Effect |
 |---|---|
 | `0` | Normal build |
-| `1` | No disk output and no output copies to the host. Data analysis and heat flux still compute. The [stage timers](profiling.md#stage-timers) are on, whatever `TIME_TASKS` says |
+| `1` | No disk output, no [probes](output.md#probes) and no output copies to the host. Data analysis and heat flux still compute. The [stage timers](profiling.md#stage-timers) are on, whatever `TIME_TASKS` says |
 | `2` | Level 1, and no data analysis, macrocell spectra or heat-flux calculation. Of the [profiler](profiling.md#profiler) only the stage timers remain: `PROFILING` and `CRAYPAT` are ignored, with a warning |

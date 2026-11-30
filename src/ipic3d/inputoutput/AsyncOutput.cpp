@@ -18,6 +18,12 @@ namespace {
 /** Niceness of a writer thread: it yields to the main thread, the mover
  *  launchers and the analysis, which the cycle waits for. */
 constexpr int kWriterNiceness = 10;
+/** The name of the writer thread of each OutputLane in the tracing tools. */
+constexpr const char* kLaneNames[] = {"iPIC3D output", "iPIC3D output",
+                                      "iPIC3D probes"};
+static_assert(sizeof(kLaneNames) / sizeof(kLaneNames[0]) ==
+                  (size_t)OutputLane::Count,
+              "a name per lane");
 
 double secondsSince(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
@@ -55,7 +61,7 @@ void AsyncOutput::submit(OutputLane lane, std::unique_ptr<OutputJob> job,
   }
   std::unique_ptr<ThreadPool>& thread = lanes_[(size_t)lane];
   if (!thread) {
-    thread = std::make_unique<ThreadPool>(1, "iPIC3D output");
+    thread = std::make_unique<ThreadPool>(1, kLaneNames[(size_t)lane]);
     // a failure leaves the default priority
     thread->enqueue([] {
       setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), kWriterNiceness);
@@ -84,6 +90,16 @@ void AsyncOutput::waitForReaders(HostBuffers buffers) {
   for (const Pending& entry : pending_)
     if (entry.reads & buffers)
       await(entry);
+}
+
+bool AsyncOutput::hasReaders(HostBuffers buffers) const {
+  for (const Pending& entry : pending_) {
+    const std::future_status status =
+        entry.written.wait_for(std::chrono::seconds(0));
+    if ((entry.reads & buffers) && status != std::future_status::ready)
+      return true;
+  }
+  return false;
 }
 
 void AsyncOutput::waitLane(OutputLane lane) {

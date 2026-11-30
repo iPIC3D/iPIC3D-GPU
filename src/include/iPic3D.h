@@ -58,9 +58,11 @@ using std::string;
 
 #include <fstream>
 #include <future>
+#include <memory>
 #include <vector>
 
 class IOManager;     // modular I/O manager (see IOManager.h)
+class Probes;        // samples at fixed points (see Probes.h)
 struct ParticleSums; // energy-diagnostics sums (particleSums.cuh)
 
 namespace iPic3D {
@@ -215,7 +217,6 @@ public:
    * @param cycle Current simulation cycle.
    */
   void WriteVelocityDistribution(int cycle);
-  void WriteVirtualSatelliteTraces();
   /**
    * @brief Schedule heat-flux tensor computation for an output cycle.
    *
@@ -240,6 +241,22 @@ public:
    * @param cycle Current simulation cycle.
    */
   void WriteOutput(int cycle);
+
+  // ======= Probes (Probes.h) =======
+  // Three steps of a cycle; they do nothing at a cycle without a sample.
+  /** @brief Queue the sample of a cycle on the GPU: after CalculateField
+   * (E^n as corrected, with B^n and the moments at n) and before the movers. */
+  void SampleProbes(int cycle);
+  /** @brief Wait for the GPU part of the sample: before
+   * MoverAwaitAndPclExchange, which overwrites the moments. The values go to
+   * the files, or the sums to the ranks that own the probes. */
+  void SyncProbes(int cycle);
+  /** @brief Only where boxes lie on several ranks: receive the sums of the
+   * other ranks. After the particle exchange, whose global reductions follow
+   * the SyncProbes of every rank, so that no rank waits here for another to
+   * start its sends. */
+  void CollectProbes(int cycle);
+
   void Finalize();
 
   int FirstCycle() { return (first_cycle); }
@@ -294,6 +311,8 @@ private:
   /** @brief Wait on the host for the copies and sums of the last
    * outputCopyAsync (eventOutputCopy). */
   void awaitOutputCopy();
+  /** Creates the probes (ProbesOutputCycle), after initCUDA. */
+  void initProbes();
   /** Selects the GPU of this rank (cudaDeviceOnNode), before the first
    *  page-locked host allocation; nonzero when a rank of the run cannot be
    *  mapped to a device. */
@@ -340,7 +359,8 @@ private:
                       // from the depopulation area
   std::ofstream pclNumCSV;
 
-  IOManager* ioManager; // modular I/O manager (owns backends)
+  IOManager* ioManager;            // modular I/O manager (owns backends)
+  std::unique_ptr<Probes> probes_; // null without probes
 
   RestartParticleCellMetadata restartParticleCellMetadata_;
   // per species, page-locked: copied from the device
@@ -474,7 +494,6 @@ private:
   // bool verbose;
   string SaveDirName;
   string RestartDirName;
-  string cqsat;
   string cq;
   string ds;
   string num_proc_str;
@@ -485,7 +504,6 @@ private:
   int nstestpart;
   int nprocs;
   int myrank;
-  int nsat;
   int nDistributionBins;
   double Eenergy;
   double Benergy;

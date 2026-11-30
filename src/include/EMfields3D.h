@@ -871,9 +871,10 @@ public:
   [[noreturn]] void stopForSolverFailure(const std::string& reason) const;
 
   // ---- GPU Solver: accessor helpers ----
-  GPUFieldArray3& gpuEx() { return d_Ex; } // unit tests only
-  GPUFieldArray3& gpuEy() { return d_Ey; } // unit tests only
-  GPUFieldArray3& gpuEz() { return d_Ez; } // unit tests only
+  /** E^n until gpuCalculateB, which can swap its arrays (gpuAdvanceE). */
+  GPUFieldArray3& gpuEx() { return d_Ex; }
+  GPUFieldArray3& gpuEy() { return d_Ey; }
+  GPUFieldArray3& gpuEz() { return d_Ez; }
   /** The E the mover samples: E(n+theta), smoothed when smoothing is on. */
   GPUFieldArray3& gpuExForPcls() {
     return smoothingOn() ? d_ExthSmooth : d_Exth;
@@ -905,6 +906,12 @@ public:
   GPUFieldArray4& gpuJxs() { return d_Jxs; }
   GPUFieldArray4& gpuJys() { return d_Jys; }
   GPUFieldArray4& gpuJzs() { return d_Jzs; }
+  GPUFieldArray4& gpuPXXsn() { return d_pXXsn; }
+  GPUFieldArray4& gpuPXYsn() { return d_pXYsn; }
+  GPUFieldArray4& gpuPXZsn() { return d_pXZsn; }
+  GPUFieldArray4& gpuPYYsn() { return d_pYYsn; }
+  GPUFieldArray4& gpuPYZsn() { return d_pYZsn; }
+  GPUFieldArray4& gpuPZZsn() { return d_pZZsn; }
 
 public: // accessors
   const Collective& get_col() const { return _col; }

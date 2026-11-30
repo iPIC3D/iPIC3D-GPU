@@ -5,7 +5,8 @@
  *        one, and completed on the main thread in the order submitted, a
  *        written job behind an unwritten one included; a copy into host
  *        buffers kept waiting by the jobs that read them and by no other
- *        (waitForReaders), a lane's library by the jobs of that lane
+ *        (waitForReaders; hasReaders tells without waiting), a lane's
+ *        library by the jobs of that lane
  *        (waitLane); a finish() polled until done, and blocking in drain();
  *        the error of a writer thrown again with the name of its job; the
  *        synchronous mode; the destructor waiting for the writers. CPU only.
@@ -144,6 +145,11 @@ void testBackpressure() {
   output.waitForReaders(kFields);
   check(record.writtenNow() == std::vector<int>({1}),
         "a copy waits for the jobs that read its buffers, not for the others");
+  check(output.hasReaders(kParticles) &&
+            output.hasReaders(kParticles | kFields) &&
+            !output.hasReaders(kFields) && !record.hasWritten(0),
+        "buffers have readers until their jobs have written, asked without "
+        "waiting");
   output.waitLane(OutputLane::Adios2);
   output.poll();
   check(record.finished.empty(),
@@ -151,7 +157,8 @@ void testBackpressure() {
         "earlier");
   std::thread opener = openLater(gate);
   output.waitForReaders(kParticles);
-  check(record.hasWritten(0), "the copy goes on once its readers have written");
+  check(record.hasWritten(0) && !output.hasReaders(kParticles),
+        "the copy goes on once its readers have written");
   opener.join();
   output.poll();
   check(record.finished == std::vector<int>({0, 1}),

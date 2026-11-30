@@ -14,7 +14,7 @@ iPIC3D-GPU is an implicit particle-in-cell code. The field solver, particle move
 | `src/ipic3d/cudaKernel/` | GPU kernels: mover, moments, sort, injection, planet, particle control, Krylov BLAS, stencils, halo exchange, cleaning |
 | `src/ipic3d/particles/` | `ParticleSoAHost` (host particle arrays, loaders), `ParticleCommInjection` (MPI exchange, injection), `ExosphereIonization` |
 | `src/ipic3d/dataAnalysis/` | Velocity histograms, GMM pipeline, macrocell spectra |
-| `src/ipic3d/inputoutput/` | `IOManager`, writers, `AsyncOutput` (deferred output), restart reader and slots |
+| `src/ipic3d/inputoutput/` | `IOManager`, writers, `AsyncOutput` (deferred output), restart reader and slots, [`Probes`](#probes) |
 | `src/ipic3d/communication/`, `grids/` | Cartesian MPI topology and grid |
 | `src/ipic3d/solvers/`, `mathlib/`, `bc/` | Host solvers, math library and field boundary routines, mostly unused by the GPU time loop |
 | `src/ipic3d/utility/`, `performances/`, `ConfigFile/`, `PSKOutput3D/` | MPI wrapper and helpers, timing and [profiler](profiling.md), input parser, HDF5 adaptor |
@@ -24,7 +24,7 @@ iPIC3D-GPU is an implicit particle-in-cell code. The field solver, particle move
 
 ## Grid and data placement
 
-Each rank holds a box of the grid with one ghost layer per side.
+Each rank holds a box of the grid with one ghost layer per side. `RankSplit` defines its cells along each axis ([ranks](running.md#ranks-threads-and-gpus)): the grid, the checks of the input and the probes all take them from it.
 
 | Quantity | Location |
 |---|---|
@@ -45,23 +45,52 @@ Before the loop, `Init` reads the input, builds the topology, selects the GPU, i
 | 3 | `ScheduleHeatFlux` | Heat-flux kernels, if an output needs them |
 | 4 | `DA.startAnalysis` | Analysis thread, on a low-priority GPU stream |
 | 5 | `CalculateField` | ∇·E correction, Maxwell source, Krylov solve for E(n+θ), smoothing, boundary layers |
-| 6 | `DA.waitForAnalysis` | The mover changes the particles the analysis reads |
-| 7 | `ParticlesMoverMomentAsync` | Merge if due; per species, split if due, launch the mover and, except on sorting cycles, the moments |
-| 8 | `WriteOutput` | Field copies, then host output, while the GPU mover runs |
-| 9 | `MoverAwaitAndPclExchange` | Planet, injection, MPI exchange, exosphere, sort, remaining moments |
-| 10 | `CalculateB` | Faraday's law, open-face layers, ∇·B cleaning, interpolation to nodes, E(n) → E(n+1) |
-| 11 | `MomentsAwait` | Merge scheduling, ghost moment exchange, planet charge, outflow layer, species sums, hat moments |
-| 12 | `outputCopyAsync` | Particle copies and particle sums for the next cycle's output |
+| 6 | `SampleProbes` | Launch the sums of the [probes](#probes) |
+| 7 | `DA.waitForAnalysis` | The mover changes the particles the analysis reads |
+| 8 | `ParticlesMoverMomentAsync` | Merge if due; per species, split if due, launch the mover and, except on sorting cycles, the moments |
+| 9 | `WriteOutput` | Field copies, then host output, while the GPU mover runs |
+| 10 | `SyncProbes` | Wait for the sums of the probes; their values go to the writer, or the messages start |
+| 11 | `MoverAwaitAndPclExchange` | Planet, injection, MPI exchange, exosphere, sort, remaining moments |
+| 12 | `CalculateB` | Faraday's law, open-face layers, ∇·B cleaning, interpolation to nodes, E(n) → E(n+1) |
+| 13 | `MomentsAwait` | Merge scheduling, ghost moment exchange, planet charge, outflow layer, species sums, hat moments |
+| 14 | `CollectProbes` | Sums of the probes from the other ranks, only where boxes cross subdomains |
+| 15 | `outputCopyAsync` | Particle copies and particle sums for the next cycle's output |
 
-E(n) stays in its array through steps 5 to 9, so the output of cycle n holds E, B and particles at the same time level. The equations are in [Field solver](field-solver.md).
+The probe steps run only on their cycles. E(n) stays in its array through steps 5 to 11, so the output of cycle n holds E, B and particles at the same time level. The equations are in [Field solver](field-solver.md).
 
 ## GPU execution
 
 - Each species has its own streams, so species advance concurrently. A thread pool launches them.
 - Stream priorities: halo exchange ≥ field solver > particle streams ≥ diagnostics (analysis and heat flux). The levels depend on the device's priority range. The halo stream exists only with `HaloOverlap = 1`.
-- Separate streams hold planet processing and output copies. Events order them against the solver and the mover.
+- Separate streams hold planet processing, output copies and the probes (at the priority of the field solver). Events order them against the solver and the mover.
 - Halo exchanges pack up to 26 neighbours into one MPI round. `HaloOverlap` [overlaps them](field-solver.md#overlapped-halo-exchange) with computation.
 - Kernels take the grid (`grid3DCUDA`) and, per species, the mover and injection parameters (`moverParameter`, `injectionParameter`) by value, built once at initialization: a warp reads a kernel parameter once for all its threads (`KERNEL_CONSTANT` in `src/include/CUDA/cudaTypeDef.cuh`). Kernel parameters are read-only, so the counters the movers update atomically (`MoverCounters`) live in device memory.
+
+## Probes
+
+[`Probes`](output.md#probes) does not depend on the case, the solver or the species: it knows a value as a column (name and scale) and as node arrays on the GPU. `c_Solver` gives both: the columns once, and the arrays before each sample, since the solver can swap them. Its two tables in `iPIC3Dlib.cu` (`PROBED_FIELDS`, `PROBED_MOMENTS`) list E, B and the moments; a new value is one line there.
+
+A sample is three calls of the time loop:
+
+| Call | On the GPU and the host | With boxes on several ranks |
+|---|---|---|
+| `SampleProbes` | Sets the arrays, queues the sums of this rank and their copy to the host | Posts the receives |
+| `SyncProbes` | Waits for the copy; adds the sums and hands the values to the writer | Starts the sends instead |
+| `CollectProbes` | Nothing | Waits for the sums of the other ranks, adds them and hands the values to the writer |
+
+| Class or file | Role |
+|---|---|
+| `Probes` | The three steps above, on each rank |
+| `ProbePlan` | Cells, weights, boxes and ranks of the probes, with integers from the input alone (`RankSplit`): every rank computes the same plan without communication |
+| `probeKernel` | GPU sums: one thread per value for CIC, one block per value and part of a box for averages |
+| `ProbeExchange` | Persistent messages of the sums, on a communicator of its own. Exists only if the box of some probe lies on several ranks, never without averaging |
+| `ProbeWriter` | Two buffers and a writer thread, which appends the samples of each probe of the rank to the file of that probe. The thread is that of an `AsyncOutput` of its own: that of the outputs completes its jobs in order, so the samples would wait behind a checkpoint |
+
+- **E.** With θ = 1 the solver swaps the arrays of E, at each step, with those of the E the mover reads (smoothed if smoothing is on): E(n) is in the same arrays every second cycle only, so `SampleProbes` sets them at each sample. They always read E(n), never the E of the mover.
+- **When.** `SampleProbes` runs after `CalculateField`, whose ∇·E correction changes E(n). `SyncProbes` waits on the host before the particle exchange, whose species streams overwrite the moments.
+- **No ghost nodes.** A rank sums only its own cells, and each cell counts as the mean of its corners, so the sums of the ranks add up and no node is counted twice.
+- **No added synchronisation.** The receives are posted in `SampleProbes` and the sends start in `SyncProbes`. Every rank has started its sends when the particle exchange, which reduces over all ranks, ends: `CollectProbes` waits only for messages in flight.
+- **Startup check.** With the messages of the samples, the ranks first send the probe of each sum, since the messages do not name it: the run stops if an owner would take it for another one, also when both have the same box. Then they send the number of cells of their parts and the sums of the cell indices: the run stops if those of a box do not add up to it. Either error names the probe.
 
 ## Memory
 

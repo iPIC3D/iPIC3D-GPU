@@ -36,8 +36,11 @@
 #include "DataAnalysisInput.h"
 #include "Grid3DCU.h"
 #include "OutputTagConfig.h"
+#include "ProbePlan.h"
+#include "ProbesInput.h"
 #include "VCtopology3D.h"
 #include "aligned_vector.h"
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -72,6 +75,12 @@ private:
   /** Reads and checks the data-analysis options (after ns, qom, the cells
    *  and XLEN, YLEN, ZLEN). */
   void readDataAnalysisInput(const ConfigFile& config);
+  /** Reads and checks the probe options (after Lx, Ly, Lz, the cells and
+   *  XLEN, YLEN, ZLEN; before dx, dy, dz are set). */
+  void readProbesInput(const ConfigFile& config);
+  /** The probes of the run (Print): what they sample, and a warning of those
+   *  that give the same values. */
+  void printProbes() const;
 
 public:
   static const char* get_name_of_enum(int in);
@@ -151,6 +160,12 @@ public:
 
   /*! Data-analysis options (histograms, GMM, macrocell spectra) */
   const DataAnalysisInput& getDataAnalysis() const { return dataAnalysis_; }
+  /*! Probe options (Probes.h) */
+  const ProbesInput& getProbes() const { return probes_; }
+  /*! The grid of the probes on the rank at coords in the decomposition */
+  ProbeGrid getProbeGrid(const std::array<int, 3>& coords) const {
+    return {{nxc, nyc, nzc}, {XLEN, YLEN, ZLEN}, coords, {Lx, Ly, Lz}};
+  }
   bool getPERIODICX() const { return (PERIODICX); }
   bool getPERIODICY() const { return (PERIODICY); }
   bool getPERIODICZ() const { return (PERIODICZ); }
@@ -414,6 +429,8 @@ private:
   int ncycles;
   /*! data-analysis options */
   DataAnalysisInput dataAnalysis_;
+  /*! probe options */
+  ProbesInput probes_;
   /*! physical space dimensions */
   int dim;
   /*! simulation box length - X direction */

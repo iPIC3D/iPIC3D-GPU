@@ -75,6 +75,14 @@ static void runCycle(c_Solver& KCode, Analysis& DA, Timing& timing, int i) {
   timing.stage(Region::FieldSolveE);
   KCode.CalculateField(i);
 
+#if IPIC3D_COMPILE_DISK_OUTPUT
+  // The probes sample E^n, B^n and the moments at n, as the field output
+  // does: after the div(E) correction of CalculateField and before the
+  // particle exchange, which overwrites the moments (SyncProbes)
+  timing.stage(Region::ProbeSample);
+  KCode.SampleProbes(i);
+#endif
+
 #if IPIC3D_COMPILE_DIAGNOSTIC_CALCULATIONS
   timing.stage(Region::AnalysisWait);
   DA.waitForAnalysis();
@@ -89,6 +97,8 @@ static void runCycle(c_Solver& KCode, Analysis& DA, Timing& timing, int i) {
   // Use otherwise-idle CPU time for output while the GPU mover runs.
   timing.stage(Region::Output);
   KCode.WriteOutput(i);
+  timing.stage(Region::ProbeSync);
+  KCode.SyncProbes(i);
 #endif
 
   timing.stage(Region::ParticleExchange);
@@ -101,6 +111,8 @@ static void runCycle(c_Solver& KCode, Analysis& DA, Timing& timing, int i) {
   KCode.MomentsAwait(i);
 
 #if IPIC3D_COMPILE_DISK_OUTPUT
+  timing.stage(Region::ProbeCollect);
+  KCode.CollectProbes(i);
   // There is no future cycle after the final loop iteration.  Avoid
   // predicting and copying output for a cycle that will never be written.
   if (i + 1 < KCode.LastCycle()) {

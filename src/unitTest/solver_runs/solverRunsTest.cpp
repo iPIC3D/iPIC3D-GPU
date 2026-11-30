@@ -17,7 +17,11 @@
  *   magnetosphere   a planet, open faces, injection and the exosphere, on the
  *                   other particle and restart backend; a restart in place.
  *   field writers   each field backend of the build writes its files.
- *   cases           every initial condition runs and stays finite.
+ *   cases           every initial condition runs and stays finite, and a
+ *                   probe has the values of the field output, all of them, at
+ *                   every cycle.
+ *   probes          the same with the other ways the solver advances E: no
+ *                   smoothing, an odd number of its passes, theta below 1.
  *   test particles  the test species of a deck are written.
  *
  * Usage: solverRunsTest <iPIC3D> <launch.sh> <share/inputfiles> <HDF5 0|1>
@@ -25,14 +29,20 @@
  * The runs are in ./solver_runs_work, removed when every check passes.
  */
 
+#include "probeReference.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -62,6 +72,17 @@ constexpr double kMaxDecompositionDifference = 1e-5;
 /** Bulk over kinetic energy of a cold plasma, minus 1: the digits of the
  *  diagnostics file. */
 constexpr double kMaxDepositDifference = 1e-5;
+/** A probe against the field output, a few units of its float32, and
+ *  against a run without a restart, relative to the largest value. */
+constexpr double kMaxProbeDifference = 2e-7;
+constexpr double kMaxProbeRestartDifference = 1e-6;
+/** The place of the probe along each axis, in the box: in x and y, the
+ *  corner of the subdomains of 2 x 2 ranks. */
+constexpr std::array<double, 3> kProbePlace = {0.5, 0.5, 0.37};
+/** The bytes of the header of a probe record, and of its cycle in it. */
+constexpr size_t kProbeHeaderBytes = 32, kProbeCycleOffset = 4;
+/** The columns of the probes: of the fields, and of each species. */
+constexpr int kProbeFieldColumns = 6, kProbeSpeciesColumns = 10;
 /** Lines of a failed run's log that are printed. */
 constexpr size_t kLogTail = 25;
 
@@ -226,6 +247,154 @@ bool holdsFile(const fs::path& dir, const std::string& text) {
   return false;
 }
 
+/** The value of a key in the text of a deck, without its comment. */
+std::string deckValue(const std::string& text, const std::string& key) {
+  std::istringstream in(text);
+  std::string found;
+  for (std::string line; std::getline(in, line);) {
+    std::istringstream words(line.substr(0, line.find('#')));
+    std::string name, equals, value;
+    if (words >> name >> equals && name == key && equals == "=" &&
+        words >> value)
+      found = value;
+  }
+  return found;
+}
+
+/** The size of the box of a deck. */
+std::array<double, 3> boxOf(const std::string& text) {
+  return {std::stod(deckValue(text, "Lx")), std::stod(deckValue(text, "Ly")),
+          std::stod(deckValue(text, "Lz"))};
+}
+
+/** A probe at kProbePlace, sampled at every cycle. */
+Keys probeKeys(const std::string& text, const std::string& halfWidths) {
+  std::ostringstream at;
+  at.precision(17);
+  for (int a = 0; a < 3; a++)
+    at << kProbePlace[a] * boxOf(text)[a] << " ";
+  return {{"ProbesOutputCycle", "1"},
+          {"ProbesNumber", "1"},
+          {"ProbesPositions", at.str()},
+          {"ProbesAverageCells", halfWidths}};
+}
+
+/** The samples of the one probe of a run: cycle and values. */
+using ProbeSamples = std::vector<std::pair<int, std::vector<double>>>;
+
+ProbeSamples readProbe(const fs::path& dir, int values) {
+  ProbeSamples samples;
+  std::ifstream in(dir / "data" / "probes" / "probe0.bin", std::ios::binary);
+  std::vector<double> data(values);
+  for (char header[kProbeHeaderBytes]; in.read(header, sizeof(header));) {
+    std::int32_t cycle;
+    std::memcpy(&cycle, header + kProbeCycleOffset, sizeof(cycle));
+    if (in.read(reinterpret_cast<char*>(data.data()),
+                data.size() * sizeof(double)))
+      samples.push_back({cycle, data});
+  }
+  return samples;
+}
+
+/** Whether the samples are those of the cycles [0, end), once and in order. */
+bool holdsCycles(const ProbeSamples& samples, int end) {
+  bool ok = (int)samples.size() == end;
+  for (int cycle = 0; ok && cycle < end; cycle++)
+    ok = samples[cycle].first == cycle;
+  return ok;
+}
+
+/** A field of a legacy binary VTK file: components values per node, x
+ *  fastest, big-endian float32. */
+struct VtkField {
+  int nodes[3] = {0, 0, 0}, components = 1;
+  std::string bytes; // of the values
+  double at(int i, int j, int k, int component) const {
+    const size_t node = ((size_t)k * nodes[1] + j) * nodes[0] + i;
+    const char* big = bytes.data() + 4 * (node * components + component);
+    const char little[4] = {big[3], big[2], big[1], big[0]};
+    float value;
+    std::memcpy(&value, little, sizeof(value));
+    return value;
+  }
+};
+
+VtkField readVtk(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  const std::string file((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  VtkField field;
+  // the header of the build before the data holds binary strings: the last
+  // of each keyword starts the data
+  size_t data = file.rfind("\nVECTORS");
+  if (data != std::string::npos)
+    field.components = 3;
+  else
+    data = file.rfind("\nLOOKUP_TABLE");
+  const size_t size = file.find("DIMENSIONS");
+  if (data == std::string::npos || size == std::string::npos)
+    throw std::runtime_error("not a VTK field: " + path.string());
+  std::istringstream dimensions(file.substr(size + 10, 100));
+  dimensions >> field.nodes[0] >> field.nodes[1] >> field.nodes[2];
+  field.bytes = file.substr(file.find('\n', data + 1) + 1);
+  if (field.bytes.size() < (size_t)4 * field.nodes[0] * field.nodes[1] *
+                               field.nodes[2] * field.components)
+    throw std::runtime_error("a VTK field cut short: " + path.string());
+  return field;
+}
+
+/** The largest difference at a cycle between the values of the probe and
+ *  those of its definition in the field output, over the largest value of
+ *  each field; the column in name. */
+double probeDifference(const fs::path& dir, const std::string& text,
+                       const std::array<int, 3>& halfWidth, int cycle,
+                       const std::vector<double>& values, std::string& name) {
+  const std::string prefix = deckValue(text, "SimulationName") + "_";
+  const std::string suffix = "_" + std::to_string(cycle) + ".vtk";
+  const std::array<double, 3> box = boxOf(text);
+  // the files and components of the columns
+  std::vector<std::pair<std::string, int>> columns;
+  for (const char* vector : {"E", "B"})
+    for (int c = 0; c < 3; c++)
+      columns.push_back({vector, c});
+  for (int s = 0; s < std::stoi(deckValue(text, "ns")); s++) {
+    const std::string species = std::to_string(s);
+    columns.push_back({"rho" + species, 0});
+    for (int c = 0; c < 3; c++)
+      columns.push_back({"J" + species, c});
+    for (const char* tensor : {"PXX", "PXY", "PXZ", "PYY", "PYZ", "PZZ"})
+      columns.push_back({tensor + species, 0});
+  }
+  if (columns.size() != values.size())
+    return HUGE_VAL;
+  double worst = 0;
+  for (size_t v = 0; v < columns.size(); v++) {
+    const auto& [quantity, component] = columns[v];
+    const VtkField field = readVtk(dir / "data" / (prefix + quantity + suffix));
+    const std::array<int, 3> cells = {field.nodes[0] - 1, field.nodes[1] - 1,
+                                      field.nodes[2] - 1};
+    const std::array<double, 3> x = {kProbePlace[0] * box[0],
+                                     kProbePlace[1] * box[1],
+                                     kProbePlace[2] * box[2]};
+    double largest = 0;
+    for (int i = 0; i <= cells[0]; i++)
+      for (int j = 0; j <= cells[1]; j++)
+        for (int k = 0; k <= cells[2]; k++)
+          largest = std::max(largest, std::fabs(field.at(i, j, k, component)));
+    const double reference = probeReference(
+        cells, box, halfWidth, x, [&, &c = component](int i, int j, int k) {
+          return field.at(i, j, k, c);
+        });
+    const double difference =
+        std::fabs(values[v] - reference) / (largest > 0 ? largest : 1);
+    if (!(difference <= worst)) { // also a NaN
+      worst = difference;
+      name = quantity + "[" + std::to_string(component) + "]";
+    }
+  }
+  return worst;
+}
+
 std::string sci(double value) {
   char text[32];
   std::snprintf(text, sizeof(text), "%.2e", value);
@@ -337,9 +506,12 @@ void testRestart(const Build& build) {
   if (store.empty())
     return;
   std::cout << "restart\n";
-  const Keys common = kQuiet + Keys{{"RestartWriteMethod", store},
-                                    {"RestartOutputCycle", "4"},
-                                    {"CallFinalize", "1"}};
+  const Keys common =
+      kQuiet +
+      probeKeys(deckText(build.decks / kGem2D, gemKeys(2, 2, 8)), "0") +
+      Keys{{"RestartWriteMethod", store},
+           {"RestartOutputCycle", "4"},
+           {"CallFinalize", "1"}};
   const fs::path whole = build.work / "restart_whole";
   const fs::path cut = build.work / "restart_cut";
   if (!runSolver(build, whole, kGem2D, gemKeys(2, 2, 8) + common, kRanks) ||
@@ -353,6 +525,21 @@ void testRestart(const Build& build) {
   const double magnetic = energyDifference(a, b, 4, {"Benergy"});
   check(magnetic < kMaxRestartBDifference,
         "B energy at the restart cycle, rebuilt from node B: " + sci(magnetic));
+  // the probes: node B, as it is in the checkpoint
+  const int values = kProbeFieldColumns + 4 * kProbeSpeciesColumns;
+  const ProbeSamples pa = readProbe(whole, values), pb = readProbe(cut, values);
+  const bool cycles = holdsCycles(pa, 8) && holdsCycles(pb, 8);
+  check(cycles, "the restart continues the probes, each cycle once");
+  double probes = cycles ? 0 : HUGE_VAL;
+  for (int v = 0; cycles && v < values; v++) {
+    double largest = 0;
+    for (const auto& sample : pa)
+      largest = std::max(largest, std::fabs(sample.second[v]));
+    probes = std::max(probes, std::fabs(pa[4].second[v] - pb[4].second[v]) /
+                                  (largest > 0 ? largest : 1));
+  }
+  check(probes < kMaxProbeRestartDifference,
+        "the probes at the restart cycle: " + sci(probes));
 }
 
 void testDeposit(const Build& build) {
@@ -548,6 +735,51 @@ void testFieldWriters(const Build& build) {
   }
 }
 
+/**
+ * Runs the deck with a probe, interpolated or averaged, and compares all its
+ * values with the field output at every cycle. These are consecutive: the
+ * solver can swap E between two arrays at each step, so a wrong one would be
+ * the right one at every second cycle. Some cycles correct div(E), and the
+ * probe and the output then have the corrected E.
+ */
+void runWithProbe(const Build& build, const std::string& name,
+                  const std::string& deck, const Keys& setup, bool average) {
+  const fs::path dir = build.work / name;
+  const std::string text = deckText(build.decks / deck, setup);
+  const std::array<int, 3> halfWidth = {average ? 2 : 0, average ? 1 : 0, 0};
+  std::string widths;
+  for (const int width : halfWidth)
+    widths += std::to_string(width) + " ";
+  const Keys output = {{"FieldOutputCycle", "1"},
+                       {"FieldOutputTag", "B+E"},
+                       {"MomentsOutputTag", "rho+J+P"},
+                       {"PoissonCorrection", "yes"},
+                       {"PoissonCorrectionCycle", "2"}};
+  if (!runSolver(build, dir, deck, setup + output + probeKeys(text, widths),
+                 kRanks))
+    return;
+  check(readConserved(dir).finite(), name + ": diagnostics finite");
+  const int ns = std::stoi(deckValue(text, "ns"));
+  const int cycles = std::stoi(deckValue(text, "ncycles"));
+  const ProbeSamples samples =
+      readProbe(dir, kProbeFieldColumns + ns * kProbeSpeciesColumns);
+  double worst = holdsCycles(samples, cycles) ? 0 : HUGE_VAL;
+  std::string where = "no samples of the cycles";
+  for (int cycle = 0; worst < HUGE_VAL && cycle < cycles; cycle++) {
+    std::string column;
+    const double difference = probeDifference(dir, text, halfWidth, cycle,
+                                              samples[cycle].second, column);
+    if (!(difference < worst)) { // also a NaN
+      worst = difference;
+      where = column + " at cycle " + std::to_string(cycle);
+    }
+  }
+  check(worst < kMaxProbeDifference,
+        name + ": the probe, half-widths " + widths +
+            "has the values of the field output: " + sci(worst) + " (" + where +
+            ")");
+}
+
 void testCases(const Build& build) {
   std::cout << "cases\n";
   const Keys tiny2D = gemKeys(2, 2, 3) + kQuiet;
@@ -576,11 +808,31 @@ void testCases(const Build& build) {
                        {"XLEN", "2"},
                        {"YLEN", "2"},
                        {"ZLEN", "1"},
-                       {"ncycles", "3"}}}}};
+                       {"ncycles", "3"}}}},
+       {"Dipole", {"magnetosphere/testMagnetosphere3Dsmall.inp", tiny3D}}};
+  // CIC and averages in turn
+  bool average = false;
   for (const auto& [name, run] : runs) {
-    const fs::path dir = build.work / ("case_" + name);
-    if (runSolver(build, dir, run.first, run.second, kRanks))
-      check(readConserved(dir).finite(), name + ": diagnostics finite");
+    runWithProbe(build, "case_" + name, run.first, run.second, average);
+    average = !average;
+  }
+}
+
+/** The E that the probes read: with theta = 1 the solver swaps it at each step
+ *  with the E of the mover, the smoothed one if smoothing is on (as in the
+ *  decks of the cases, with an even number of passes) and else that of the
+ *  solve; below 1 it does not. */
+void testProbes(const Build& build) {
+  std::cout << "probes\n";
+  const std::vector<std::pair<std::string, Keys>> setups = {
+      {"probes_smoothing_off", {{"Smooth", "1.0"}}},
+      {"probes_odd_smoothing", {{"SmoothNiter", "5"}}},
+      {"probes_theta", {{"th", "0.5"}}}};
+  bool average = false;
+  for (const auto& [name, keys] : setups) {
+    runWithProbe(build, name, kGem2D, gemKeys(2, 2, 4) + kQuiet + keys,
+                 average);
+    average = !average;
   }
 }
 
@@ -623,6 +875,7 @@ int main(int argc, char** argv) {
     testMagnetosphere(build);
     testFieldWriters(build);
     testCases(build);
+    testProbes(build);
     testParticlesOfTestSpecies(build);
     if (failures == 0)
       fs::remove_all(build.work);

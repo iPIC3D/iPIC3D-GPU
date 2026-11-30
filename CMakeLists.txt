@@ -584,6 +584,8 @@ if(BUILD_UTESTS)
   add_subdirectory(src/unitTest/thread_errors)
   add_subdirectory(src/unitTest/analysis_records)
   add_subdirectory(src/unitTest/async_output)
+  add_subdirectory(src/unitTest/probes_host)
+  add_subdirectory(src/unitTest/probes)
   # the runs read the outputs, which the benchmark modes do not write
   if(BENCHMARK_MODE EQUAL 0)
     add_subdirectory(src/unitTest/solver_runs)

@@ -29,6 +29,7 @@
 #include "Parameters.h"
 #include "ParticleArrayConfig.h"
 #include "ParticleCommInjection.h"
+#include "Probes.h"
 #include "Profiler.h"
 #include "VCtopology3D.h"
 #include "debug.h"
@@ -36,6 +37,7 @@
 #include "ipicdefs.h"
 #include "mpi.h"
 #include "outputPrepare.h"
+#include "rankRecords.h"
 #include <iomanip>
 
 #include "GPUFieldPacking.cuh"
@@ -49,7 +51,9 @@
 #include <future>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -87,6 +91,46 @@ constexpr cudaMomentType HEAT_FLUX_RHO_FLOOR = 1.0e-30;
 // ParticlesOutputMaxPerCell (particleOutputSelect.cuh),
 // times species + 1: the species are chosen independently.
 constexpr std::uint64_t PARTICLE_SELECT_SALT = 0x9e3779b97f4a7c15ULL;
+
+// ======= What the probes sample =======
+// A field: its column and its node arrays on the GPU, the value being
+// main + background (null: none).
+struct ProbedField {
+  const char* name;
+  GPUFieldArray3& (EMfields3D::*main)();
+  GPUFieldArray3& (EMfields3D::*background)();
+};
+// A moment of every species: its columns <name>_<species>, the factor
+// between it and the one written, and its array.
+struct ProbedMoment {
+  const char* name;
+  double scale;
+  GPUFieldArray4& (EMfields3D::*array)();
+};
+// The columns in the order they are written: the fields, then the moments of
+// each species. B is the node B plus the external B (zero in the cases
+// without one); the density is written as in the field output. A new value
+// is a line here.
+constexpr ProbedField PROBED_FIELDS[] = {
+    {"Ex", &EMfields3D::gpuEx, nullptr},
+    {"Ey", &EMfields3D::gpuEy, nullptr},
+    {"Ez", &EMfields3D::gpuEz, nullptr},
+    {"Bx", &EMfields3D::gpuBxn, &EMfields3D::gpuBx_ext},
+    {"By", &EMfields3D::gpuByn, &EMfields3D::gpuBy_ext},
+    {"Bz", &EMfields3D::gpuBzn, &EMfields3D::gpuBz_ext},
+};
+constexpr ProbedMoment PROBED_MOMENTS[] = {
+    {"rho", kOutputDensityScale, &EMfields3D::gpuRhons},
+    {"Jx", 1.0, &EMfields3D::gpuJxs},
+    {"Jy", 1.0, &EMfields3D::gpuJys},
+    {"Jz", 1.0, &EMfields3D::gpuJzs},
+    {"PXX", 1.0, &EMfields3D::gpuPXXsn},
+    {"PXY", 1.0, &EMfields3D::gpuPXYsn},
+    {"PXZ", 1.0, &EMfields3D::gpuPXZsn},
+    {"PYY", 1.0, &EMfields3D::gpuPYYsn},
+    {"PYZ", 1.0, &EMfields3D::gpuPYZsn},
+    {"PZZ", 1.0, &EMfields3D::gpuPZZsn},
+};
 
 using namespace iPic3D;
 
@@ -133,6 +177,30 @@ static CaseType parseCaseType(const std::string& s) {
  *        keeps its own input. A failure is reported, not fatal.
  * @return The copy's path, or an empty string if nothing was copied.
  */
+/** The columns of the probes for ns species (PROBED_FIELDS, then
+ *  PROBED_MOMENTS of each species). */
+static std::vector<ProbeColumn> probeColumns(int ns) {
+  std::vector<ProbeColumn> columns;
+  for (const ProbedField& field : PROBED_FIELDS)
+    columns.push_back({field.name, 1.0});
+  for (int s = 0; s < ns; s++)
+    for (const ProbedMoment& moment : PROBED_MOMENTS)
+      columns.push_back(
+          {std::string(moment.name) + "_" + std::to_string(s), moment.scale});
+  return columns;
+}
+
+/** Their node arrays on the GPU as they are now, in the same order. */
+static void setProbeArrays(EMfields3D& fields, int ns, ProbeArrays* arrays) {
+  for (const ProbedField& field : PROBED_FIELDS)
+    *arrays++ = {(fields.*field.main)().devPtr(),
+                 field.background ? (fields.*field.background)().devPtr()
+                                  : nullptr};
+  for (int s = 0; s < ns; s++)
+    for (const ProbedMoment& moment : PROBED_MOMENTS)
+      *arrays++ = {(fields.*moment.array)().speciesPtr(s), nullptr};
+}
+
 static std::string copyInputToOutput(const std::string& input,
                                      const std::string& outputDir, bool restart,
                                      int firstCycle) {
@@ -231,6 +299,9 @@ c_Solver::c_Solver()
  * handles the remaining owning pointers managed by c_Solver.
  */
 c_Solver::~c_Solver() {
+  // before the fields they read, when Finalize() has not run
+  probes_.reset();
+
 #if defined(USE_CATALYST) && IPIC3D_COMPILE_DISK_OUTPUT
   Adaptor::Finalize();
 #endif
@@ -381,6 +452,26 @@ int c_Solver::Init(int argc, char** argv) {
     col->Print();
 #if IPIC3D_COMPILE_DISK_OUTPUT
     col->save(provenance);
+    // The folder of the probes, and the files of an earlier run in it: by
+    // rank 0 before the barrier below, so that they need no message
+    const ProbesInput& probes = col->getProbes();
+    const std::string probeFolder = probesFolder(SaveDirName);
+    if (probes.on()) {
+      const int aside =
+          prepareProbeFiles(probeFolder,
+                            describeProbes(probes, col->getProbeGrid({0, 0, 0}),
+                                           probeColumns(ns)),
+                            restart_status != 0, first_cycle);
+      if (aside > 0)
+        cerr << "[!] Warning: the files of " << aside << " probes in "
+             << probeFolder
+             << " are of other probes, half-widths or species than this "
+                "restart: they are kept as *_before_cycle"
+             << first_cycle << ".*" << endl;
+    } else if (restart_status != 0) {
+      // the samples that the restart would write again
+      cutProbeFiles(probeFolder, first_cycle);
+    }
 #else
     cout << "Benchmark mode " << BENCHMARK_MODE
          << ": disk output and output-related device-to-host copies are "
@@ -607,9 +698,64 @@ int c_Solver::Init(int argc, char** argv) {
     outputCopyAsync(first_cycle - 1);
     awaitOutputCopy();
   }
+  initProbes();
 #endif
 
   return 0;
+}
+
+void c_Solver::initProbes() {
+#if IPIC3D_COMPILE_DISK_OUTPUT
+  const ProbesInput& input = col->getProbes();
+  if (!input.on())
+    return;
+
+  const std::array<int, 3> coords = {
+      vct->getCoordinates(0), vct->getCoordinates(1), vct->getCoordinates(2)};
+  const ProbeGrid probeGrid = col->getProbeGrid(coords);
+  // the plan of the probes numbers the ranks and counts their nodes from
+  // the input, without the topology and the grid
+  const int nodes[3] = {grid->getNXN(), grid->getNYN(), grid->getNZN()};
+  const int offsets[3] = {grid->getCellOffsetX(), grid->getCellOffsetY(),
+                          grid->getCellOffsetZ()};
+  bool sameSplit = probeGrid.rank() == vct->getCartesian_rank();
+  for (int a = 0; a < 3; a++)
+    sameSplit = sameSplit && probeGrid.nodes(a) == nodes[a] &&
+                probeGrid.firstCell(a) == offsets[a];
+  if (!sameSplit)
+    throw std::logic_error("the probes and the grid split the domain into "
+                           "subdomains in another way");
+
+  std::ostringstream members;
+  members << rankDescription(myrank, vct) << "  \"qom\": [";
+  members.precision(std::numeric_limits<double>::max_digits10);
+  for (int s = 0; s < ns; s++)
+    members << (s > 0 ? ", " : "") << col->getQOM(s);
+  members << "],\n  \"dt\": " << col->getDt() << ",\n";
+  probes_ = std::make_unique<Probes>(
+      input, probeGrid, vct->getFieldComm(), probeColumns(ns),
+      ProbeOutput{probesFolder(SaveDirName), members.str(), restart_status != 0,
+                  col->getAsyncOutput(), first_cycle});
+#endif
+}
+
+void c_Solver::SampleProbes(int cycle) {
+  if (!probes_ || !probes_->due(cycle))
+    return;
+  // E^n is where the solver has it at this cycle: with theta = 1 it swaps
+  // its arrays with those of the E of the mover at each step (gpuAdvanceE)
+  setProbeArrays(*EMf, ns, probes_->arrays());
+  probes_->sample(cycle, cycle * col->getDt(), solverDoneEvent);
+}
+
+void c_Solver::SyncProbes(int cycle) {
+  if (probes_ && probes_->due(cycle))
+    probes_->sync();
+}
+
+void c_Solver::CollectProbes(int cycle) {
+  if (probes_ && probes_->due(cycle) && probes_->exchanges())
+    probes_->collect();
 }
 
 /**
@@ -2788,6 +2934,9 @@ void c_Solver::WriteOutput(int cycle) {
     // is primed during Init() when host particle data is required.
     awaitOutputCopy();
     prepareActiveRestartParticleCellMetadata();
+    // a restart from this checkpoint goes on after the samples before it
+    if (probes_)
+      probes_->flush();
     // SoA data is already in host vectors after outputCopyAsync — no conversion
     // needed
     ioManager->writeRestart(cycle);
@@ -3424,69 +3573,6 @@ void c_Solver::WriteVelocityDistribution(int cycle) {
 }
 
 /**
- * @brief Write field and moment traces at a regular grid of virtual satellite
- * points.
- *
- * The trace file samples electromagnetic fields, selected current sums, and
- * charge densities at `nsat^3` probe locations in the local domain.
- */
-void c_Solver::WriteVirtualSatelliteTraces() {
-#if IPIC3D_COMPILE_DISK_OUTPUT
-  if (ns <= 2)
-    return;
-  assert_eq(ns, 4);
-
-  ofstream my_file(cqsat.c_str(), fstream::app);
-  const int nx0 = grid->get_nxc_r();
-  const int ny0 = grid->get_nyc_r();
-  const int nz0 = grid->get_nzc_r();
-  for (int isat = 0; isat < nsat; isat++) {
-    for (int jsat = 0; jsat < nsat; jsat++) {
-      for (int ksat = 0; ksat < nsat; ksat++) {
-        int index1 = 1 + isat * nx0 / nsat + nx0 / nsat / 2;
-        int index2 = 1 + jsat * ny0 / nsat + ny0 / nsat / 2;
-        int index3 = 1 + ksat * nz0 / nsat + nz0 / nsat / 2;
-        my_file << EMf->getBx(index1, index2, index3) << "\t"
-                << EMf->getBy(index1, index2, index3) << "\t"
-                << EMf->getBz(index1, index2, index3) << "\t";
-        my_file << EMf->getEx(index1, index2, index3) << "\t"
-                << EMf->getEy(index1, index2, index3) << "\t"
-                << EMf->getEz(index1, index2, index3) << "\t";
-        my_file << EMf->getJxs(index1, index2, index3, 0) +
-                       EMf->getJxs(index1, index2, index3, 2)
-                << "\t"
-                << EMf->getJys(index1, index2, index3, 0) +
-                       EMf->getJys(index1, index2, index3, 2)
-                << "\t"
-                << EMf->getJzs(index1, index2, index3, 0) +
-                       EMf->getJzs(index1, index2, index3, 2)
-                << "\t";
-        my_file << EMf->getJxs(index1, index2, index3, 1) +
-                       EMf->getJxs(index1, index2, index3, 3)
-                << "\t"
-                << EMf->getJys(index1, index2, index3, 1) +
-                       EMf->getJys(index1, index2, index3, 3)
-                << "\t"
-                << EMf->getJzs(index1, index2, index3, 1) +
-                       EMf->getJzs(index1, index2, index3, 3)
-                << "\t";
-        my_file << EMf->getRHOns(index1, index2, index3, 0) +
-                       EMf->getRHOns(index1, index2, index3, 2)
-                << "\t";
-        my_file << EMf->getRHOns(index1, index2, index3, 1) +
-                       EMf->getRHOns(index1, index2, index3, 3)
-                << "\t";
-      }
-    }
-  }
-  my_file << endl;
-  my_file.close();
-#else
-  return;
-#endif
-}
-
-/**
  * @brief Finalize output backends, optionally write the last restart, and free
  * CUDA state.
  */
@@ -3501,6 +3587,13 @@ void c_Solver::Finalize() {
   {
     profiling::Range diagnostics(profiling::Region::Diagnostics);
     WritePlanetDiagnostics(col->getNcycles() + first_cycle, true);
+  }
+
+  // The last samples of the probes, in their files before the last
+  // checkpoint is; the probes end before MPI, the GPU streams and the events
+  if (probes_) {
+    probes_->flush();
+    probes_.reset();
   }
 
   if (ioManager &&

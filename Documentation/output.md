@@ -12,6 +12,7 @@ Physical units and the scaling of written quantities are in [Units](units.md). C
 | Particles | `ParticlesOutputCycle` | `ParticlesOutputTag`, species of `ParticlesOutputSpecies` | `ParticlesWriteMethod` |
 | Checkpoints | `RestartOutputCycle`, and at the end with `CallFinalize` | Fields and all particles (test particles only with `shdf5`) | `RestartWriteMethod` |
 | Energy diagnostics | `DiagnosticsOutputCycle` | Energies, momentum, charge | Text |
+| [Probes](#probes) | `ProbesOutputCycle` | E, B and the moments of each species at fixed points | Binary records |
 
 These outputs go to `SaveDirName`, the checkpoints to `RestartDirName`, and the [data-analysis](data-analysis.md) records to `DataAnalysisOutputDir`.
 
@@ -157,6 +158,7 @@ Fields are written on the global node grid `(nxc+1) × (nyc+1) × (nzc+1)`, exce
 | Test particles | serial HDF5 | `proc<rank>.hdf`: `/testparticles/species_<s>/{x,y,z,u,v,w,ID}/cycle_<N>`, with `s` counting on after the `ns` species |
 | Checkpoints | `adios2`, `shdf5` | See [Restart](restart.md#checkpoint-slots) |
 | Energy diagnostics | text | `ConservedQuantities.txt` |
+| [Probes](#probes) | binary, JSON | `probes/probe<id>.bin` with `.json`, `probes/probes.json` |
 | Planet surface balance | text | `PlanetBC.txt`, see [Planet surface](boundary-conditions.md#planet-surface-dipole-dipole2d) |
 | Run record | text | `SimulationData.txt`, `particleNum<rank>.csv` (particles of each species, every cycle) |
 
@@ -191,7 +193,7 @@ A restart appends to the files of the run it continues. It runs again from its c
 
 ## Deferred writing
 
-With `AsyncOutput = 1`, the particle outputs, checkpoints and `shdf5` field outputs are written by writer threads while the run goes on. With `0` they are written at their cycle on the main thread.
+With `AsyncOutput = 1`, the particle outputs, checkpoints, `shdf5` field outputs and [probes](#probes) are written by writer threads while the run goes on. With `0` they are written at their cycle on the main thread.
 
 - A cycle waits only for the copy of its data to host memory, except that a checkpoint first waits for every pending write, and a `phdf5` field or test-particle output for the pending HDF5 writes. One writer thread for HDF5 and one for ADIOS2 then write, at low priority, in cycle order.
 - The host buffers keep the data until written, so a later copy into them waits for the writer, and an output may take until the next copy of its data to reach the disk.
@@ -211,6 +213,84 @@ Every `DiagnosticsOutputCycle` cycles, the last MPI rank appends a row to `Conse
 - `Ke[s]`, with $m=q/(q/m)$: $\sum(\gamma-1)mc^2$ in `Dipole` and `Dipole2D`, whose mover is relativistic, and $\sum\tfrac12mv^2$ otherwise. `Kenergy` is their sum. In the relativistic cases a particle with $|v|\ge c$, which only loaded data can hold and the mover deletes, is left out of `Ke[s]` and `Mom[s]`.
 - `Mom[s]` is the magnitude of $\sum\gamma m\mathbf v$ ($\gamma=1$ in the non-relativistic cases). `Momentum` is the magnitude of the total, with components `Px`, `Py`, `Pz`.
 - `BulkE[s]` is the node sum $\sum w\,\tfrac12\Delta V|\mathbf J_s|^2/(\rho_s\,q_s/m_s)$.
+
+## Probes
+
+Probes sample E, B and the moments of every species at fixed points, in any case. They replace no other output: a sample is small enough to take at every cycle.
+
+```text
+ProbesOutputCycle  = 1               # sample at every cycle
+ProbesAverageCells = 0               # CIC interpolation
+ProbesNumber       = 2
+ProbesPositions    = 12.5 5.0 0.1    # x y z of probe 0
+                     20.0 5.0 0.1    # probe 1
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `ProbesOutputCycle` | `0` | Interval in cycles. `<= 0` switches the probes off, and the other keys are not read |
+| `ProbesAverageCells` | `0` | [Half-widths](#values-of-a-probe) `cx cy cz` in cells, or one number for the three |
+| `ProbesNumber` | required | Number of probes |
+| `ProbesPositions` | required | `x y z` of each probe, in the units of `Lx`, inside the box or on its faces. The list may take several lines, but **a blank line ends it**: `ProbesNumber` then does not match and the run stops |
+
+A wrong number of values, a value that is not a number, a negative half-width or a position outside the box stops the run. Startup prints how many boxes are cut at the domain or lie on several ranks, and warns of probes that give the same values.
+
+### Values of a probe
+
+Each axis follows its own rule, so `2 2 0` averages along x and y, and interpolates along z:
+
+| Half-width | Value along that axis |
+|---|---|
+| `0` | Linear interpolation between the two nodes of the cell of the probe, with the **CIC weights** that the particles use to read the fields and to deposit the moments |
+| `c > 0` | Mean over the cells from `c` before the cell of the probe to `c` after it, where each cell counts as the mean of its nodes. The box is cut at the domain, **also at periodic faces**, so the value then belongs to the middle of what is left (`sampled_at` in the files) |
+
+The cell of a probe at `x` is `floor(x / dx)`, and at `x = Lx` the last one. Rounding can give a position on a cell face to either cell; the files say which. Interpolation gives the same value from both, averages do not.
+
+- **Time.** The values are those of cycle `n` at the time `n dt`, the same as the field output of that cycle: E (after the ∇·E correction, if any), B and the moments are at the same time. The mover reads E at `n + θ` instead.
+- **B** is the B of the nodes plus the external field, as in the field output.
+- **Moments** are those of each species, never summed over species, in the [written units](units.md#written-quantities): ρ is multiplied by 4π, and P is the second moment, with the bulk flow. It averages exactly; the [thermal pressure](units.md#derived-quantities) does not, so compute it from the averaged ρ, J and P. It then includes the differences of the bulk flow within the box.
+- **Planet and outflow layer.** Nodes there have the moments that the solver sets: see [Boundary conditions](boundary-conditions.md).
+
+### Communication
+
+With `ProbesAverageCells = 0` the probes make **no MPI call**: the 8 nodes of a cell are on the rank of the cell. The same holds for averages whose boxes all lie on one rank. Otherwise each rank sends the sums of its part of a box to the rank of the probe, 8 bytes per value whatever the size of the box, with buffers and messages set up once at startup. A box can reach any number of ranks.
+
+### Files of the probes
+
+Each probe has its own pair of files, written by the rank of its cell:
+
+- **`probe<id>.bin`**: one record per sample, a 32-byte header (`magic`, `cycle`, `time`, `probe`, `values`, `record_bytes`), then `values` float64. The values are `Ex Ey Ez Bx By Bz`, then for each species `s` `rho_s Jx_s Jy_s Jz_s PXX_s PXY_s PXZ_s PYY_s PYZ_s PZZ_s`. `<id>` is the place of the probe in `ProbesPositions`, from 0, and is in every record (`probe`).
+- **`probe<id>.json`** describes it: the names of the values (`columns`), `qom` and `dt`, and the `probe`: its `id`, its `position`, the point its values are at (`sampled_at`), its `cell` and place in it (`xi`), and its box (`box_first_cell`, `box_cells`, `cells`, the sides that were `cut`). It also names the rank that writes the file and all the `subdomains` of the box.
+- **`probes.json`**, by rank 0: each probe with its file.
+
+A sample of a probe takes `32 + 8 (6 + 10 ns)` bytes: 400 bytes with 4 species, so 100 probes sampled 100 000 times take 4 GB. The folder holds two files per probe.
+
+A thread of its own appends the samples, with [`AsyncOutput`](#deferred-writing) `= 1`; with `0` the main thread writes them. A write opens the file of each probe of the rank once, for all the samples it holds. It happens when a 4 MB buffer is full, at the first sample taken 30 s or more after the first one in the buffer (unless the other buffer is still being written), before every checkpoint and at the end of the run. A run that is killed therefore loses only samples that a restart from its last checkpoint takes again (a crash of the node can lose more: nothing forces the files to the disk). The main thread waits only for a disk that falls a full buffer behind. A failed write (a full disk) is taken back, and the run stops.
+
+### Probes on a restart
+
+- **The same probes, half-widths and species:** the samples from the restart cycle on are cut, then the files continue, with each cycle once. This holds on another decomposition too: a file belongs to its probe, whatever rank writes it.
+- **Anything else:** rank 0 warns and keeps the files of every probe as `*_before_cycle<N>.*`, and new ones start.
+- **Probes switched off:** rank 0 cuts the samples of every probe from the restart cycle on.
+
+At the restart cycle the values are those of the run without a restart. Afterwards they can differ, since a checkpoint holds only the B of the nodes, see [Restart](restart.md#checkpoint-content).
+
+### Reading the probes
+
+`postprocessing_tools/python/read_analysis_records.py` reads a run (its folder) or one probe (its `.bin` file):
+
+```python
+from read_analysis_records import read_probes
+probes = read_probes("data/probes")
+probes["By"]                 # (samples, probes), with probes.time
+probes.sampled_at            # (probes, 3); probes.subdomain: their ranks
+probes.thermal_pressure(1)   # species 1: (samples, probes, 3, 3)
+```
+
+```shell
+python read_analysis_records.py data/probes                             # the probes
+python read_analysis_records.py data/probes --probe 3 --text probe3.txt # cycle, time, values
+```
 
 ## Test particles
 

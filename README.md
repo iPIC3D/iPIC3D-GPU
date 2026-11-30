@@ -76,7 +76,7 @@ Results go to the folder `SaveDirName` of the input file (`data` here), relative
 | [Field solver](Documentation/field-solver.md) | Implicit scheme, solvers, smoothing, halo overlap, run guards, ∇·E and ∇·B corrections |
 | [Boundary conditions](Documentation/boundary-conditions.md) | Boundary codes, inflow faces, conductors, reflection, injection, open outflow, absorbing layer, planet surface |
 | [Particles](Documentation/particles.md) | Loading, mover, sorting, exchange, particle IDs, splitting and merging, exosphere, test particles |
-| [Output](Documentation/output.md) | Output keys, tags, backends, file layouts, particle selection, deferred writing, diagnostics |
+| [Output](Documentation/output.md) | Output keys, tags, backends, file layouts, particle selection, deferred writing, diagnostics, probes |
 | [Restart](Documentation/restart.md) | Launching, checkpoint slots, cycle numbering, remapping |
 | [Data analysis](Documentation/data-analysis.md) | Velocity histograms, Gaussian mixtures, spectra, record files |
 | [Units](Documentation/units.md) | Normalisation, internal storage, written quantities, derived formulas |

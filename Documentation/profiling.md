@@ -9,7 +9,7 @@ Every run times itself: host wall time on a monotonic clock, always on.
 Each cycle, rank 0 prints
 
 ```text
-Execution time cycle: 12.3148 ms  [ParticleCountLog=0.00514 AnalysisPrepare=0.000421 HeatFlux=0.00019 AnalysisStart=0.000201 FieldSolveE=5.65661 AnalysisWait=0.000541 MoverLaunch=0.334382 Output=0.098907 ParticleExchange=0.640091 FieldSolveB=0.776127 MomentsAwait=4.78559 OutputCopy=0.016611]
+Execution time cycle: 12.3148 ms  [ParticleCountLog=0.00514 AnalysisPrepare=0.000421 HeatFlux=0.00019 AnalysisStart=0.000201 FieldSolveE=5.65661 ProbeSample=0 AnalysisWait=0.000541 MoverLaunch=0.334382 Output=0.098907 ProbeSync=0 ParticleExchange=0.640091 FieldSolveB=0.776127 MomentsAwait=4.78559 ProbeCollect=0 OutputCopy=0.016611]
 ```
 
 The bracket splits the cycle into its stages, the steps of the [time loop](architecture.md#time-loop), in milliseconds of the main thread. Each stage is a [profiler region](#regions) that the cycle timer opens at the start of the step and closes at the start of the next, so the stages add up to the cycle:
@@ -21,15 +21,18 @@ The bracket splits the cycle into its stages, the steps of the [time loop](archi
 | `HeatFlux` | 3 | Heat-flux kernels and copies, if an output needs them |
 | `AnalysisStart` | 4 | Start of the data-analysis thread |
 | `FieldSolveE` | 5 | E solve |
-| `AnalysisWait` | 6 | Wait for the data analysis |
-| `MoverLaunch` | 7 | Merging, launch of the movers |
-| `Output` | 8 | Output and diagnostics, while the GPU mover runs |
-| `ParticleExchange` | 9 | Mover wait, planet, injection, MPI exchange, sort, moments |
-| `FieldSolveB` | 10 | B solve |
-| `MomentsAwait` | 11 | Moment wait, moment halo, derived moments |
-| `OutputCopy` | 12 | Copies for the next cycle's output |
+| `ProbeSample` | 6 | Launch of the sums of the [probes](output.md#probes) |
+| `AnalysisWait` | 7 | Wait for the data analysis |
+| `MoverLaunch` | 8 | Merging, launch of the movers |
+| `Output` | 9 | Output and diagnostics, while the GPU mover runs |
+| `ProbeSync` | 10 | Wait for the sums of the probes |
+| `ParticleExchange` | 11 | Mover wait, planet, injection, MPI exchange, sort, moments |
+| `FieldSolveB` | 12 | B solve |
+| `MomentsAwait` | 13 | Moment wait, moment halo, derived moments |
+| `ProbeCollect` | 14 | Sums of the probes from the other ranks |
+| `OutputCopy` | 15 | Copies for the next cycle's output |
 
-A stage left out of the build (output and data analysis in [benchmark modes](building.md#benchmark-modes) 1 and 2) or of the cycle (`OutputCopy` of the last cycle) reads 0. The GPU runs asynchronously: a stage holds the GPU time of the work the main thread waits for in it, not that of the work it launches.
+A stage left out of the build (output and data analysis in [benchmark modes](building.md#benchmark-modes) 1 and 2) or of the cycle (the probe stages without a sample, `OutputCopy` of the last cycle) reads 0. The GPU runs asynchronously: a stage holds the GPU time of the work the main thread waits for in it, not that of the work it launches.
 
 At the end, rank 0 prints the summary:
 
@@ -126,7 +129,7 @@ A region costs two clock reads and two atomic additions per call, about 35 ns, a
 | Group | Regions |
 |---|---|
 | Run | `Init` (`InitInput`, `InitSelectDevice`, `InitFields`, `InitParticles`, `InitOutput`, `InitDevice`), `InitialMoments`, `SteadyState`, `Cycle` *(cycle)*, `Finalize` (with `FinalizeOutput`, `FinalizeDevice`) |
-| Cycle stages | `ParticleCountLog`, `AnalysisPrepare`, `HeatFlux`, `AnalysisStart`, `FieldSolveE`, `AnalysisWait`, `MoverLaunch`, `Output`, `ParticleExchange`, `FieldSolveB`, `MomentsAwait`, `OutputCopy` |
+| Cycle stages | `ParticleCountLog`, `AnalysisPrepare`, `HeatFlux`, `AnalysisStart`, `FieldSolveE`, `ProbeSample`, `AnalysisWait`, `MoverLaunch`, `Output`, `ProbeSync`, `ParticleExchange`, `FieldSolveB`, `MomentsAwait`, `ProbeCollect`, `OutputCopy` |
 | Field solver | `PoissonCorrection`, `MaxwellSource`, `MaxwellSolve` with `EigenvalueEstimate` (Chebyshev bounds) and `KrylovIteration` *(iteration)*, `CleaningIteration` *(iteration)* of the ∇·E and ∇·B cleaning solves, `KrylovReduce` (stream wait and `MPI_Allreduce` of the dot products of every solve), `MaxwellImage`, `CleaningImage`, `Preconditioner`, `SmoothE`, `FinishE`, `Faraday`, `DivBCleaning`, `HaloExchange`, `HaloBegin`, `HaloEnd` |
 | Moments | `MomentKernelsWait`, `MomentHalo`, `DerivedMoments`, `HatFunctions` |
 | Particles | `FieldPack`, `ParticleMerge` *(species)*, `Mover` *(species)* with `ParticleSplit`, `MoverCounts` and `ParticleExtract` *(species)*, `MoverWait`, `PlanetAbsorption`, `ParticleInjection` with `CompactionWait` *(species)*, `SortStart`, `ParticleMPI` *(species)*, `Exosphere` with `ExosphereSample` *(species)* on the mover threads, `SortFinish`, `ParticleSync`, `ParticleAppend` *(species)* with `MomentDeposit` *(species)*, `MomentScatter`, `ParticleSort` *(species)*, `SortWait` |

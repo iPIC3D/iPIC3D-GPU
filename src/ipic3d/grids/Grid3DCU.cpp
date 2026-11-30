@@ -24,6 +24,7 @@
 #include "Collective.h"
 #include "Com3DNonblk.h"
 #include "MPIdata.h"
+#include "RankSplit.h"
 #include "debug.h"
 #include "ipicmath.h"
 #include <mpi.h>
@@ -34,26 +35,20 @@ Grid3DCU::Grid3DCU(CollectiveIO* col, VirtualTopology3D* vct) : _vct(*vct) {
   assert_le(col->getYLEN(), col->getNyc());
   assert_le(col->getZLEN(), col->getNzc());
 
-  // get number of cells restricted to regular (untruncated) subdomain
-  const int nxc_rr = ceiling_of_ratio(col->getNxc(), col->getXLEN());
-  const int nyc_rr = ceiling_of_ratio(col->getNyc(), col->getYLEN());
-  const int nzc_rr = ceiling_of_ratio(col->getNzc(), col->getZLEN());
+  // the cells of each rank along an axis (RankSplit): the regular number
+  // (nxc_rr), and that of this rank (nxc_r), smaller on the upper rank
+  const RankSplit xSplit{col->getNxc(), col->getXLEN()};
+  const RankSplit ySplit{col->getNyc(), col->getYLEN()};
+  const RankSplit zSplit{col->getNzc(), col->getZLEN()};
+  const int nxc_rr = xSplit.regularCells();
+  const int nyc_rr = ySplit.regularCells();
+  const int nzc_rr = zSplit.regularCells();
 
-  nxc_r = nxc_rr;
-  nyc_r = nyc_rr;
-  nzc_r = nzc_rr;
+  nxc_r = xSplit.cellsOf(vct->getCoordinates(0));
+  nyc_r = ySplit.cellsOf(vct->getCoordinates(1));
+  nzc_r = zSplit.cellsOf(vct->getCoordinates(2));
 
   num_cells_rr = nxc_rr * nyc_rr * nzc_rr;
-
-  // Truncate the number of cells appropriately in the upper process.
-  // (We truncate rather than extend to avoid causing any load imbalance.)
-  //
-  if (vct->isXupper())
-    nxc_r = col->getNxc() - nxc_r * (col->getXLEN() - 1);
-  if (vct->isYupper())
-    nyc_r = col->getNyc() - nyc_r * (col->getYLEN() - 1);
-  if (vct->isZupper())
-    nzc_r = col->getNzc() - nzc_r * (col->getZLEN() - 1);
   //
   assert_lt(0, nxc_r);
   assert_le(nxc_r, nxc_rr);
@@ -109,9 +104,9 @@ Grid3DCU::Grid3DCU(CollectiveIO* col, VirtualTopology3D* vct) : _vct(*vct) {
   yStart = vct->getCoordinates(1) * yWidth;
   zStart = vct->getCoordinates(2) * zWidth;
   // Global index of the first proper cell (local cell 1); xStart = cellOffX*dx.
-  cellOffX = vct->getCoordinates(0) * nxc_rr;
-  cellOffY = vct->getCoordinates(1) * nyc_rr;
-  cellOffZ = vct->getCoordinates(2) * nzc_rr;
+  cellOffX = xSplit.firstCell(vct->getCoordinates(0));
+  cellOffY = ySplit.firstCell(vct->getCoordinates(1));
+  cellOffZ = zSplit.firstCell(vct->getCoordinates(2));
   //
   xEnd = xStart + xWidth - (nxc_rr - nxc_r) * dx;
   yEnd = yStart + yWidth - (nyc_rr - nyc_r) * dy;

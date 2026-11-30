@@ -63,8 +63,9 @@ inline constexpr const char* kRegionNames[] = {
     "Finalize", "FinalizeOutput", "FinalizeDevice",
     // the stages of a cycle
     "ParticleCountLog", "AnalysisPrepare", "HeatFlux", "AnalysisStart",
-    "FieldSolveE", "AnalysisWait", "MoverLaunch", "Output", "ParticleExchange",
-    "FieldSolveB", "MomentsAwait", "OutputCopy",
+    "FieldSolveE", "ProbeSample", "AnalysisWait", "MoverLaunch", "Output",
+    "ProbeSync", "ParticleExchange", "FieldSolveB", "MomentsAwait",
+    "ProbeCollect", "OutputCopy",
     // field solver
     "PoissonCorrection", "MaxwellSource", "MaxwellSolve", "EigenvalueEstimate",
     "KrylovIteration", "CleaningIteration", "KrylovReduce", "MaxwellImage",
@@ -132,12 +133,15 @@ enum class Region : std::uint8_t {
   HeatFlux,         ///< heat-flux kernels and copies, on their stream
   AnalysisStart,    ///< launch of the data-analysis thread
   FieldSolveE,      ///< E(n+theta): source, Krylov solve, smoothing, halo
+  ProbeSample,      ///< launch of the sums of the probes
   AnalysisWait,     ///< wait for the data-analysis thread
   MoverLaunch,      ///< field pack, merging, launch of the mover tasks
   Output,           ///< diagnostics, checkpoint, field and particle output
+  ProbeSync,        ///< wait for the sums of the probes, values to the writer
   ParticleExchange, ///< mover wait, planet, MPI exchange, sort, moments
   FieldSolveB,      ///< Faraday's law, B halo, E(n+1)
   MomentsAwait,     ///< moment wait, moment halo, derived moments
+  ProbeCollect,     ///< sums of the probes from the other ranks
   OutputCopy,       ///< device-to-host copies for the next cycle's output
   // ---- field solver (EMfields3DGPU.cpp, GPUHaloComm.cu)
   PoissonCorrection,  ///< div(E) correction before the solve

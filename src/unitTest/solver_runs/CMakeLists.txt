@@ -10,6 +10,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../unitTestLaunch.cmake)
 
 add_executable(solverRunsTest ${CMAKE_CURRENT_SOURCE_DIR}/solverRunsTest.cpp)
+target_include_directories(
+  solverRunsTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../probes_host)
 add_dependencies(solverRunsTest iPIC3D)
 
 enable_testing()

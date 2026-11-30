@@ -27,8 +27,9 @@
 
 class ThreadPool;
 
-/** The writer threads: each serialises the library its jobs use. */
-enum class OutputLane { Hdf5, Adios2, Count };
+/** The writer threads: each serialises the library, or the file, its jobs
+ *  use. */
+enum class OutputLane { Hdf5, Adios2, Probes, Count };
 
 /** A deferred output. */
 class OutputJob {
@@ -75,6 +76,10 @@ public:
   /** Before buffers are overwritten: waits until the jobs that read any of
    *  them have written. */
   void waitForReaders(HostBuffers buffers);
+
+  /** Whether a job that reads any of the buffers is still to write: whether
+   *  waitForReaders would wait. Does not wait. */
+  bool hasReaders(HostBuffers buffers) const;
 
   /** Waits until the jobs of lane have written (before the main thread uses
    *  the lane's library itself). */

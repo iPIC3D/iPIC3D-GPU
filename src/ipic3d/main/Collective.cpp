@@ -25,6 +25,7 @@
 #include "HeatFluxComponents.h"
 #include "MPIdata.h"
 #include "ParticleArrayConfig.h"
+#include "RankSplit.h"
 #include "RestartReader.h"
 #include "asserts.h" // for assert_ge
 #include "dataAnalysisConfig.cuh"
@@ -41,6 +42,7 @@
 #include <sstream>
 #include <stdio.h>
 #include <stdlib.h>
+#include <type_traits>
 #include <vector>
 
 // The HDF5 field backends of this build (FieldWriteMethod): shdf5 needs
@@ -139,10 +141,6 @@ bool readSpeciesList(const ConfigFile& config, const char* key,
     values[s] = read[read.size() == 1 ? 0 : s];
   return true;
 }
-
-// The cells of every rank along an axis but the last: Grid3DCU's
-// ceiling_of_ratio (ipicmath.h, which needs the CUDA types)
-int ceilDiv(int cells, int ranks) { return (cells + ranks - 1) / ranks; }
 
 } // namespace
 
@@ -510,19 +508,20 @@ void Collective::ReadInput(const ConfigFile& config) {
   XLEN = config.read<int>("XLEN", 1);
   YLEN = config.read<int>("YLEN", 1);
   ZLEN = config.read<int>("ZLEN", 1);
-  // Grid3DCU gives every rank along an axis ceil(cells / ranks) cells and the
-  // last one the rest, which must be at least one cell
+  // the last rank along an axis has the cells that the others leave
+  // (RankSplit), which must be at least one
   auto requireSplit = [&](const char* cellKey, int cells, const char* rankKey,
                           int ranks) {
     requireInput(cells >= 1 && ranks >= 1,
                  "%s and %s must be positive, not %d and %d", cellKey, rankKey,
                  cells, ranks);
-    const int regular = ceilDiv(cells, ranks);
-    requireInput(cells - regular * (ranks - 1) >= 1,
+    const RankSplit split{cells, ranks};
+    requireInput(split.cellsOf(ranks - 1) >= 1,
                  "%s = %d over %s = %d ranks of %d cells each leaves the last "
                  "rank no cells; choose values that leave it at least one, "
                  "for example with %s dividing %s",
-                 cellKey, cells, rankKey, ranks, regular, rankKey, cellKey);
+                 cellKey, cells, rankKey, ranks, split.regularCells(), rankKey,
+                 cellKey);
   };
   requireSplit("nxc", nxc, "XLEN", XLEN);
   requireSplit("nyc", nyc, "YLEN", YLEN);
@@ -811,6 +810,7 @@ void Collective::ReadInput(const ConfigFile& config) {
   outflowLayerSolved = outflowLayerFields == "solved";
 
   readDataAnalysisInput(config);
+  readProbesInput(config);
 
   if (RESTART1) { // you are restarting
     RestartDirName = config.read<string>("RestartDirName", "data");
@@ -924,8 +924,9 @@ void Collective::readDataAnalysisInput(const ConfigFile& config) {
   // species too
   readSwitch(config, "VelocitySpectra", in.velocitySpectra);
   const char* axes[3] = {"Nx", "Ny", "Nz"};
-  const int cells[3] = {ceilDiv(nxc, XLEN), ceilDiv(nyc, YLEN),
-                        ceilDiv(nzc, ZLEN)};
+  const int cells[3] = {RankSplit{nxc, XLEN}.regularCells(),
+                        RankSplit{nyc, YLEN}.regularCells(),
+                        RankSplit{nzc, ZLEN}.regularCells()};
   for (int a = 0; a < 3; a++) {
     const std::string commonKey = std::string("Macrocell") + axes[a];
     const int common = config.read<int>(commonKey, 0);
@@ -977,6 +978,63 @@ bool Collective::particle_output_is_off() const {
 bool Collective::particle_output_requested() const {
   return !particle_output_is_off() && ParticlesOutputArrays.any();
 }
+void Collective::readProbesInput(const ConfigFile& config) {
+  ProbesInput& in = probes_;
+  in = ProbesInput();
+  // the numbers of an optional list
+  const auto readNumbers = [&](const char* key, const char* absent,
+                               auto& values) {
+    using T = typename std::decay_t<decltype(values)>::value_type;
+    const string text = config.read<string>(key, absent);
+    requireInput(readList(text, values),
+                 "%s needs %s separated by spaces, not \"%s\"", key,
+                 std::is_integral_v<T> ? "integers" : "numbers", text.c_str());
+  };
+  std::vector<int> cycle, number, halfWidth;
+  readNumbers("ProbesOutputCycle", "0", cycle);
+  requireInput(cycle.size() == 1,
+               "ProbesOutputCycle needs one number, the interval in cycles (0: "
+               "off)");
+  in.cycle = cycle[0];
+  if (!in.on())
+    return;
+
+  readNumbers("ProbesAverageCells", "0", halfWidth);
+  requireInput((halfWidth.size() == 1 || halfWidth.size() == 3) &&
+                   std::all_of(halfWidth.begin(), halfWidth.end(),
+                               [](int c) { return c >= 0; }),
+               "ProbesAverageCells needs one number, or three (cx cy cz), at "
+               "least 0");
+  for (int a = 0; a < 3; a++)
+    in.halfWidth[a] = halfWidth[halfWidth.size() == 1 ? 0 : a];
+
+  // The number of probes is required: a blank line ends the list of the
+  // positions (ConfigFile), and would otherwise drop the others unnoticed
+  readNumbers("ProbesNumber", "0", number);
+  requireInput(number.size() == 1 && number[0] >= 1,
+               "ProbesOutputCycle = %d needs ProbesNumber, the number of "
+               "probes, at least 1",
+               in.cycle);
+  std::vector<double> positions;
+  readNumbers("ProbesPositions", "", positions);
+  requireInput(positions.size() == 3 * (size_t)number[0],
+               "ProbesPositions needs x y z of each of the ProbesNumber = %d "
+               "probes, %zu numbers, not %zu (a blank line ends the list)",
+               number[0], 3 * (size_t)number[0], positions.size());
+  const char* axes = "xyz";
+  const double length[3] = {Lx, Ly, Lz};
+  in.positions.resize(number[0]);
+  for (int p = 0; p < number[0]; p++)
+    for (int a = 0; a < 3; a++) {
+      const double x = positions[3 * (size_t)p + a];
+      requireInput(x >= 0.0 && x <= length[a],
+                   "ProbesPositions: %c = %g of probe %d (they count from 0) "
+                   "is not in [0, L%c] = [0, %g]",
+                   axes[a], x, p, axes[a], length[a]);
+      in.positions[p][a] = x;
+    }
+}
+
 bool Collective::diagnostics_due(int cycle) const {
   return DiagnosticsOutputCycle > 0 && cycle % DiagnosticsOutputCycle == 0;
 }
@@ -1139,6 +1197,36 @@ void Collective::init_derived_parameters() {
   }
 }
 
+void Collective::printProbes() const {
+  const std::array<int, 3>& width = probes_.halfWidth;
+  const std::vector<Probe> probes =
+      locateProbes(probes_, getProbeGrid({0, 0, 0}));
+  cout << probes.size() << " every " << probes_.cycle << " cycles, ";
+  if (!probes_.averages())
+    cout << "CIC interpolation in their cells" << endl;
+  else
+    cout << "average over " << width[0] << " " << width[1] << " " << width[2]
+         << " cells on each side (0: CIC on that axis), "
+         << std::count_if(probes.begin(), probes.end(),
+                          [](const Probe& p) { return p.cutAtDomain(); })
+         << " cut at the domain, "
+         << std::count_if(probes.begin(), probes.end(),
+                          [](const Probe& p) { return p.onSeveralRanks(); })
+         << " on several ranks" << endl;
+  // the probes of the same values as one before them
+  const std::vector<int> first = firstOfSameValues(probes);
+  std::vector<int> repeated;
+  for (int p = 0; p < (int)probes.size(); p++)
+    if (first[p] != p)
+      repeated.push_back(p);
+  if (!repeated.empty())
+    cout << "WARNING: probe " << repeated[0] << " gives the values of probe "
+         << first[repeated[0]]
+         << ", at the same place (the same cell on an averaged axis). Probes "
+            "that repeat another one: "
+         << repeated.size() << endl;
+}
+
 /*! Print Simulation Parameters */
 void Collective::Print() {
   cout << endl;
@@ -1284,6 +1372,13 @@ void Collective::Print() {
          << endl;
   else
     cout << "off" << endl;
+  cout << "Probes            : ";
+  if (!probes_.on())
+    cout << "off" << endl;
+  else if (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
+    cout << "not in this build (BENCHMARK_MODE > 0)" << endl;
+  else
+    printProbes();
   cout << "---------------------" << endl;
   cout << "EM Field Boundary Conditions" << endl;
   cout << "---------------------" << endl;
@@ -1320,11 +1415,10 @@ void Collective::Print() {
   // The open-face B layers (FieldBoundarySpec::openBLayers) run only on wall
   // ranks with more than 8 cells along the face normal, a gate meant for the
   // flat direction of a 2D run: flag a thinner split of any other direction.
-  // Cells per rank as in Grid3DCU: the last rank takes the remainder.
+  // The cells of the first and of the last rank along the axis (RankSplit).
   auto warnThinOpenFace = [&](const char* face, int bc, bool periodic,
                               int cells, int len, bool right, char axis) {
-    const int first = ceilDiv(cells, len);
-    const int local = right ? cells - first * (len - 1) : first;
+    const int local = RankSplit{cells, len}.cellsOf(right ? len - 1 : 0);
     if (bc == 2 && !periodic && cells > 1 && local <= 8)
       cout << "WARNING: open face " << face << " has " << local
            << " cells per rank along " << axis
@@ -1575,9 +1669,9 @@ void Collective::Print() {
   cout << "Estimated Memory Per Rank" << endl;
   cout << "---------------------" << endl;
 
-  const int nxc_loc = ceilDiv(nxc, XLEN) + 2; // +2 ghost cells
-  const int nyc_loc = ceilDiv(nyc, YLEN) + 2;
-  const int nzc_loc = ceilDiv(nzc, ZLEN) + 2;
+  const int nxc_loc = RankSplit{nxc, XLEN}.regularCells() + 2; // ghost cells
+  const int nyc_loc = RankSplit{nyc, YLEN}.regularCells() + 2;
+  const int nzc_loc = RankSplit{nzc, ZLEN}.regularCells() + 2;
   const int nxn_loc = nxc_loc + 1;
   const int nyn_loc = nyc_loc + 1;
   const int nzn_loc = nzc_loc + 1;

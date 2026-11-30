@@ -132,13 +132,13 @@ void WriteOutputParallel(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
   for (int si : cfg.rhoSpecies) {
     outputfile.WritePHDF5dataset("Fields", "rho_" + std::to_string(si),
                                  EMf->getRHOns(si), 1, 1, 1, gdim, ldim, foff,
-                                 4 * 3.1415926535897);
+                                 kOutputDensityScale);
   }
 
   // --- Total rho ---
   if (cfg.writeRhoTot) {
     outputfile.WritePHDF5dataset("Fields", "rho_tot", EMf->getRHOn(), 1, 1, 1,
-                                 gdim, ldim, foff, 4 * 3.1415926535897);
+                                 gdim, ldim, foff, kOutputDensityScale);
   }
 
   // --- Per-species J ---
@@ -502,13 +502,13 @@ void WriteMomentsVTK(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
 
   // --- Per-species rho ---
   for (int si : cfg.rhoSpecies) {
-    writeScalarVTK(
-        grid, EMf, col, vct, vtkPath(col, "rho" + std::to_string(si), cycle),
-        "rho" + std::to_string(si),
-        "Species " + std::to_string(si) + " density", momentswritebuffer, g,
-        [&](int i, int j, int k, double* v) {
-          v[0] = (EMf->getRHOns(i, j, k, si) * 4.0 * 3.1415926535897);
-        });
+    writeScalarVTK(grid, EMf, col, vct,
+                   vtkPath(col, "rho" + std::to_string(si), cycle),
+                   "rho" + std::to_string(si),
+                   "Species " + std::to_string(si) + " density",
+                   momentswritebuffer, g, [&](int i, int j, int k, double* v) {
+                     v[0] = (EMf->getRHOns(i, j, k, si) * kOutputDensityScale);
+                   });
   }
 
   // --- Total rho ---
@@ -516,7 +516,7 @@ void WriteMomentsVTK(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
     writeScalarVTK(grid, EMf, col, vct, vtkPath(col, "rho_tot", cycle),
                    "rho_tot", "Total charge density", momentswritebuffer, g,
                    [&](int i, int j, int k, double* v) {
-                     v[0] = (EMf->getRHOn(i, j, k) * 4.0 * 3.1415926535897);
+                     v[0] = (EMf->getRHOn(i, j, k) * kOutputDensityScale);
                    });
   }
 
@@ -817,7 +817,7 @@ int WriteMomentsVTKNonblk(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
         "rho" + std::to_string(si),
         "Species " + std::to_string(si) + " density",
         [&](int i, int j, int k, double* v) {
-          v[0] = (EMf->getRHOns(i, j, k, si) * 4.0 * 3.1415926535897);
+          v[0] = (EMf->getRHOns(i, j, k, si) * kOutputDensityScale);
         },
         fhArr);
     counter++;
@@ -829,7 +829,7 @@ int WriteMomentsVTKNonblk(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
         EMf, col, vct, momentswritebuffer, counter, g, "rho_tot",
         "Total charge density",
         [&](int i, int j, int k, double* v) {
-          v[0] = (EMf->getRHOn(i, j, k) * 4.0 * 3.1415926535897);
+          v[0] = (EMf->getRHOn(i, j, k) * kOutputDensityScale);
         },
         fhArr);
     counter++;

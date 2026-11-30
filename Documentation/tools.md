@@ -22,14 +22,14 @@ Scripts in `postprocessing_tools/python` (Python 3 with NumPy, and Matplotlib fo
 
 | Script | Purpose |
 |---|---|
-| `read_analysis_records.py` | Read the [data-analysis](data-analysis.md#files) records |
+| `read_analysis_records.py` | Read the [data-analysis](data-analysis.md#files) records and the [probes](output.md#reading-the-probes): time series, thermal pressure, text export |
 | `plot_velocity_histograms.py` | Plot the velocity histograms with their GMM fits, or the fits alone (`--gmm-only`) |
 | `plot_macrocell_spectra.py` | Plot the macrocell spectra |
 | `plot_total_particles.py` | Total particles against cycle, from `data/particleNum*.csv` |
 | `magnetosphere_rho_vtk.py` | Density slices through the midpoint in y, from VTK files |
 | `proc2vtr.py`, `proc2vtr_serial.py`, `h5tovtr.py`, `h5tovtr_v2.py` | Convert `shdf5` (`proc2vtr*`: SciPy, PyTables, VTK; `proc2vtr.py` also mpi4py, run with `mpirun`) or `phdf5` (`h5tovtr*`: h5py, evtk) fields to VTK. Python 2; set the data folder and cycles at the top of the script |
 
-`postprocessing_tools` also holds older C++ HDF5-to-VTK converters and C++/Octave virtual-satellite and FFT tools.
+`postprocessing_tools` also holds older C++ HDF5-to-VTK converters and C++/Octave FFT tools.
 
 To inspect HDF5 files, use `h5ls` or `h5dump`; for ADIOS2 files, `bpls`.
 

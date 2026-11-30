@@ -50,9 +50,11 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `thread_errors` | 2 | An error on any thread ends every rank |
 | `analysis_records` | 1 | Data-analysis record files on a restart |
 | `async_output` | 1 | Deferred output ordering and error handling |
+| `probes_host` | 1 | The split of the cells among the ranks; cells, weights, boxes and messages of the probes on every rank of several decompositions; their writer (CPU only) |
+| `probes` | 8 | Probes on the GPU with arrays of the test, their messages (none without averaging) and startup check, their files on a restart, and their weights against those of the mover |
 | `restart_output_files` | 1 | Serial-HDF5 files on a restart (only with HDF5) |
 | `solver_runs` | 1, 4 | End-to-end runs of `iPIC3D` on reduced decks (only with `BENCHMARK_MODE=0`) |
 
 `maxwell_image`, `maxwell_wave`, `maxwell_inflow` and `maxwell_conductor_wall` run with `HaloOverlap` 0 and 1.
 
-`solver_runs` makes up to 27 short runs, depending on the backends built, and checks energy bounds, particle conservation, restart continuity, agreement between 1 and 4 ranks and between sorted and unsorted deposits, all available output backends, every initial condition, and the planet and injection paths.
+`solver_runs` makes up to 31 short runs, depending on the backends built, and checks energy bounds, particle conservation, restart continuity, agreement between 1 and 4 ranks and between sorted and unsorted deposits, all available output backends, every initial condition, with every value of a probe against the field output at consecutive cycles (also without smoothing, with an odd number of its passes and with θ below 1), and the planet and injection paths.

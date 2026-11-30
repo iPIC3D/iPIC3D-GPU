@@ -866,13 +866,13 @@ public:
     for (int si : cfg.rhoSpecies) {
       this->output_adaptor.write(
           "/moments/species_" + std::to_string(si) + "/rho/cycle_" + cc.str(),
-          dims, si, _field->getRHOns(), 4 * 3.1415926535897);
+          dims, si, _field->getRHOns(), kOutputDensityScale);
     }
 
     // --- Total rho ---
     if (cfg.writeRhoTot) {
       this->output_adaptor.write("/moments/rho/cycle_" + cc.str(), dims,
-                                 _field->getRHOn(), 4 * 3.1415926535897);
+                                 _field->getRHOn(), kOutputDensityScale);
     }
 
     // --- Per-species J ---

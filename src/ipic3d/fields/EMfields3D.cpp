@@ -312,13 +312,10 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
     size[0] = col->getNzc() + 1;
     size[1] = col->getNyc() + 1;
     size[2] = col->getNxc() + 1;
-    // Start offset: use the regular (untruncated) block size
-    const int nxc_rr = (col->getNxc() + col->getXLEN() - 1) / col->getXLEN();
-    const int nyc_rr = (col->getNyc() + col->getYLEN() - 1) / col->getYLEN();
-    const int nzc_rr = (col->getNzc() + col->getZLEN() - 1) / col->getZLEN();
-    start[0] = vct->getCoordinates(2) * nzc_rr;
-    start[1] = vct->getCoordinates(1) * nyc_rr;
-    start[2] = vct->getCoordinates(0) * nxc_rr;
+    // Start offset: the first global cell of the rank
+    start[0] = grid->getCellOffsetZ();
+    start[1] = grid->getCellOffsetY();
+    start[2] = grid->getCellOffsetX();
 
     MPI_Type_contiguous(3, MPI_FLOAT, &xyzcomp);
     MPI_Type_commit(&xyzcomp);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Read the binary records of the iPIC3D-GPU data analysis.
+Read the binary records of the iPIC3D-GPU data analysis and of its probes.
 
 Each MPI rank writes one pair of files per analysis, in the folder of the
 analysis:
@@ -28,6 +28,10 @@ region, by increasing bin, the first axis fastest) and which bins they are
 the region when smaller, see "index_encoding"). The GMM records keep the
 fitted regions only, and of each fit its active components.
 
+The probes (<SaveDirName>/probes) have the same format, with one record per
+sample: probe<id>.bin holds the samples of a probe, probes.json lists the
+probes and their files.
+
 Examples
 --------
 # List the records of a file:
@@ -44,6 +48,17 @@ for s in read_sparse("macrocellSpectra/subDomain0_spectra.bin"):
 for g in read_gmm("velocityGMM/subDomain0_gmm.bin", species=1):
     fit = g.fit(5)            # region 5: its active components, or None
     maps = g.dense()          # (regions, components) arrays of all fits
+
+# The probes of a run, and the time series of one of them as text (a line of
+# names, then cycle, time and the columns, separated by a space):
+python read_analysis_records.py data/probes
+python read_analysis_records.py data/probes --probe 3 --text probe3.txt
+
+from read_analysis_records import read_probes
+probes = read_probes("data/probes")   # or the .bin file of one probe
+by = probes["By"]                     # (samples, probes), as probes.time
+probes.sampled_at, probes.subdomain   # (probes, 3), (probes,)
+p = probes.thermal_pressure(1)        # species 1: (samples, probes, 3, 3)
 """
 
 from __future__ import annotations
@@ -57,6 +72,8 @@ from typing import Iterator
 import numpy as np
 
 BITMAP_CHUNK = 512  # bitmaps decoded at once, to bound the memory
+PROBES_MAGIC = int.from_bytes(b"PRB1", "little")  # of the probe records
+PROBES_MANIFEST = "probes.json"  # in the folder of the probes
 
 
 def read_records(path) -> Iterator[tuple[dict, np.void, dict]]:
@@ -308,10 +325,145 @@ def is_gmm(path) -> bool:
     return "steps" in (name for name, *_ in meta["record_arrays"])
 
 
+@dataclass
+class Probes:
+    """The samples of a probe or of the probes of a run, in the order of
+    their ids. probes["Ex"] is a column, (samples, probes)."""
+    id: np.ndarray          # (probes,), their index in ProbesPositions
+    position: np.ndarray    # (probes, 3), that of the input file
+    sampled_at: np.ndarray  # (probes, 3), the point the values are at
+    subdomain: np.ndarray   # (probes,), the rank that wrote their file last
+    cycle: np.ndarray       # (samples,)
+    time: np.ndarray        # (samples,)
+    columns: list[str]
+    data: np.ndarray        # (samples, probes, columns)
+    meta: dict              # the description of the (first) probe
+
+    def __getitem__(self, column: str) -> np.ndarray:
+        return self.data[:, :, self.columns.index(column)]
+
+    def thermal_pressure(self, species: int) -> np.ndarray:
+        """The pressure tensor of a species in the frame of its bulk flow,
+        (samples, probes, 3, 3): (P - J J / rho) / (q/m), from the sampled
+        moments. With averaging it includes the differences of the bulk flow
+        in the box. NaN where the species has no density."""
+        column = f"rho_{species}"
+        scale = self.meta["column_scales"][self.columns.index(column)]
+        rho = self[column] / scale
+        J = np.stack([self[f"J{a}_{species}"] for a in "xyz"], -1)
+        P = np.empty(rho.shape + (3, 3))
+        for a, i in enumerate("XYZ"):
+            for b, j in enumerate("XYZ"):
+                P[..., a, b] = self[f"P{min(i, j)}{max(i, j)}_{species}"]
+        safe = np.where(rho == 0, np.nan, rho)[..., None, None]
+        return (P - J[..., :, None] * J[..., None, :] / safe) / \
+            self.meta["qom"][species]
+
+
+def is_probes(path) -> bool:
+    """Whether path is the folder of the probes of a run or the records file
+    of a probe."""
+    path = Path(path)
+    if path.is_dir():
+        return (path / PROBES_MANIFEST).is_file()
+    meta = json.loads(path.with_suffix(".json").read_text())
+    return meta["record_magic"] == PROBES_MAGIC
+
+
+def _read_probe(path: Path) -> Probes:
+    """The probe of a records file. Its records all have the same size, so
+    that a long run is read at once."""
+    meta = json.loads(path.with_suffix(".json").read_text())
+    order = ">" if meta["endian"] == "big" else "<"
+    probe, columns = meta["probe"], meta["columns"]
+    record = np.dtype([(name, np.dtype(dtype).newbyteorder(order))
+                       for name, dtype in meta["record_header"]] +
+                      [("data", order + "f8", (1, len(columns)))])
+    # without a record cut short, the last one of a run that was killed
+    samples = np.fromfile(path, record,
+                          path.stat().st_size // record.itemsize)
+    if np.any((samples["magic"] != PROBES_MAGIC) |
+              (samples["probe"] != probe["id"]) |
+              (samples["record_bytes"] != record.itemsize)):
+        raise ValueError(f"{path}: records that are not those of its .json")
+    return Probes(np.array([probe["id"]]), np.array([probe["position"]]),
+                  np.array([probe["sampled_at"]]),
+                  np.array([meta["subdomain_rank"]]),
+                  samples["cycle"].astype(int),
+                  samples["time"].astype(float), columns,
+                  samples["data"].astype(float), meta)
+
+
+def read_probes(path) -> Probes:
+    """The samples of the probes of a run (its folder, <SaveDirName>/probes)
+    or of one probe (its .bin file). Of a run that was killed, the samples
+    that every probe has in its file."""
+    path = Path(path)
+    if not path.is_dir():
+        return _read_probe(path)
+    manifest = json.loads((path / PROBES_MANIFEST).read_text())
+    probes = [_read_probe(path / probe["file"])
+              for probe in manifest["probes"]]
+    cycles = probes[0].cycle
+    for probe in probes[1:]:
+        cycles = np.intersect1d(cycles, probe.cycle)
+    kept = [np.searchsorted(probe.cycle, cycles) for probe in probes]
+
+    def joined(name):
+        return np.concatenate([getattr(probe, name) for probe in probes])
+    return Probes(joined("id"), joined("position"), joined("sampled_at"),
+                  joined("subdomain"), cycles, probes[0].time[kept[0]],
+                  probes[0].columns,
+                  np.concatenate([probe.data[k] for probe, k in
+                                  zip(probes, kept)], 1),
+                  probes[0].meta)
+
+
+def write_probe_text(probes: Probes, probe: int, path) -> None:
+    """The samples of a probe (its id) as text: a line of names, then cycle,
+    time and the columns of each sample, separated by a space."""
+    p = np.flatnonzero(probes.id == probe)
+    if len(p) != 1:
+        raise ValueError(f"no probe {probe}, only {probes.id.tolist()}")
+    np.savetxt(path, np.column_stack([probes.cycle, probes.time,
+                                      probes.data[:, p[0]]]),
+               fmt=["%d"] + ["%.17g"] * (1 + len(probes.columns)),
+               header=" ".join(["cycle", "time"] + probes.columns),
+               comments="")
+
+
+def list_probes(probes: Probes) -> None:
+    """Print the probes and the range of their samples."""
+    span = f", cycles {probes.cycle[0]} to {probes.cycle[-1]}" \
+        if len(probes.cycle) else ""
+    print(f"{len(probes.id)} probes, {len(probes.cycle)} samples{span}, "
+          f"half-widths {probes.meta['average_cells']}")
+    print(f"{'probe':>6} {'subdomain':>9}  sampled at")
+    for i, rank, at in zip(probes.id, probes.subdomain, probes.sampled_at):
+        print(f"{i:6d} {rank:9d}  " + " ".join(f"{x:g}" for x in at))
+    print("columns:", " ".join(probes.columns))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("path", help="a .bin records file")
+    parser.add_argument("path", help="a .bin records file, or the folder of "
+                        "the probes of a run")
+    parser.add_argument("--probe", type=int, metavar="ID",
+                        help="with --text: the probe to write")
+    parser.add_argument("--text", metavar="FILE",
+                        help="write the samples of --probe to this text file")
     args = parser.parse_args()
+    if (args.probe is None) != (args.text is None):
+        parser.error("--probe and --text go together")
+    if is_probes(args.path):
+        probes = read_probes(args.path)
+        if args.text is not None:
+            write_probe_text(probes, args.probe, args.text)
+        else:
+            list_probes(probes)
+        return
+    if args.text is not None:
+        parser.error("--probe and --text are for the probes")
     if is_gmm(args.path):
         print(f"{'cycle':>8} {'species':>7} {'regions':>7} {'fits':>7} "
               f"{'components':>10}")

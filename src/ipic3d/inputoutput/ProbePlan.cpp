@@ -10,17 +10,47 @@
 #include <map>
 #include <utility>
 
-std::vector<Probe> locateProbes(const ProbesInput& input,
-                                const ProbeGrid& grid) {
+bool ProbeGrid::wrap(std::array<double, 3>& x) const {
+  bool inDomain = true;
+  for (int a = 0; a < 3; a++) {
+    if (periodic[a]) {
+      // the remainder is exact: x - L floor(x / L) rounds, to below 0 next to
+      // some multiples of the length, which would be outside
+      x[a] = std::fmod(x[a], length[a]);
+      if (x[a] < 0.0)
+        x[a] += length[a];
+    }
+    inDomain = inDomain && holds(a, x[a]);
+  }
+  return inDomain;
+}
+
+std::vector<Probe> locateProbes(const ProbesInput& input, const ProbeGrid& grid,
+                                double time) {
   std::vector<Probe> probes;
-  for (const std::array<double, 3>& position : input.positions) {
-    Probe probe;
-    probe.position = position;
+  for (std::size_t p = 0; p < input.count(); p++) {
+    Probe probe{};
+    if (input.moving) {
+      const ProbeState state = input.trajectories[p].at(time);
+      probe.position = state.position;
+      probe.velocity = state.velocity;
+    } else {
+      probe.position = input.positions[p];
+    }
     probe.norm = 1.0;
+    probe.owner = kMovingProbeOwner; // of a stationary one: set below
+    // a trajectory can leave the domain: back in through a periodic face,
+    // and through any other without a cell, a box or a rank
+    const bool inDomain = !input.moving || grid.wrap(probe.position);
+    probe.sampledAt = probe.position;
+    if (!inDomain) {
+      probes.push_back(std::move(probe));
+      continue;
+    }
     int firstRank[3], lastRank[3], ownerCoords[3]; // of the box, per axis
     for (int a = 0; a < 3; a++) {
       const int last = grid.cells[a] - 1;
-      const double x = position[a] / grid.spacing(a);
+      const double x = probe.position[a] / grid.spacing(a);
       // the upper face of the domain belongs to the last cell
       const int cell = std::clamp((int)std::floor(x), 0, last);
       const int width = input.halfWidth[a];
@@ -34,16 +64,17 @@ std::vector<Probe> locateProbes(const ProbesInput& input,
       probe.boxFirst[a] = first;
       probe.boxCells[a] = end - first;
       probe.cut[a] = {cell < width, last - cell < width};
-      probe.sampledAt[a] =
-          averaged ? 0.5 * (first + end) * grid.spacing(a) : position[a];
-      if (averaged)
+      if (averaged) {
+        probe.sampledAt[a] = 0.5 * (first + end) * grid.spacing(a);
         probe.norm /= end - first;
+      }
       const RankSplit split = grid.split(a);
       ownerCoords[a] = split.coordOf(cell);
       firstRank[a] = split.coordOf(first);
       lastRank[a] = split.coordOf(end - 1);
     }
-    probe.owner = grid.rankOf(ownerCoords[0], ownerCoords[1], ownerCoords[2]);
+    if (!input.moving)
+      probe.owner = grid.rankOf(ownerCoords[0], ownerCoords[1], ownerCoords[2]);
     // row-major: increasing ranks
     for (int cx = firstRank[0]; cx <= lastRank[0]; cx++)
       for (int cy = firstRank[1]; cy <= lastRank[1]; cy++)
@@ -86,12 +117,20 @@ ProbePlan planProbes(const std::vector<Probe>& probes, const ProbeGrid& grid) {
   ProbePlan plan;
   const int rank = grid.rank();
 
-  // The pieces of this rank, by owner, then by probe: the order of the sums
-  // in a message, the same for its sender and its receiver, since it does
-  // not name the probes
+  // The probes of this rank, and its pieces, by owner, then by probe: the
+  // order of the sums in a message, the same for its sender and its
+  // receiver, since it does not name the probes
+  std::vector<int> ownedIndex(probes.size(), -1); // of a probe in plan.owned
   for (int p = 0; p < (int)probes.size(); p++) {
     const std::vector<int>& ranks = probes[p].ranks;
-    plan.exchange = plan.exchange || probes[p].onSeveralRanks();
+    const int owner = probes[p].owner;
+    plan.exchange =
+        plan.exchange || std::any_of(ranks.begin(), ranks.end(),
+                                     [owner](int r) { return r != owner; });
+    if (owner == rank) {
+      ownedIndex[p] = (int)plan.owned.size();
+      plan.owned.push_back(p);
+    }
     if (std::binary_search(ranks.begin(), ranks.end(), rank))
       plan.pieceProbe.push_back(p);
   }
@@ -102,12 +141,9 @@ ProbePlan planProbes(const std::vector<Probe>& probes, const ProbeGrid& grid) {
   for (int piece = 0; piece < (int)plan.pieceProbe.size(); piece++) {
     const int p = plan.pieceProbe[piece];
     const int owner = probes[p].owner;
-    if (owner == rank) {
-      plan.pieceOwned.push_back((int)plan.owned.size());
-      plan.owned.push_back(p);
+    plan.pieceOwned.push_back(ownedIndex[p]);
+    if (owner == rank)
       continue;
-    }
-    plan.pieceOwned.push_back(-1);
     if (plan.sends.empty() || plan.sends.back().rank != owner)
       plan.sends.push_back({owner, piece, 1});
     else
@@ -131,4 +167,10 @@ ProbePlan planProbes(const std::vector<Probe>& probes, const ProbeGrid& grid) {
     plan.receivedOwned.push_back(o);
   }
   return plan;
+}
+
+bool onSameRanks(const std::vector<Probe>& a, const std::vector<Probe>& b) {
+  return std::equal(
+      a.begin(), a.end(), b.begin(), b.end(),
+      [](const Probe& p, const Probe& q) { return p.ranks == q.ranks; });
 }

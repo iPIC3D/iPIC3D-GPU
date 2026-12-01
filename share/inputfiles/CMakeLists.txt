@@ -3,6 +3,8 @@ set(iPIC_resources
   turbulence/DebyeScaleTurbulenceRestart.inp
   turbulence/TaylorGreen.inp
   magnetosphere/Magnetosphere2D.inp
+  magnetosphere/Magnetosphere3D128.inp
+  magnetosphere/Magnetosphere3D256.inp
   magnetosphere/testMagnetosphere2Dsmall.inp
   magnetosphere/testMagnetosphere2DsmallNBCIO.inp
   magnetosphere/testMagnetosphere3Dsmall.inp

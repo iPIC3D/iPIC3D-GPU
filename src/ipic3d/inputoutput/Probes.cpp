@@ -1,11 +1,12 @@
 /**
  * @file Probes.cpp
- * @brief The probes (Probes.h): their sampling, then the descriptions of
- * their files.
+ * @brief A set of probes (Probes.h): their sampling, then the descriptions
+ * of their files.
  */
 
 #include "Probes.h"
 
+#include <algorithm>
 #include <climits>
 #include <filesystem>
 #include <limits>
@@ -18,12 +19,17 @@ namespace {
 
 /** The file that lists the probes, in their folder. */
 constexpr const char* kManifestName = "probes.json";
+/** The columns of a moving probe before its values: where it is at the
+ *  sample, its velocity, and the cells of its box (none outside the
+ *  domain). */
+constexpr std::array<const char*, 7> kPlaceColumns = {"x",  "y",  "z",    "vx",
+                                                      "vy", "vz", "cells"};
+/** The values of a moving probe outside the domain. */
+constexpr double kNoValue = std::numeric_limits<double>::quiet_NaN();
 
-/** The kernels and MPI count the sums of the pieces of a rank, or of those
- *  it receives, with int. */
-void requireCountable(size_t pieces, size_t values) {
-  if (pieces * values > INT_MAX)
-    throw std::runtime_error("probes: too many probes on a rank");
+/** The columns of a record of a probe of input before its values. */
+size_t placeColumns(const ProbesInput& input) {
+  return input.moving ? kPlaceColumns.size() : 0;
 }
 
 } // namespace
@@ -31,56 +37,60 @@ void requireCountable(size_t pieces, size_t values) {
 Probes::Probes(const ProbesInput& input, const ProbeGrid& grid, MPI_Comm comm,
                const std::vector<ProbeColumn>& columns,
                const ProbeOutput& output)
-    : input_(input), columns_(columns),
-      nodes_{grid.nodes(0), grid.nodes(1), grid.nodes(2)} {
+    : input_(input), columns_(columns), grid_(grid),
+      // the moving ones where they are at time 0, until the first sample
+      probes_(locateProbes(input_, grid_)), plan_(planProbes(probes_, grid_)) {
   if (columns_.empty())
     throw std::invalid_argument("probes: no value to sample");
+  // a rank has one piece of a probe at most, and so has a message: the
+  // kernels and MPI count their sums with int
+  if (input_.count() * columns_.size() > INT_MAX)
+    throw std::runtime_error("probes: too many probes");
   const int values = (int)columns_.size();
-  const std::vector<Probe> probes = locateProbes(input_, grid);
-  plan_ = planProbes(probes, grid);
-  const size_t pieces = plan_.pieceProbe.size();
-  requireCountable(pieces, values);
-  requireCountable(plan_.receivedOwned.size(), values);
+  // a moving probe comes to any rank
+  const size_t pieces =
+      input_.moving ? input_.count() : plan_.pieceProbe.size();
   arraysHost_.resize(values);
+  piecesHost_.resize(pieces);
   sumsHost_.resize(pieces * values);
 
-  // 1. The messages, if the box of some probe lies on several ranks
-  if (plan_.exchange) {
+  // 1. The messages: of moving probes always, of stationary ones if the box
+  // of some probe lies on several ranks
+  if (input_.moving || plan_.exchange) {
     exchange_ =
         std::make_unique<ProbeExchange>(comm, plan_, values, sumsHost_.data());
-    exchange_->check(probes, grid, plan_);
+    exchange_->check(probes_, grid_, plan_);
   }
 
-  // 2. The files, one per probe of this rank
+  // 2. The files, one per probe of this rank, the same for the whole run
   if (!plan_.owned.empty()) {
-    values_.resize(plan_.owned.size() * values);
-    writer_ = std::make_unique<ProbeWriter>(output.async, plan_.owned, values);
+    const int row = (int)placeColumns(input_) + values;
+    totals_.resize(plan_.owned.size() * values);
+    rows_.resize(plan_.owned.size() * row);
+    writer_ = std::make_unique<ProbeWriter>(output.async, plan_.owned, row);
     // of the same probes on a restart: rank 0 has kept the files of other
     // ones aside (prepareProbeFiles)
     for (size_t o = 0; o < plan_.owned.size(); o++) {
       const int id = plan_.owned[o];
-      norms_.push_back(probes[id].norm);
       writer_->open((int)o, probeStem(output.folder, id),
-                    describeProbeRecords(output.members, probes[id], id, input_,
-                                         grid, columns_),
+                    describeProbeRecords(output.members, probes_[id], id,
+                                         input_, grid_, columns_),
                     output.restart, output.firstCycle);
     }
   }
 
-  // 3. The GPU side, if this rank has pieces. Last: an error of the check of
-  // the messages or of the file, which ends the constructor, leaves no
-  // stream or device memory
+  // 3. The GPU side, if this rank can have pieces. Last: an error of the
+  // check of the messages or of the file, which ends the constructor, leaves
+  // no stream or device memory
   if (pieces > 0) {
     // before the movers: the sums are short, and the host waits for them
     stream_ = createPriorityStream(StreamPriority::FieldSolver);
     cudaErrChk(cudaEventCreateWithFlags(&copied_, cudaEventDisableTiming));
-    PinnedVector<ProbePiece> piecesHost;
-    piecesHost.reserve(pieces);
-    for (const int p : plan_.pieceProbe)
-      piecesHost.push_back(pieceOf(probes[p], grid));
-    piecesDevice_ = copyArrayToDevice(piecesHost.data(), (int)pieces);
+    cudaErrChk(cudaMalloc(&piecesDevice_, pieces * sizeof(ProbePiece)));
     cudaErrChk(cudaMalloc(&arraysDevice_, values * sizeof(ProbeArrays)));
     cudaErrChk(cudaMalloc(&sumsDevice_, sumsHost_.size() * sizeof(double)));
+    if (!input_.moving) // moving probes are placed at each sample
+      placePieces();
   }
 }
 
@@ -97,9 +107,36 @@ Probes::~Probes() {
   (void)cudaFree(sumsDevice_);
 }
 
+void Probes::move(double time) {
+  std::vector<Probe> probes = locateProbes(input_, grid_, time);
+  const bool samePlan = onSameRanks(probes, probes_);
+  probes_ = std::move(probes);
+  if (!samePlan) {
+    // Other ranks sum a box: other pieces and messages, checked as those of
+    // the start are. Every rank locates every probe, so they all come here
+    // at the same sample
+    plan_ = planProbes(probes_, grid_);
+    exchange_->setPlan(plan_);
+    exchange_->check(probes_, grid_, plan_);
+  }
+  placePieces();
+}
+
+void Probes::placePieces() {
+  const size_t pieces = plan_.pieceProbe.size();
+  for (size_t k = 0; k < pieces; k++)
+    piecesHost_[k] = pieceOf(probes_[plan_.pieceProbe[k]], grid_);
+  if (pieces > 0)
+    cudaErrChk(cudaMemcpyAsync(piecesDevice_, piecesHost_.data(),
+                               pieces * sizeof(ProbePiece),
+                               cudaMemcpyHostToDevice, stream_));
+}
+
 void Probes::sample(int cycle, double time, cudaEvent_t ready) {
   cycle_ = cycle;
   time_ = time;
+  if (input_.moving)
+    move(time);
   if (exchange_)
     exchange_->startReceives();
   if (plan_.pieceProbe.empty())
@@ -110,19 +147,17 @@ void Probes::sample(int cycle, double time, cudaEvent_t ready) {
   cudaErrChk(cudaMemcpyAsync(arraysDevice_, arraysHost_.data(),
                              arraysHost_.size() * sizeof(ProbeArrays),
                              cudaMemcpyHostToDevice, stream_));
-  const ProbeKernelInput kernel = {piecesDevice_,
-                                   arraysDevice_,
-                                   (int)plan_.pieceProbe.size(),
-                                   (int)columns_.size(),
-                                   nodes_[0],
-                                   nodes_[1],
-                                   nodes_[2]};
+  const ProbeKernelInput kernel = {
+      piecesDevice_,        arraysDevice_,  (int)plan_.pieceProbe.size(),
+      (int)columns_.size(), grid_.nodes(0), grid_.nodes(1),
+      grid_.nodes(2)};
   if (input_.averages())
     launchProbeBoxes(kernel, sumsDevice_, stream_);
   else
     launchProbePoints(kernel, sumsDevice_, stream_);
   cudaErrChk(cudaMemcpyAsync(sumsHost_.data(), sumsDevice_,
-                             sumsHost_.size() * sizeof(double),
+                             plan_.pieceProbe.size() * columns_.size() *
+                                 sizeof(double),
                              cudaMemcpyDeviceToHost, stream_));
   cudaErrChk(cudaEventRecord(copied_, stream_));
 }
@@ -147,11 +182,23 @@ void Probes::store() {
   const int values = (int)columns_.size();
   totalProbeSums(plan_, sumsHost_.data(),
                  exchange_ ? exchange_->received() : nullptr, values,
-                 values_.data());
-  for (size_t o = 0; o < norms_.size(); o++)
+                 totals_.data());
+  double* row = rows_.data();
+  for (size_t o = 0; o < plan_.owned.size(); o++) {
+    const Probe& probe = probes_[plan_.owned[o]];
+    if (input_.moving) {
+      const std::array<double, kPlaceColumns.size()> place = {
+          probe.position[0],    probe.position[1], probe.position[2],
+          probe.velocity[0],    probe.velocity[1], probe.velocity[2],
+          (double)probe.cells()};
+      row = std::copy(place.begin(), place.end(), row);
+    }
     for (int v = 0; v < values; v++)
-      values_[o * values + v] *= columns_[v].scale * norms_[o];
-  writer_->add(cycle_, time_, values_.data());
+      *row++ = probe.inDomain()
+                   ? totals_[o * values + v] * (columns_[v].scale * probe.norm)
+                   : kNoValue;
+  }
+  writer_->add(cycle_, time_, rows_.data());
 }
 
 void Probes::flush() {
@@ -165,23 +212,36 @@ void Probes::flush() {
 
 namespace {
 
-/** values as a JSON array; the doubles as they are, to the last bit. */
-template <typename Values> std::string jsonArray(const Values& values) {
+/** A JSON number, or a text that is one already; a double as it is, to the
+ *  last bit. */
+template <typename Value> std::string jsonValue(const Value& value) {
   std::ostringstream out;
   out.precision(std::numeric_limits<double>::max_digits10);
-  const char* separator = "[";
-  for (const auto& value : values) {
-    out << separator << value;
-    separator = ", ";
-  }
-  return out.str() + (values.size() == 0 ? "[]" : "]");
+  out << value;
+  return out.str();
 }
 
-/** What the values of every probe depend on, as JSON members. */
+/** values as a JSON array (jsonValue). */
+template <typename Values> std::string jsonArray(const Values& values) {
+  std::string array;
+  const char* separator = "[";
+  for (const auto& value : values) {
+    array += separator + jsonValue(value);
+    separator = ", ";
+  }
+  return array.empty() ? "[]" : array + "]";
+}
+
+/** What the values of every probe depend on, as JSON members; the columns
+ *  are those of a record. */
 std::string samplingMembers(const ProbesInput& input, const ProbeGrid& grid,
                             const std::vector<ProbeColumn>& columns) {
   std::vector<std::string> names;
   std::vector<double> scales;
+  for (size_t c = 0; c < placeColumns(input); c++) {
+    names.push_back(std::string("\"") + kPlaceColumns[c] + "\"");
+    scales.push_back(1.0);
+  }
   for (const ProbeColumn& column : columns) {
     names.push_back("\"" + column.name + "\"");
     scales.push_back(column.scale);
@@ -196,27 +256,53 @@ std::string samplingMembers(const ProbesInput& input, const ProbeGrid& grid,
          "  \"column_scales\": " + jsonArray(scales) + ",\n";
 }
 
-/** The start of the JSON object of a probe, in every description. */
-std::string probeStart(const std::array<double, 3>& position, int id) {
-  return "{\"id\": " + std::to_string(id) +
-         ", \"position\": " + jsonArray(position);
+/** The start of the JSON object of a probe of input, in every description:
+ *  what the input file knows it by, its position, or the file of its points
+ *  or kProbeOrbitName. */
+std::string probeStart(const ProbesInput& input, int id) {
+  const std::string start = "{\"id\": " + std::to_string(id);
+  if (!input.moving)
+    return start + ", \"position\": " + jsonArray(input.positions[id]);
+  const ProbeTrajectory& trajectory = input.trajectories[id];
+  return start + ", \"trajectory\": \"" +
+         (trajectory.orbits() ? kProbeOrbitName : trajectory.file) + "\"";
 }
 
-/** A probe, as a JSON object: its place and its box, nothing of the ranks. */
-std::string probeObject(const Probe& probe, int id) {
-  std::vector<std::string> cut;
-  int cells = 1;
-  for (int a = 0; a < 3; a++) {
-    cut.push_back(jsonArray(probe.cut[a]));
-    cells *= probe.boxCells[a];
+/** A probe, as a JSON object, nothing of the ranks: a stationary one with
+ *  its place and its box, a moving one with the points of its trajectory or
+ *  with its orbit. */
+std::string probeObject(const ProbesInput& input, const Probe& probe, int id) {
+  if (input.moving && input.trajectories[id].orbits()) {
+    const ProbeOrbit& orbit = input.trajectories[id].orbit;
+    return probeStart(input, id) + ",\n    \"mu\": " + jsonValue(orbit.mu) +
+           ", \"center\": " + jsonArray(orbit.centre) +
+           ", \"periapsis\": " + jsonValue(orbit.periapsis) +
+           ", \"apoapsis\": " + jsonValue(orbit.apoapsis) +
+           ",\n    \"inclination\": " + jsonValue(orbit.inclination) +
+           ", \"node\": " + jsonValue(orbit.node) +
+           ", \"periapsis_argument\": " + jsonValue(orbit.periapsisArgument) +
+           ", \"periapsis_time\": " + jsonValue(orbit.periapsisTime) +
+           ", \"speedup\": " + jsonValue(orbit.speedup) +
+           ",\n    \"semi_major_axis\": " + jsonValue(orbit.semiMajorAxis()) +
+           ", \"eccentricity\": " + jsonValue(orbit.eccentricity()) +
+           ", \"period\": " + jsonValue(orbit.period()) + "}";
   }
-  return probeStart(probe.position, id) +
+  if (input.moving) {
+    const std::vector<double>& time = input.trajectories[id].time;
+    return probeStart(input, id) +
+           ", \"points\": " + std::to_string(time.size()) + ", \"time\": " +
+           jsonArray(std::array<double, 2>{time.front(), time.back()}) + "}";
+  }
+  std::vector<std::string> cut;
+  for (int a = 0; a < 3; a++)
+    cut.push_back(jsonArray(probe.cut[a]));
+  return probeStart(input, id) +
          ", \"sampled_at\": " + jsonArray(probe.sampledAt) +
          ",\n    \"cell\": " + jsonArray(probe.cell) +
          ", \"xi\": " + jsonArray(probe.xi) +
          ",\n    \"box_first_cell\": " + jsonArray(probe.boxFirst) +
          ", \"box_cells\": " + jsonArray(probe.boxCells) +
-         ", \"cells\": " + std::to_string(cells) +
+         ", \"cells\": " + std::to_string(probe.cells()) +
          ", \"cut\": " + jsonArray(cut) + "}";
 }
 
@@ -235,10 +321,9 @@ std::string probeStem(const std::string& folder, int id) {
 std::string describeProbes(const ProbesInput& input, const ProbeGrid& grid,
                            const std::vector<ProbeColumn>& columns) {
   std::string probes;
-  for (size_t p = 0; p < input.positions.size(); p++)
-    probes += (p == 0 ? "\n    " : ",\n    ") +
-              probeStart(input.positions[p], (int)p) + ", \"file\": \"" +
-              probeStem("", (int)p) + ".bin\"}";
+  for (size_t p = 0; p < input.count(); p++)
+    probes += (p == 0 ? "\n    " : ",\n    ") + probeStart(input, (int)p) +
+              ", \"file\": \"" + probeStem("", (int)p) + ".bin\"}";
   return "{\n" + samplingMembers(input, grid, columns) + "  \"probes\": [" +
          probes + "]\n}\n";
 }
@@ -247,10 +332,20 @@ std::string describeProbeRecords(const std::string& members, const Probe& probe,
                                  int id, const ProbesInput& input,
                                  const ProbeGrid& grid,
                                  const std::vector<ProbeColumn>& columns) {
+  const std::string values =
+      "data[v]: at time (cycle dt), column v (columns) of the probe (its id "
+      "in every record), the value of the code times its column_scales. E, B "
+      "and the moments are at the same time; a species moment P is the second "
+      "moment of its charge density, the bulk flow included. A value is "
+      "interpolated (CIC) on the axes where average_cells is 0, the mean over "
+      "the cells of the box on the others. ";
   return describeRecords(
-      members + "  \"subdomains\": " + jsonArray(probe.ranks) + ",\n" +
+      members +
+          (input.moving
+               ? ""
+               : "  \"subdomains\": " + jsonArray(probe.ranks) + ",\n") +
           samplingMembers(input, grid, columns) +
-          "  \"probe\": " + probeObject(probe, id) + ",\n",
+          "  \"probe\": " + probeObject(input, probe, id) + ",\n",
       kProbeRecordMagic,
       {{"magic", dtypeName<std::uint32_t>(), ""},
        {"cycle", dtypeName<std::int32_t>(), ""},
@@ -259,13 +354,21 @@ std::string describeProbeRecords(const std::string& members, const Probe& probe,
        {"values", dtypeName<std::uint32_t>(), ""},
        {"record_bytes", dtypeName<std::uint64_t>(), ""}},
       {{"data", dtypeName<double>(), "\"values\""}},
-      "data[v]: at time (cycle dt), column v (columns) of the probe (its id "
-      "in every record), the value of the code times its column_scales. E, B "
-      "and the moments are at the same time; a species moment P is the second "
-      "moment of its charge density, the bulk flow included. A value is at "
-      "sampled_at: interpolated (CIC) on the axes where average_cells is 0, "
-      "the mean over the cells of the box on the others. subdomains: the "
-      "ranks of the box in the run that wrote this description");
+      values +
+          (input.moving
+               ? "x, y, z are where the probe is at the sample, back in the "
+                 "domain through the opposite face along a periodic axis; "
+                 "vx, vy, vz its velocity; cells those of its box, cut at the "
+                 "domain. Outside the domain cells is 0 and the values are "
+                 "NaN. A probe with points is on the line between the two "
+                 "around the time, at the first one before them and at the "
+                 "last one after, at rest. A probe on an orbit is on the "
+                 "ellipse of periapsis, apoapsis and mu around center: "
+                 "period is the time of a revolution of the orbit, which the "
+                 "probe goes round speedup times faster, with the velocity of "
+                 "the orbit, not sped up"
+               : "It is at sampled_at. subdomains: the ranks of the box in "
+                 "the run that wrote this description"));
 }
 
 int prepareProbeFiles(const std::string& folder, const std::string& manifest,

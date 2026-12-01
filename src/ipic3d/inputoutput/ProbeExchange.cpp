@@ -23,7 +23,7 @@ constexpr int kBoxChecks = 4;
 double boxSum(int check, const std::array<int, 3>& first,
               const std::array<int, 3>& count) {
   const long long cells = (long long)count[0] * count[1] * count[2];
-  if (check == 0)
+  if (check == 0 || cells == 0) // no cell: of a probe outside the domain
     return (double)cells;
   const int a = check - 1;
   // the mean index is (2 first + count - 1) / 2; cells has the factor count,
@@ -36,20 +36,9 @@ double boxSum(int check, const std::array<int, 3>& first,
 
 ProbeExchange::ProbeExchange(MPI_Comm comm, const ProbePlan& plan, int values,
                              double* sums)
-    : values_(values), sums_(sums),
-      received_(plan.receivedOwned.size() * values) {
+    : values_(values), sums_(sums) {
   MPI_Comm_dup(comm, &comm_);
-  for (const ProbeMessage& m : plan.receives) {
-    requests_.emplace_back();
-    MPI_Recv_init(received_.data() + (size_t)m.first * values, m.count * values,
-                  MPI_DOUBLE, m.rank, kSumsTag, comm_, &requests_.back());
-  }
-  receiveCount_ = (int)requests_.size();
-  for (const ProbeMessage& m : plan.sends) {
-    requests_.emplace_back();
-    MPI_Send_init(sums_ + (size_t)m.first * values, m.count * values,
-                  MPI_DOUBLE, m.rank, kSumsTag, comm_, &requests_.back());
-  }
+  setPlan(plan);
 }
 
 ProbeExchange::~ProbeExchange() {
@@ -57,9 +46,28 @@ ProbeExchange::~ProbeExchange() {
   MPI_Finalized(&finalized);
   if (finalized)
     return;
+  setPlan(ProbePlan()); // no message: frees the requests
+  MPI_Comm_free(&comm_);
+}
+
+void ProbeExchange::setPlan(const ProbePlan& plan) {
   for (MPI_Request& request : requests_)
     MPI_Request_free(&request);
-  MPI_Comm_free(&comm_);
+  requests_.clear();
+  // before the requests, which keep its address
+  received_.assign(plan.receivedOwned.size() * values_, 0.0);
+  for (const ProbeMessage& m : plan.receives) {
+    requests_.emplace_back();
+    MPI_Recv_init(received_.data() + (size_t)m.first * values_,
+                  m.count * values_, MPI_DOUBLE, m.rank, kSumsTag, comm_,
+                  &requests_.back());
+  }
+  receiveCount_ = (int)requests_.size();
+  for (const ProbeMessage& m : plan.sends) {
+    requests_.emplace_back();
+    MPI_Send_init(sums_ + (size_t)m.first * values_, m.count * values_,
+                  MPI_DOUBLE, m.rank, kSumsTag, comm_, &requests_.back());
+  }
 }
 
 // A rank may have no message: an MPI library can refuse the null pointer of

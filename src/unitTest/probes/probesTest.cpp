@@ -12,7 +12,14 @@
  *             The ghost nodes are NaN; the arrays are still being filled when
  *             sample() is called, NaN before; they are NaN again after
  *             sync(), and others at every sample.
- *   files     probes.json and the description of a probe; a restart with
+ *   moving    the same for probes that are elsewhere at each sample, on
+ *             other ranks too, beyond the domain (no value) and back through
+ *             a periodic face: each record has where the probe is and the
+ *             cells of its box, all in the files of one rank. The messages
+ *             are set up again, and checked, only when a probe comes to
+ *             another rank.
+ *   files     probes.json and the description of a probe, stationary or
+ *             moving, and the folders of the two sets; a restart with
  *             the same probes keeps the files, also on another decomposition,
  *             another one keeps them aside, one without probes cuts them.
  *   messages  counted through the MPI profiling interface: none without
@@ -21,6 +28,8 @@
  *   check     a wrong plan is found at the start, by every rank: sums sent in
  *             another order, also those of two probes of the same box, and a
  *             wrong box.
+ *   input     the keys of probes on orbits, read from an input file: each
+ *             to its value, of its orbit, among probes with points.
  *   weights   those of CIC are the ones the mover takes from the grid
  *             (grid3DCUDA::get_safe_cell_and_weights).
  *
@@ -48,8 +57,10 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <mpi.h>
@@ -73,6 +84,9 @@ constexpr double kScale = 12.5;
  *  of the numbers. */
 constexpr int kColumns = 4;
 constexpr int kArrays = 3;
+/** The columns of a moving probe before those: x, y, z, its velocity and
+ *  the cells of its box. */
+constexpr int kPlaceColumns = 7;
 /** Random probes of a run and of the weights, besides those at the faces. */
 constexpr int kRandomProbes = 30;
 constexpr unsigned kPositionSeed = 3;
@@ -83,9 +97,10 @@ constexpr std::array<double, 3> kLength = {7.3, 4.9, 2.1};
 constexpr int kMoverNodes[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
                                    {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
 
-/** MPI calls made while countCalls is set. */
+/** MPI calls made while countCalls is set, and those of them that reduce
+ *  over the ranks, one per check of the messages. */
 bool countCalls = false;
-int calls = 0;
+int calls = 0, reductions = 0;
 
 int failures = 0;
 int worldRank = 0;
@@ -106,6 +121,8 @@ struct Case {
   std::array<int, 3> cells, ranks, halfWidth;
   bool exchanges;
   bool oneProbe = false; // one, near the corner of the domain, else many
+  bool moving = false;   // each probe elsewhere at each sample
+  std::array<bool, 3> periodic = {false, false, false};
 };
 
 // =========================================================================
@@ -236,45 +253,84 @@ double expected(const Case& test, const std::array<double, 3>& x, int column,
 // =========================================================================
 
 ProbeGrid gridOf(const Case& test, int rank) {
-  ProbeGrid grid{test.cells, test.ranks, {}, kLength};
+  ProbeGrid grid{test.cells, test.ranks, {}, kLength, test.periodic};
   grid.coords = {rank / (test.ranks[1] * test.ranks[2]),
                  rank / test.ranks[2] % test.ranks[1], rank % test.ranks[2]};
   return grid;
 }
 
+/** The time of a sample. */
+double timeOf(int sample) { return sample * kCycle * kDt; }
+
+/** Makes the probes of input moving ones: at each sample a probe is where
+ *  another one was, three probes on; every third one is beyond the domain at
+ *  the second sample; the last of several is on an orbit. */
+void moveProbes(ProbesInput& input, const ProbeGrid& grid) {
+  const std::vector<std::array<double, 3>> places = std::move(input.positions);
+  input.positions.clear();
+  input.moving = true;
+  for (size_t p = 0; p < places.size(); p++) {
+    ProbeTrajectory trajectory;
+    trajectory.file = "trajectory" + std::to_string(p) + ".txt";
+    for (int sample = 0; sample < kSamples; sample++) {
+      const std::array<double, 3> x = places[(p + 3 * sample) % places.size()];
+      trajectory.time.push_back(timeOf(sample));
+      trajectory.position.push_back(
+          p % 3 == 2 && sample == 1 ? beyondDomain(grid, x) : x);
+    }
+    input.trajectories.push_back(std::move(trajectory));
+  }
+  if (places.size() > 1) {
+    input.trajectories.back() = ProbeTrajectory();
+    input.trajectories.back().orbit =
+        domainOrbit<ProbeOrbit>(grid, 1.3 * timeOf(kSamples - 1));
+  }
+}
+
 /** Compares the records of the file of each probe of this rank, in folder,
- *  with the samples. */
+ *  with the samples: of a moving probe, where it is at each of them. */
 void checkRecords(const std::string& folder, const Case& test,
-                  const std::vector<Probe>& probes, const ProbePlan& plan,
-                  bool& format, bool& values, bool& points) {
-  const size_t record = sizeof(ProbeRecordHeader) + kColumns * sizeof(double);
-  for (const int id : plan.owned) {
-    const Probe& probe = probes[id];
+                  const ProbesInput& input, const ProbeGrid& grid, bool& format,
+                  bool& values, bool& points) {
+  const int place = input.moving ? kPlaceColumns : 0;
+  const size_t record =
+      sizeof(ProbeRecordHeader) + (place + kColumns) * sizeof(double);
+  for (const int id : planProbes(locateProbes(input, grid), grid).owned) {
     const std::string file = readTextFile(probeStem(folder, id) + ".bin");
     if (file.size() != kSamples * record) {
       format = false;
       continue;
     }
     for (int sample = 0; sample < kSamples; sample++) {
+      const Probe probe = locateProbes(input, grid, timeOf(sample))[id];
       ProbeRecordHeader header;
-      double data[kColumns];
+      double row[kPlaceColumns + kColumns];
+      const double* const data = row + place;
       const char* const at = file.data() + sample * record;
       std::memcpy(&header, at, sizeof(header));
-      std::memcpy(data, at + sizeof(header), sizeof(data));
+      std::memcpy(row, at + sizeof(header), record - sizeof(header));
       format = format && header.magic == kProbeRecordMagic &&
                header.cycle == sample * kCycle &&
-               header.time == sample * kCycle * kDt &&
-               (int)header.probe == id && header.values == kColumns &&
-               header.bytes == record;
+               header.time == timeOf(sample) && (int)header.probe == id &&
+               (int)header.values == place + kColumns && header.bytes == record;
+      for (int a = 0; input.moving && a < 3; a++)
+        format = format && row[a] == probe.position[a] &&
+                 row[3 + a] == probe.velocity[a] &&
+                 row[6] == (double)probe.cells();
       for (int column = 0; column < kColumns; column++) {
+        if (!probe.inDomain()) { // no value there
+          values = values && std::isnan(data[column]);
+          continue;
+        }
         const double reference = expected(test, probe.position, column, sample);
         // also false for NaN
         values = values && std::abs(data[column] - reference) <=
                                kRoundOff * (10.0 + std::abs(reference));
       }
       const double atPoint = linear(probe.sampledAt, sample);
-      points = points && std::abs(data[0] - atPoint) <=
-                             kRoundOff * (10.0 + std::abs(atPoint));
+      points = points && (!probe.inDomain() ||
+                          std::abs(data[0] - atPoint) <=
+                              kRoundOff * (10.0 + std::abs(atPoint)));
     }
   }
 }
@@ -293,8 +349,8 @@ void testSamples(const Case& test, const std::string& folder) {
   input.positions = probePositions(grid, kRandomProbes, kPositionSeed);
   if (test.oneProbe)
     input.positions = {{0.1 * kLength[0], 0.1 * kLength[1], 0.1 * kLength[2]}};
-  const std::vector<Probe> probes = locateProbes(input, grid);
-  const ProbePlan plan = planProbes(probes, grid);
+  if (test.moving)
+    moveProbes(input, grid);
   const std::string own =
       folder + (ranks == 1 ? "/" + std::to_string(worldRank) : "/all");
   if (rank == 0) {
@@ -330,17 +386,69 @@ void testSamples(const Case& test, const std::string& folder) {
   // every rank has written the files of its probes
   MPI_Barrier(MPI_COMM_WORLD);
   bool format = true, values = true, points = true;
-  checkRecords(own, test, probes, plan, format, values, points);
-  for (size_t id = 0; id < probes.size(); id++)
+  checkRecords(own, test, input, grid, format, values, points);
+  for (size_t id = 0; id < input.count(); id++)
     format = format && fs::exists(probeStem(own, (int)id) + ".bin") &&
              fs::exists(probeStem(own, (int)id) + ".json");
   const std::string name = std::string(" (") + test.name + ")";
-  check(format && dueOk, "a file per probe, a record per sample" + name);
-  check(values, "the values are those of their definition" + name);
+  check(format && dueOk,
+        std::string("a file per probe, a record per sample") +
+            (test.moving ? ", with where the probe is and its velocity" : "") +
+            name);
+  check(values, std::string("the values are those of their definition") +
+                    (test.moving ? ", none beyond the domain" : "") + name);
   check(points, "a linear function is that of sampledAt" + name);
   check(exchangesOk && silent != test.exchanges,
         (test.exchanges ? "the ranks exchange sums" : "no MPI call") + name);
   MPI_Comm_free(&comm);
+}
+
+/** A probe that starts outside the domain, comes to a rank, stays on it,
+ *  comes to another one, stays there, then leaves the domain: the messages
+ *  are checked at the start and when its rank changes. */
+void testMoves(const std::string& folder) {
+  const Case layout = {"", {12, 10, 8}, {2, 2, 2}, {0, 0, 0}, true};
+  const ProbeGrid grid = gridOf(layout, worldRank);
+  const std::array<double, 3> places[] = {{-0.5, 0.2, 0.2}, {0.2, 0.2, 0.2},
+                                          {0.3, 0.25, 0.3}, {0.7, 0.7, 0.7},
+                                          {0.8, 0.7, 0.6},  {1.5, 0.7, 0.6}};
+  const int checked[] = {1, 2, 2, 3, 3, 4}; // after each sample
+  ProbesInput input;
+  input.moving = true;
+  input.cycle = kCycle;
+  input.trajectories.resize(1);
+  int sample = 0;
+  for (const std::array<double, 3>& place : places) {
+    input.trajectories[0].time.push_back(timeOf(sample++));
+    input.trajectories[0].position.push_back(
+        {place[0] * kLength[0], place[1] * kLength[1], place[2] * kLength[2]});
+  }
+  const std::string own = folder + "/moves";
+  if (worldRank == 0)
+    fs::create_directories(own);
+  MPI_Barrier(MPI_COMM_WORLD);
+
+  bool checksOk = true;
+  reductions = 0;
+  countCalls = true;
+  {
+    TestSource source(grid);
+    Probes sampler(input, grid, MPI_COMM_WORLD, source.columns(),
+                   {own, "", false, true, 0});
+    checksOk = sampler.exchanges() && reductions == 1;
+    for (sample = 0; sample < (int)std::size(places); sample++) {
+      const cudaEvent_t ready = source.fill(sample);
+      source.currentArrays(sampler.arrays());
+      sampler.sample(sample * kCycle, timeOf(sample), ready);
+      sampler.sync();
+      sampler.collect();
+      checksOk = checksOk && reductions == checked[sample];
+    }
+    sampler.flush();
+  }
+  countCalls = false;
+  check(checksOk, "the messages of a moving probe are set up again and "
+                  "checked only when it comes to another rank");
 }
 
 void testNoColumn(const std::string& folder) {
@@ -391,6 +499,64 @@ void testFiles(const std::string& work) {
             describeProbes(input, otherGrid, columns) == manifest,
         "probes.json: every probe and its file, to the last bit, the same on "
         "another decomposition");
+
+  // the moving probes: their trajectories, and where they are in a record
+  ProbesInput moving;
+  moving.moving = true;
+  moving.cycle = 2;
+  moving.halfWidth = input.halfWidth;
+  moving.trajectories.resize(3);
+  moving.trajectories[0] = {"a.txt", {0.0}, {{1.0, 1.0, 0.5}}, {}};
+  moving.trajectories[1] = {"orbits/b.txt",
+                            {0.5, 2.0, 4.25},
+                            {{1.0, 1.0, 0.5}, {2.0, 1.0, 0.5}, {9.0, 1.0, 0.5}},
+                            {}};
+  ProbeOrbit& orbit = moving.trajectories[2].orbit;
+  orbit.mu = 0.25;
+  orbit.centre = {4.0, 4.0, 0.5};
+  orbit.periapsis = 2.0;
+  orbit.apoapsis = 3.0;
+  orbit.node = 45.0;
+  orbit.speedup = 8.0;
+  const std::string movingManifest = describeProbes(moving, grid, columns);
+  const std::string movingJson =
+      describeProbeRecords("  \"dt\": 0.5,\n", locateProbes(moving, grid)[1], 1,
+                           moving, grid, columns);
+  check(has(movingManifest, "{\"id\": 1, \"trajectory\": \"orbits/b.txt\", "
+                            "\"file\": \"probe1.bin\"}") &&
+            has(movingManifest, "{\"id\": 2, \"trajectory\": \"orbit\", "
+                                "\"file\": \"probe2.bin\"}") &&
+            has(movingManifest,
+                "\"columns\": [\"x\", \"y\", \"z\", \"vx\", \"vy\", "
+                "\"vz\", \"cells\", \"Ex\", \"rho_0\"]") &&
+            has(movingManifest,
+                "\"column_scales\": [1, 1, 1, 1, 1, 1, 1, 1, 12.5]") &&
+            describeProbes(moving, otherGrid, columns) == movingManifest &&
+            has(movingJson, "\"probe\": {\"id\": 1, \"trajectory\": "
+                            "\"orbits/b.txt\", \"points\": 3, \"time\": "
+                            "[0.5, 4.25]},") &&
+            !has(movingJson, "\"subdomains\"") &&
+            has(movingJson, "\"data\", \"float64\", [\"values\"]"),
+        "moving probes: their trajectories, and where they are as columns");
+  const std::string orbitJson = describeProbeRecords(
+      "", locateProbes(moving, grid)[2], 2, moving, grid, columns);
+  std::ostringstream period; // of the orbit, not of the probe 8 times faster
+  period.precision(17);
+  period << 2.0 * M_PI * std::sqrt(2.5 * 2.5 * 2.5 / 0.25);
+  check(has(orbitJson, "\"probe\": {\"id\": 2, \"trajectory\": \"orbit\",") &&
+            has(orbitJson, "\"mu\": 0.25, \"center\": [4, 4, 0.5], "
+                           "\"periapsis\": 2, \"apoapsis\": 3,") &&
+            has(orbitJson, "\"inclination\": 0, \"node\": 45, "
+                           "\"periapsis_argument\": 0, \"periapsis_time\": "
+                           "0, \"speedup\": 8,") &&
+            has(orbitJson, ("\"semi_major_axis\": 2.5, \"eccentricity\": "
+                            "0.20000000000000001, \"period\": " +
+                            period.str() + "}")
+                               .c_str()),
+        "a probe on an orbit: its values, its shape and its period");
+  check(probesFolder("data", input) == "data/probes/stationary" &&
+            probesFolder("data", moving) == "data/probes/moving",
+        "a folder for the stationary probes, another for the moving ones");
 
   const std::string json =
       describeProbeRecords("  \"dt\": 0.5,\n", locateProbes(input, grid)[1], 1,
@@ -572,6 +738,80 @@ void testChecks() {
 }
 
 // =========================================================================
+//  input
+// =========================================================================
+
+/** The deck with the grid and the subdomains of a case. */
+ConfigFile deckOf(const char* deck, const Case& test) {
+  ConfigFile config(deck);
+  const char* axes = "xyz";
+  const char* ranks[3] = {"XLEN", "YLEN", "ZLEN"};
+  for (int a = 0; a < 3; a++) {
+    config.add(std::string("n") + axes[a] + "c", test.cells[a]);
+    config.add(std::string("L") + axes[a], kLength[a]);
+    config.add(ranks[a], test.ranks[a]);
+  }
+  return config;
+}
+
+/** Three moving probes, the second with points: the keys of the two orbits,
+ *  with one value each or one for both, and the centre of the planet. */
+void testInput(const char* deck, const Case& test, const std::string& folder) {
+  const std::string points = folder + "/input_points.txt";
+  if (worldRank == 0) {
+    fs::create_directories(folder);
+    std::ofstream(points) << "0 1 1 1\n2 2 2 2\n";
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  ConfigFile config = deckOf(deck, test);
+  const std::pair<const char*, std::string> keys[] = {
+      {"MovingProbeOutputCycle", "3"},
+      {"MovingProbeNumber", "3"},
+      {"MovingProbeTrajectories", "orbit " + points + " orbit"},
+      {"MovingProbeOrbitMu", "0.5"},
+      {"MovingProbeOrbitPeriapsis", "1 2"},
+      {"MovingProbeOrbitApoapsis", "3 4"},
+      {"MovingProbeOrbitInclination", "10"},
+      {"MovingProbeOrbitNode", "20 30"},
+      {"MovingProbeOrbitPeriapsisArgument", "40 50"},
+      {"MovingProbeOrbitPeriapsisTime", "-1 6"},
+      {"MovingProbeOrbitSpeedup", "7 8"}};
+  for (const auto& [key, value] : keys)
+    config.add(key, value);
+  const Collective col(config, "probesTest");
+  const ProbesInput& moving = col.getProbes()[1];
+  const std::array<double, 3> planet = {col.getx_center_planet(),
+                                        col.gety_center_planet(),
+                                        col.getz_center_planet()};
+  // an orbit as its values, in the order of the keys above
+  using Values = std::array<double, 8>;
+  const auto values = [](const ProbeOrbit& orbit) {
+    return Values{orbit.mu,
+                  orbit.periapsis,
+                  orbit.apoapsis,
+                  orbit.inclination,
+                  orbit.node,
+                  orbit.periapsisArgument,
+                  orbit.periapsisTime,
+                  orbit.speedup};
+  };
+  check(!col.getProbes()[0].on() && moving.moving && moving.cycle == 3 &&
+            moving.count() == 3 && moving.trajectories[0].orbits() &&
+            !moving.trajectories[1].orbits() &&
+            moving.trajectories[1].file == points &&
+            moving.trajectories[1].time == std::vector<double>{0.0, 2.0} &&
+            moving.trajectories[2].orbits() &&
+            values(moving.trajectories[0].orbit) ==
+                Values{0.5, 1.0, 3.0, 10.0, 20.0, 40.0, -1.0, 7.0} &&
+            values(moving.trajectories[2].orbit) ==
+                Values{0.5, 2.0, 4.0, 10.0, 30.0, 50.0, 6.0, 8.0} &&
+            moving.trajectories[0].orbit.centre == planet &&
+            moving.trajectories[2].orbit.centre == planet,
+        "the orbit keys of an input file: each to its value, of its orbit, "
+        "among probes with points");
+}
+
+// =========================================================================
 //  weights
 // =========================================================================
 
@@ -595,14 +835,7 @@ double moverLinear(const grid3DCUDA& grid, const ProbeGrid& probeGrid,
 }
 
 void testWeights(const char* deck, const Case& test) {
-  ConfigFile config(deck);
-  const char* axes = "xyz";
-  const char* ranks[3] = {"XLEN", "YLEN", "ZLEN"};
-  for (int a = 0; a < 3; a++) {
-    config.add(std::string("n") + axes[a] + "c", test.cells[a]);
-    config.add(std::string("L") + axes[a], kLength[a]);
-    config.add(ranks[a], test.ranks[a]);
-  }
+  ConfigFile config = deckOf(deck, test);
   Collective col(config, "probesTest");
   VCtopology3D vct(col);
   vct.setup_vctopology(MPIdata::get_PicGlobalComm());
@@ -693,14 +926,45 @@ void runTests(const char* deck, const std::string& folder) {
        {0, 0, 0},
        false,
        true},
+      {"moving, CIC, 1 rank",
+       {13, 9, 7},
+       {1, 1, 1},
+       {0, 0, 0},
+       true,
+       false,
+       true},
+      {"moving, CIC, 2x2x2",
+       {13, 9, 7},
+       {2, 2, 2},
+       {0, 0, 0},
+       true,
+       false,
+       true},
+      {"moving, 2 1 0, uneven 4x2x1, periodic x",
+       {13, 9, 7},
+       {4, 2, 1},
+       {2, 1, 0},
+       true,
+       false,
+       true,
+       {true, false, false}},
+      {"one moving probe, average, 8x1x1",
+       {24, 6, 7},
+       {8, 1, 1},
+       {1, 1, 1},
+       true,
+       true,
+       true},
   };
   for (const Case& test : cases)
     testSamples(test, folder);
+  testMoves(folder);
   testNoColumn(folder);
   testFiles(folder);
   testChecks();
+  testInput(deck, cases[2], folder); // on the subdomains of the 8 ranks
   for (const Case& test : cases)
-    if (!test.oneProbe &&
+    if (!test.oneProbe && !test.moving &&
         test.ranks[0] * test.ranks[1] * test.ranks[2] == kRanks &&
         test.halfWidth == std::array<int, 3>{0, 0, 0})
       testWeights(deck, test);
@@ -746,6 +1010,7 @@ int MPI_Request_free(MPI_Request* request) {
 int MPI_Allreduce(const void* in, void* out, int count, MPI_Datatype type,
                   MPI_Op op, MPI_Comm comm) {
   calls += countCalls;
+  reductions += countCalls;
   return PMPI_Allreduce(in, out, count, type, op, comm);
 }
 int MPI_Barrier(MPI_Comm comm) {

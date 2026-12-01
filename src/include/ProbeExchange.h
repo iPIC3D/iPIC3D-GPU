@@ -3,14 +3,17 @@
 
 /**
  * @file ProbeExchange.h
- * @brief The messages of the probes whose boxes lie on several ranks: each
- * rank sends the sums of its pieces to the owners of the probes
- * (ProbePlan.h). Probes creates one only with such probes.
+ * @brief The messages of the probes whose boxes have cells on other ranks
+ * than their owners: each rank sends the sums of its pieces to the owners of
+ * the probes (ProbePlan.h). Probes creates one only with such stationary
+ * probes, and always for moving ones.
  *
- * The buffers and the persistent requests are set up once, with a
- * communicator of its own, so that no other message is mixed up with them:
- * one message per pair of ranks with the sums of all their probes, of a size
- * that does not depend on the boxes. The main thread makes every MPI call
+ * The buffers and the persistent requests are set up for a plan (setPlan),
+ * with a communicator of its own, so that no other message is mixed up with
+ * them: one message per pair of ranks with the sums of all their probes, of
+ * a size that does not depend on the boxes. The plan of stationary probes is
+ * that of the whole run; that of moving ones changes when the box of one
+ * comes to other ranks. The main thread makes every MPI call
  * (MPI_THREAD_FUNNELED).
  */
 
@@ -30,12 +33,17 @@ public:
   ProbeExchange(const ProbeExchange&) = delete;
   ProbeExchange& operator=(const ProbeExchange&) = delete;
 
-  /** Collective, before the first sample: sends with the messages of the
-   *  samples the probe of each piece, then what adds up to the number of
-   *  cells of each box and to the sums of their indices. Throws runtime_error
-   *  on every rank, with the first probe, if an owner takes the sums of
-   *  another probe for those of one of its own, or if those of a probe do not
-   *  cover its box once. Overwrites sums. */
+  /** The messages of another plan, on every rank at the same sample and
+   *  between two samples: frees the requests and sets up those of the plan.
+   *  No rank waits for another. */
+  void setPlan(const ProbePlan& plan);
+
+  /** Collective, before the first sample of a plan: sends with the messages
+   *  of the samples the probe of each piece, then what adds up to the number
+   *  of cells of each box and to the sums of their indices. Throws
+   *  runtime_error on every rank, with the first probe, if an owner takes the
+   *  sums of another probe for those of one of its own, or if those of a
+   *  probe do not cover its box once. Overwrites sums. */
   void check(const std::vector<Probe>& probes, const ProbeGrid& grid,
              const ProbePlan& plan);
 

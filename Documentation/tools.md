@@ -23,6 +23,7 @@ Scripts in `postprocessing_tools/python` (Python 3 with NumPy, and Matplotlib fo
 | Script | Purpose |
 |---|---|
 | `read_analysis_records.py` | Read the [data-analysis](data-analysis.md#files) records and the [probes](output.md#reading-the-probes): time series, thermal pressure, text export |
+| `plot_probe_trajectories.py` | Plot in 3D where the [moving probes](output.md#plotting-the-trajectories) went, or before the run where they will go, in the domain and around the planet |
 | `plot_velocity_histograms.py` | Plot the velocity histograms with their GMM fits, or the fits alone (`--gmm-only`) |
 | `plot_macrocell_spectra.py` | Plot the macrocell spectra |
 | `plot_total_particles.py` | Total particles against cycle, from `data/particleNum*.csv` |

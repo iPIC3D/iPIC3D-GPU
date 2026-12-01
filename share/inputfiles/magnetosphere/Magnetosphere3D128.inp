@@ -1,0 +1,322 @@
+# Publications that use results from iPIC3D need to properly cite
+# 'S. Markidis, G. Lapenta, and Rizwan-uddin. "Multi-scale simulations of
+# plasma with iPIC3D." Mathematics and Computers in Simulation 80.7 (2010): 1509-1519.'
+#
+# Copyright 2015 KTH Royal Institute of Technology
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Runtime input options configured for a large 3D magnetosphere of a planet like
+# Mercury, with its exosphere, three spacecraft and the velocity distributions:
+# Magnetosphere3D256.inp on half the GPUs, with a planet of 3/4 its radius.
+# Controls for other cases or disabled features are kept at inert defaults.
+# Compile-time constants in iPIC3Dlib.cu are not input-file options.
+# Brackets show the value used when a key is omitted; required keys have no default.
+#
+# SIZE. 128 ranks, one per GPU with 64 GB: 16 LUMI-G nodes of 8 MI250X GCDs.
+#   Grid       560 x 440 x 440 = 108 M cells of 0.1 d_i: 70 x 110 x 110 per rank
+#   Particles  192 per cell and solar-wind species: 42 G, 325 M per rank.
+#              Splitting and merging keep them near that on every rank. The
+#              planetary ones are not controlled: up to 85 M on a rank at the end
+#   Memory     40 GB per GPU at the start, about 50 GB on the fullest rank, 60 GB
+#              if its solar wind reached 1.25 times its start
+#   Run        12000 cycles, t = 1200: the solar wind crosses 11 planet radii
+#   Time       planned for a job of 4 hours, NOT MEASURED on this case: run
+#              some hundred cycles first, see ncycles below
+#   Disk       9 to 10 TB kept at the end: 54 to 68 GB per data analysis (3.2 to
+#              4 TB in all), two checkpoints of 2.4 TB, 6 particle outputs of
+#              49 to 74 GB and 24 field outputs of 21 GB. CHECK THE QUOTA FIRST
+#
+# PLANET (R = 3 d_i), distances from its centre, in R:
+#   x: 7.3 to the inflow face and 11.3 to the outflow face; y: 7.3 to both faces;
+#   z: 7.1 and 7.5.
+#
+# UNITS. Length d_i, time 1/omega_pi, speed c (of the code), upstream density 1.
+#   2439.7 km = 3 d_i and 400 km/s = 0.027: a length of 1 is 813.2 km, a time of
+#   1 is 0.05489 s. For another radius or wind speed, scale again the values
+#   marked [scaled].
+#
+# SOLAR WIND. m_i / m_e = 100, Alfven Mach number 4.8 (B0 = 0.00562 = v_A), sonic
+#   Mach number 4.8 (T_e = T_i), southward B0: opposite to the field of the planet
+#   on the dayside. A cell is one electron inertial length and 32 Debye lengths,
+#   omega_pe dt = 1 and c dt / dx = 1. The gyroradius of the pickup ions,
+#   u0 / Omega_ci = 4.8 d_i, is 1.6 R.
+
+# %%%%%%%%%%%%%%%%%%%% RUN AND I/O %%%%%%%%%%%%%%%%%%%%
+SaveDirName    = data                  # Fresh-run output directory [default: data]
+RestartDirName = data                  # Checkpoint directory [default: data]
+Case           = Dipole                # Case-sensitive initialization case [required]
+SimulationName = Magnetosphere3D       # Output dataset name [required]
+# Write methods of the field, particle and checkpoint output. The run stops if the
+# field one is not built; if the particle or checkpoint one is not, the other of
+# the two is used and rank 0 warns.
+FieldWriteMethod     = pvtk            # Field backend: shdf5, phdf5, pvtk or nbcvtk [required]
+ParticlesWriteMethod = shdf5          # Particle backend: adios2 or shdf5 [default: adios2 if built, else shdf5]
+RestartWriteMethod   = shdf5          # Checkpoint backend: adios2 or shdf5 [default: adios2 if built, else shdf5]
+
+# %%%%%%%%%%%%%%%%%%%% TIME INTEGRATION %%%%%%%%%%%%%%%%%%%%
+dt      = 0.1                          # Time step [required]
+# Check the time of a cycle first: 300 cycles in a short job, with
+# RestartOutputCycle = 0, then
+#   ncycles = 0.8 * (seconds of the job) / (mean seconds of cycles 100 to 299)
+#             / 1.25
+# These cycles hold one data analysis, as any 200 cycles of the run. 1.25 stands
+# for the planetary particles and the merging on the fullest rank, and 0.8 leaves
+# a fifth of the job to the start, the output and the checkpoints. In a job of
+# 4 hours, 12000 cycles need a mean below 0.77 s.
+# Checkpoints let a run go on: start it again with "restart".
+ncycles = 12000                        # Cycles in this run [required]
+th      = 1.0                          # Implicit decentering parameter [default: 1.0]
+c       = 1.0                          # Normalized light speed [default: 1.0]
+
+# %%%%%%%%%%%%%%%%%%%% INITIAL FIELDS %%%%%%%%%%%%%%%%%%%%
+# Uniform background magnetic field: southward (B0z < 0), opposite to the field of
+# the planet on its equator, for reconnection on the dayside. B0z > 0 is northward.
+B0x = 0.0                              # [default: 0.0]
+B0y = 0.0                              # [default: 0.0]
+B0z = -0.00562                         # [default: 0.0]
+
+# Current Dipole initialization uses B1z; B1x/B1y are parsed but unused.
+# With B1z > 0 the dipole field on the equator points to +z (northward, as at
+# Mercury): 10 |B0z| at a distance of R and |B0z| at 2.15 R, where the initial
+# total field is zero.
+B1x = 0.0                              # [default: 0.0]
+B1y = 0.0                              # [default: 0.0]
+B1z = 0.0562                           # [default: 0.0]
+
+Smooth      = 0.5                      # Smoothing coefficient; 1 disables [default: 1.0]
+SmoothNiter = 6                        # Smoothing passes [default: 6]
+
+# Both corrections are on. The div(E) one keeps Gauss's law: without it, long
+# runs can build up net charge and a numerical flux rope above the cusps.
+PoissonCorrection      = yes           # Exact "yes" enables div(E) cleaning [default: no]
+PoissonCorrectionCycle = 50           # div(E) cleaning interval [default: 10]
+divBCorrection         = yes           # Exact "yes" enables div(B) cleaning [default: no]
+divBCorrectionCycle    = 10            # div(B) cleaning interval [default: 10]
+
+# %%%%%%%%%%%%%%%%%%%% DOMAIN AND TOPOLOGY %%%%%%%%%%%%%%%%%%%%
+Lx = 56.0                              # Global x length [default: 10.0]
+Ly = 44.0                              # Global y length [default: 10.0]
+Lz = 44.0                              # Global z length [default: 10.0]
+
+# The dipole is 0.2 R north of the centre of the planet, as at Mercury.
+x_center_dipole = 22.0                 # Dipole center x [default: 5.0]
+y_center_dipole = 22.0                 # Dipole center y [default: 5.0]
+z_center_dipole = 22.0                 # Dipole center z [default: 5.0]
+x_center_planet = 22.0                 # Planet center x [default: 5.0]
+y_center_planet = 22.0                 # Planet center y [default: 5.0]
+z_center_planet = 21.4                 # Planet center z [default: 5.0]
+Planet_radius   = 3.0                  # Planet radius [default: 5.0]
+
+nxc = 560                              # Global x cells [default: 64]
+nyc = 440                              # Global y cells [default: 64]
+nzc = 440                              # Global z cells [default: 64]
+
+# XLEN*YLEN*ZLEN must equal the MPI process count: 128.
+XLEN = 8                               # MPI subdomains in x [default: 1]
+YLEN = 4                               # MPI subdomains in y [default: 1]
+ZLEN = 4                               # MPI subdomains in z [default: 1]
+
+# Periodicity; omitted particle flags inherit these values. 1=periodic, 0=nonperiodic.
+PERIODICX = 0                          # [default: true]
+PERIODICY = 0                          # [default: true]
+PERIODICZ = 0                          # [default: true]
+
+# %%%%%%%%%%%%%%%%%%%% PARTICLES %%%%%%%%%%%%%%%%%%%%
+# Species: SW e-, SW i+, planetary e-, i+.
+ns            = 4                      # Total species count [required]
+ns_solar_wind = 2                      # Solar-wind species [default: ns]
+ns_planetary  = 2                      # Planetary species; ns - ns_solar_wind with AddExosphereInjection = 1 [default: 0]
+
+# Initial density (planetary species set to 0)
+rhoINIT   = 1.0  1.0  0.0  0.0         # Initial densities [required]
+rhoINJECT = 1.0  1.0  0.0  0.0         # Boundary injection densities [required]
+
+npcelx = 4  4  0  0                    # Particles per cell in x [required]
+npcely = 6  6  0  0                    # Particles per cell in y [required]
+npcelz = 8  8  0  0                    # Particles per cell in z [required]
+
+# qom = charge to mass ratio for different species
+#      SW_e    SW_i   PL_e    PL_i
+qom = -100.0   1.0   -100.0   1.0      # [required]
+
+# Thermal velocity
+uth = 0.031  0.0031  0.031  0.0005     # x thermal speeds [required]
+vth = 0.031  0.0031  0.031  0.0005     # y thermal speeds [required]
+wth = 0.031  0.0031  0.031  0.0005     # z thermal speeds [required]
+
+# Drift velocity
+u0 = 0.027  0.027  0.0  0.0            # x drift speeds [required]
+v0 = 0.0    0.0    0.0  0.0            # y drift speeds [required]
+w0 = 0.0    0.0    0.0  0.0            # z drift speeds [required]
+
+TrackParticleID = 0  0  0  0           # Per-species ID mask [default: all 0]
+SortingCycle    = 1                    # GPU cell-sort interval; 0 disables [default: 0]
+
+# Splitting and merging keep the particles of each solar-wind species on a rank
+# between the two thresholds, in units of the particles loaded there outside the
+# planet. They bound the memory and the load of the ranks, not the noise. The
+# planetary species are not controlled.
+ParticleSplitting          = 1         # Split particles below the lower threshold [default: 0]
+ParticleMerging            = 1         # Merge particles above the upper threshold [default: 0]
+ParticleSplittingThreshold = 0.95      # Lower threshold [default: 0.95]
+ParticleMergingThreshold   = 1.05      # Upper threshold [default: 1.05]
+
+# %%%%%%%%%%%%%%%%%%%% DATA ANALYSIS %%%%%%%%%%%%%%%%%%%%
+# Velocity histograms, their GMM fit and the macrocell (v_par, v_perp) spectra,
+# every DataAnalysisCycle cycles. All keys: Documentation/data-analysis.md.
+# The macrocells are cubes of 0.5 d_i (R / 6): 6776 per rank, 0.87 M in all, with
+# 24000 particles of each solar-wind species upstream. They divide the 70 x 110 x
+# 110 cells of a rank, and so do 10 x 10 x 10, which write about a fifth as much.
+# The cycle waits for an analysis and for its records to be written.
+DataAnalysisCycle      = 200            # Analysis interval; 0 disables [default: 50]
+DataAnalysisOutputDir  = ./data         # Parent folder of the outputs [default: ./]
+VelocityHistogram      = 1              # 3D velocity histograms [default: 0]
+VelocityHistGMMSpecies = 1 1 1 1        # Per-species mask of the histograms and GMM [default: all 1]
+VelocityHistogramMacrocells = 1         # Histograms and GMM per macrocell, not per rank [default: 0]
+VelocityHistogramFixedRange = 0         # 0: the range of the velocities of each macrocell [default: 1]
+VelocityGMM            = 1              # GMM fit of the histograms [default: 0]
+GMMComponents          = 8              # Gaussians of each GMM fit, 1 to 256 [default: 10]
+GMMMaxIterations       = 80            # EM iterations of a fit, at most [default: 100]
+GMMConvergenceThreshold = 1e-5          # Stop when the log-likelihood per unit weight gains less [default: 1e-5]
+GMMWarmStart           = 1              # Start from the previous fit of the species and region [default: 1]
+GMMNormalize           = 1              # Fit velocities divided by the largest of the histogram's bins [default: 1]
+GMMCheckCovariance     = 1              # Reset non-finite covariances, apply GMMMinVariance [default: 1]
+GMMCovarianceTolerance = 1e-9           # Smallest Cholesky pivot, in the units of the fit [default: 1e-9]
+GMMMinVariance         = 1e-4           # Smallest variance, in the units of the fit [default: 1e-4]
+GMMPruneComponents     = 1              # Drop components of weight below GMMPruneThreshold [default: 1]
+GMMPruneThreshold      = 0.01          # With pruning, must be below 1 / GMMComponents [default: 0.005]
+VelocitySpectra        = 1              # Macrocell (v_par, v_perp) spectra [default: 0]
+MacrocellNx            = 5              # Common macrocell x size in cells [default: 0]
+MacrocellNy            = 5              # Common macrocell y size in cells [default: 0]
+MacrocellNz            = 5              # Common macrocell z size in cells [default: 0]
+VelocitySpectraSpecies = 1 1 1 1        # Per-species enable mask [default: all 0]
+
+# %%%%%%%%%%%%%%%%%%%% PROBES %%%%%%%%%%%%%%%%%%%%
+# E, B and the species moments at fixed positions (stationary probes) and along
+# trajectories (moving probes). All keys: Documentation/output.md.
+StationaryProbeOutputCycle  = 0         # Sampling interval; <=0 disables [default: 0]
+StationaryProbeAverageCells = 0         # Half-widths cx cy cz in cells, or one for all; 0=CIC [default: 0]
+# Three spacecraft on orbits of the size of that of Mio, 590 km x 11640 km. The
+# Sun is at -x, midnight at +x, dusk at -y and dawn at +y:
+#   probe 0  80 degrees from the equator (90: over the poles), periapsis at
+#            midnight, apoapsis upstream
+#   probe 1  the same plane, periapsis at noon, apoapsis in the tail
+#   probe 2  in the x-y plane of the equator of the planet (z = 21.4, 0.2 R south
+#            of the dipole), periapsis at dusk: from 4 R upstream past noon at 2 R
+#            and dusk at 1.24 R, to the night side
+# An equatorial orbit has no node: with the node at 0, the argument goes from +x
+# to the periapsis, in the direction of motion (anticlockwise seen from +z).
+# The run covers 22 % of an orbit, 112.5 times faster than the real one, with the
+# periapsis at t = 1000, after the solar wind has crossed 9 planet radii: there
+# they move at 0.97 times the speed of the wind. A whole orbit in the run would
+# need a speed-up of 508, 4.4 times the wind. See the paths before a run with
+#   python3 postprocessing_tools/python/plot_probe_trajectories.py <this file>
+MovingProbeOutputCycle            = 1                    # Sampling interval; <=0 disables [default: 0]
+MovingProbeAverageCells           = 0                    # Half-widths cx cy cz in cells, or one for all; 0=CIC [default: 0]
+MovingProbeNumber                 = 3                    # Number of moving probes [required when on]
+MovingProbeTrajectories           = orbit orbit orbit    # A file of "t x y z" lines, or orbit, per probe [required when on]
+MovingProbeOrbitMu                = 1.2344e-7            # G M of the planet (22032 km^3/s^2) [scaled] [required for an orbit]
+MovingProbeOrbitPeriapsis         = 3.725                # 1.242 R from the centre [scaled] [required for an orbit]
+MovingProbeOrbitApoapsis          = 17.313               # 5.771 R from the centre [scaled] [required for an orbit]
+MovingProbeOrbitInclination       = 80.0 80.0 0.0        # Degrees from the orbit normal to +z [default: 0]
+MovingProbeOrbitNode              = 0.0                  # Degrees from +x to the ascending node [default: 0]
+MovingProbeOrbitPeriapsisArgument = 0.0 180.0 270.0      # Degrees from that node to the periapsis [default: 0]
+MovingProbeOrbitPeriapsisTime     = 1000.0               # A time at the periapsis [default: 0]
+MovingProbeOrbitSpeedup           = 112.5                # How many times faster than real [default: 1]
+
+# %%%%%%%%%%%%%%%%%%%% EXOSPHERE IONIZATION %%%%%%%%%%%%%%%%%%%%
+# The scale height is R / 2. The weight ratio sets the number of planetary
+# particles: 25 injects about 0.54 G in the run, 1.3 % of the solar wind, around
+# the planet; 400 would inject 9 G there.
+AddExosphereInjection           = 1     # 1 enables photoionization injection [default: 0]
+RmaxExosphereInjection          = 12.0  # Outer radius, 4 R; must exceed Planet_radius [scaled] [default: 3.0]
+MaxExosphereParticlesPerSpecies = 0     # Per-rank/cycle cap; 0=no user cap [default: 0]
+
+# One entry per planetary species; paired electron/ion values should match.
+# Order: planetary e-, i+.
+NeutralSurfaceDensity    = 1e7      1e7        # Surface density [required if ns_planetary > 0]
+ExosphericScaleHeight    = 1.5      1.5        # Scale height [scaled] [required if ns_planetary > 0]
+PhotoionizationFrequency = 1.125e-11 1.125e-11 # Ionization rate [scaled] [required if ns_planetary > 0]
+MacroParticleWeightRatio = 25.0     25.0       # Weight factor [required if ns_planetary > 0]
+
+# %%%%%%%%%%%%%%%%%%%% BOUNDARY CONDITIONS %%%%%%%%%%%%%%%%%%%%
+# Phi BC: no effect (only copied into the HDF5 output settings).
+bcPHIfaceXright = 1                     # [default: 1]
+bcPHIfaceXleft  = 1                     # [default: 1]
+bcPHIfaceYright = 1                     # [default: 1]
+bcPHIfaceYleft  = 1                     # [default: 1]
+bcPHIfaceZright = 1                     # [default: 1]
+bcPHIfaceZleft  = 1                     # [default: 1]
+
+# EM BC: 0=perfect conductor, 1=perfect magnetic conductor, 2=open.
+bcEMfaceXright = 2                      # [required]
+bcEMfaceXleft  = 2                      # [required]
+bcEMfaceYright = 2                      # [required]
+bcEMfaceYleft  = 2                      # [required]
+bcEMfaceZright = 2                      # [required]
+bcEMfaceZleft  = 2                      # [required]
+
+yes_sal      = 1                        # Enable absorbing layers [default: 1]
+n_layers_sal = 3                        # Layer thickness in cells; X-right outflow uses max(3, n_layers_sal) [default: 3]
+
+# Particle BC: 0=exit, 1=mirror, 2=open inflow, 3=open outflow.
+bcPfaceXright = 3                       # [default: 1]
+bcPfaceXleft  = 2                       # [default: 1]
+bcPfaceYright = 2                       # [default: 1]
+bcPfaceYleft  = 2                       # [default: 1]
+bcPfaceZright = 2                       # [default: 1]
+bcPfaceZleft  = 2                       # [default: 1]
+
+ApplyInflowBcsEImage = 1                # Include inflow E terms [default: 1]
+planetReflectionType = 1                # 0=specular, 1=diffuse [default: 1]
+PlanetDiagnosticsCycle = 100            # Planet BC balance (data/PlanetBC.txt); <=0 disables [default: DiagnosticsOutputCycle]
+
+# %%%%%%%%%%%%%%%%%%%% NUMERICAL SOLVERS %%%%%%%%%%%%%%%%%%%%
+CGtol      = 1E-3                       # CG tolerance; current call disabled [default: 1e-3]
+GMREStol   = 1E-6                       # Maxwell GMRES/FGMRES tolerance [default: 1e-3]
+DivCleaningTol = 1E-7                   # div(E)/div(B) cleaning tolerance [default: 1e-6]
+NiterMover = 5                          # Predictor-corrector iterations [default: 3]
+
+# GPU Maxwell solver:
+SolverType  = GMRES                     # [default: GMRES]
+HaloOverlap = 1                         # Overlap the halo exchanges with computation [default: 0]
+
+# Chebyshev preconditioner of the div(E)/div(B) cleaning solves.
+PoissonChebMaxIter       = 20           # Preconditioner iterations [default: 20]
+PoissonChebRescaleEigMin = 1.0          # Lower-bound multiplier [default: 1.0]
+PoissonChebRescaleEigMax = 1.0          # Upper-bound multiplier [default: 1.0]
+PoissonChebEigRatio      = 300          # eigMin floor eigMax/value, 0: exact bounds [default: 300]
+
+# %%%%%%%%%%%%%%%%%%%% OUTPUT AND RESTART %%%%%%%%%%%%%%%%%%%%
+# Tags are joined with +; an empty tag writes nothing.
+# FieldOutputTag: B, E; Je, Ji, Je2, Ji3 (species 0-3 current), rho (total).
+# MomentsOutputTag: rho, J, P (PXX..PZZ), Q (heat flux) or one component
+# (PXX, Qxyz, ...) for all species; append a species index (rho0, J1, P2)
+# for one species or _tot (rho_tot, J_tot, P_tot, Q_tot) for the sum.
+# ParticlesOutputTag: position, velocity, q, ID; another token stops the run.
+# All the particles would take 2.3 TB per output. ParticlesOutputMaxPerCell writes
+# a random sample of each solar-wind species instead, at most 4 particles per
+# cell: up to 500 per macrocell, 49 GB per output for both. Their charges are
+# scaled to keep the charge of the cell: weight by q. Every planetary particle
+# is written, up to 25 GB per output. The outputs fall on the cycles of the
+# field output.
+FieldOutputCycle          = 500                 # Field/moment interval; <=0 disables [default: 100]
+FieldOutputTag            = B+E+rho              # Grid fields [default: empty]
+MomentsOutputTag          = rho+J+P              # Species moments [default: empty]
+ParticlesOutputCycle      = 2000                 # Particle interval; <=0 disables [default: 0]
+ParticlesOutputTag        = position+velocity+q  # Particle fields [default: empty]
+ParticlesOutputSpecies    = 1 1 1 1              # Species whose particles are written [default: all 1]
+ParticlesOutputMaxPerCell = 4 4 0 0              # Particles written per cell and species; 0=all [default: 0]
+DiagnosticsOutputCycle    = 100                  # Scalar interval [default: FieldOutputCycle]
+RestartOutputCycle        = 3000                 # Checkpoint interval; <=0 disables [default: 5000]
+CallFinalize              = 1                    # Final checkpoint if restart output enabled [default: true]

@@ -53,7 +53,7 @@ Before the loop, `Init` reads the input, builds the topology, selects the GPU, i
 | 11 | `MoverAwaitAndPclExchange` | Planet, injection, MPI exchange, exosphere, sort, remaining moments |
 | 12 | `CalculateB` | Faraday's law, open-face layers, ∇·B cleaning, interpolation to nodes, E(n) → E(n+1) |
 | 13 | `MomentsAwait` | Merge scheduling, ghost moment exchange, planet charge, outflow layer, species sums, hat moments |
-| 14 | `CollectProbes` | Sums of the probes from the other ranks, only where boxes cross subdomains |
+| 14 | `CollectProbes` | Sums of the probes from the other ranks: of the moving probes, and of stationary ones whose boxes lie on several ranks |
 | 15 | `outputCopyAsync` | Particle copies and particle sums for the next cycle's output |
 
 The probe steps run only on their cycles. E(n) stays in its array through steps 5 to 11, so the output of cycle n holds E, B and particles at the same time level. The equations are in [Field solver](field-solver.md).
@@ -68,29 +68,39 @@ The probe steps run only on their cycles. E(n) stays in its array through steps 
 
 ## Probes
 
-[`Probes`](output.md#probes) does not depend on the case, the solver or the species: it knows a value as a column (name and scale) and as node arrays on the GPU. `c_Solver` gives both: the columns once, and the arrays before each sample, since the solver can swap them. Its two tables in `iPIC3Dlib.cu` (`PROBED_FIELDS`, `PROBED_MOMENTS`) list E, B and the moments; a new value is one line there.
+[`Probes`](output.md#probes) is a set of probes, and does not depend on the case, the solver or the species: it knows a value as a column (name and scale) and as node arrays on the GPU. `c_Solver` holds one for the stationary probes and one for the moving ones, the same class with the same plan, kernels, messages and writer. It gives both the columns once, and the arrays before each sample, since the solver can swap them. Its two tables in `iPIC3Dlib.cu` (`PROBED_FIELDS`, `PROBED_MOMENTS`) list E, B and the moments; a new value is one line there.
 
-A sample is three calls of the time loop:
+A sample is three calls of the time loop, which go through the two sets:
 
-| Call | On the GPU and the host | With boxes on several ranks |
+| Call | On the GPU and the host | With messages |
 |---|---|---|
-| `SampleProbes` | Sets the arrays, queues the sums of this rank and their copy to the host | Posts the receives |
+| `SampleProbes` | Moves the moving probes; sets the arrays, queues the sums of this rank and their copy to the host | Posts the receives |
 | `SyncProbes` | Waits for the copy; adds the sums and hands the values to the writer | Starts the sends instead |
 | `CollectProbes` | Nothing | Waits for the sums of the other ranks, adds them and hands the values to the writer |
 
 | Class or file | Role |
 |---|---|
 | `Probes` | The three steps above, on each rank |
-| `ProbePlan` | Cells, weights, boxes and ranks of the probes, with integers from the input alone (`RankSplit`): every rank computes the same plan without communication |
+| `ProbesInput` | The options of a set |
+| `ProbeTrajectory` | Where a moving probe is at a time, and its velocity: on the line between two points of its file, or on an orbit (`ProbeOrbit`: the exact two-body solution, Kepler's equation by Newton steps). The sampling does not know which of the two a probe follows |
+| `ProbePlan` | Cells, weights, boxes and ranks of the probes where they are at a time, with integers from the input alone (`RankSplit`): every rank computes the same plan without communication |
 | `probeKernel` | GPU sums: one thread per value for CIC, one block per value and part of a box for averages |
-| `ProbeExchange` | Persistent messages of the sums, on a communicator of its own. Exists only if the box of some probe lies on several ranks, never without averaging |
+| `ProbeExchange` | Persistent messages of the sums of a plan, on a communicator of its own. Exists for moving probes, and for stationary ones if the box of some probe lies on several ranks, never without averaging |
 | `ProbeWriter` | Two buffers and a writer thread, which appends the samples of each probe of the rank to the file of that probe. The thread is that of an `AsyncOutput` of its own: that of the outputs completes its jobs in order, so the samples would wait behind a checkpoint |
+
+The two sets differ in two rules only:
+
+| | Stationary probes | Moving probes |
+|---|---|---|
+| Plan | Once, at startup | At each sample, from where the trajectories have the probes at its time |
+| Owner of a probe, which adds its sums and writes its file | The rank of its cell | Rank 0 (`kMovingProbeOwner`), wherever the probe is |
 
 - **E.** With θ = 1 the solver swaps the arrays of E, at each step, with those of the E the mover reads (smoothed if smoothing is on): E(n) is in the same arrays every second cycle only, so `SampleProbes` sets them at each sample. They always read E(n), never the E of the mover.
 - **When.** `SampleProbes` runs after `CalculateField`, whose ∇·E correction changes E(n). `SyncProbes` waits on the host before the particle exchange, whose species streams overwrite the moments.
 - **No ghost nodes.** A rank sums only its own cells, and each cell counts as the mean of its corners, so the sums of the ranks add up and no node is counted twice.
-- **No added synchronisation.** The receives are posted in `SampleProbes` and the sends start in `SyncProbes`. Every rank has started its sends when the particle exchange, which reduces over all ranks, ends: `CollectProbes` waits only for messages in flight.
+- **No added synchronisation in a sample.** The receives are posted in `SampleProbes` and the sends start in `SyncProbes`. Every rank has started its sends when the particle exchange, which reduces over all ranks, ends: `CollectProbes` waits only for messages in flight. The exception is the sample at which a moving probe comes to other ranks, below.
 - **Startup check.** With the messages of the samples, the ranks first send the probe of each sum, since the messages do not name it: the run stops if an owner would take it for another one, also when both have the same box. Then they send the number of cells of their parts and the sums of the cell indices: the run stops if those of a box do not add up to it. Either error names the probe.
+- **A moving probe on another rank.** Nothing is handed over: the position is a function of the time that every rank evaluates alike (the points of a file with the same sums and products of doubles, or an orbit with the sine and cosine of the C library, the same on nodes of the same processors), so each rank knows at every sample whether it has cells of the box. The pieces go to the GPU at each sample. While every box stays on the same ranks the plan and the messages stay as they are. When one comes to other ranks, every rank sets up the messages of the new plan and the check of the start runs again, inside `SampleProbes`: a few small messages to the owner and one reduction over all ranks, which every rank waits for.
 
 ## Memory
 

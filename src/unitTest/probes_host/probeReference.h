@@ -59,6 +59,36 @@ double probeReference(const std::array<int, 3>& cells,
   return sum / count;
 }
 
+/** A position of the domain moved away from its middle, from -0.75 L to
+ *  1.75 L along each axis: those near a face come to lie beyond it. Grid is
+ *  a ProbeGrid. */
+template <typename Grid>
+std::array<double, 3> beyondDomain(const Grid& grid, std::array<double, 3> x) {
+  for (int a = 0; a < 3; a++)
+    x[a] = 2.5 * x[a] - 0.75 * grid.length[a];
+  return x;
+}
+
+/** An orbit around the middle of the domain, tilted, which leaves it along
+ *  the shorter axes: from 0.2 of the shortest length to 0.45 of the longest,
+ *  a revolution in `period`. Orbit is a ProbeOrbit, Grid a ProbeGrid. */
+template <typename Orbit, typename Grid>
+Orbit domainOrbit(const Grid& grid, double period) {
+  Orbit orbit;
+  for (int a = 0; a < 3; a++)
+    orbit.centre[a] = 0.5 * grid.length[a];
+  orbit.periapsis =
+      0.2 * *std::min_element(grid.length.begin(), grid.length.end());
+  orbit.apoapsis =
+      0.45 * *std::max_element(grid.length.begin(), grid.length.end());
+  orbit.inclination = 35.0;
+  orbit.node = 20.0;
+  orbit.periapsisArgument = 50.0;
+  const double a = orbit.semiMajorAxis();
+  orbit.mu = 4.0 * M_PI * M_PI * a * a * a / (period * period);
+  return orbit;
+}
+
 /** Positions on the corners, the edges, the faces and in the middle of the
  *  domain (0, L / 2 or L on each axis), then `random` random ones, some of
  *  them on the first node of a subdomain along an axis. Grid is a

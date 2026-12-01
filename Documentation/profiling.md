@@ -21,7 +21,7 @@ The bracket splits the cycle into its stages, the steps of the [time loop](archi
 | `HeatFlux` | 3 | Heat-flux kernels and copies, if an output needs them |
 | `AnalysisStart` | 4 | Start of the data-analysis thread |
 | `FieldSolveE` | 5 | E solve |
-| `ProbeSample` | 6 | Launch of the sums of the [probes](output.md#probes) |
+| `ProbeSample` | 6 | Launch of the sums of the [probes](output.md#probes); the check of the messages when a moving probe comes to other ranks |
 | `AnalysisWait` | 7 | Wait for the data analysis |
 | `MoverLaunch` | 8 | Merging, launch of the movers |
 | `Output` | 9 | Output and diagnostics, while the GPU mover runs |

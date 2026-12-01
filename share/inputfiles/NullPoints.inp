@@ -116,6 +116,22 @@ MacrocellNy            = 0              # Common macrocell y size in cells [defa
 MacrocellNz            = 0              # Common macrocell z size in cells [default: 0]
 VelocitySpectraSpecies = 0 0            # Per-species enable mask [default: all 0]
 
+# %%%%%%%%%%%%%%%%%%%% PROBES %%%%%%%%%%%%%%%%%%%%
+# E, B and the species moments at fixed positions (stationary probes) and along
+# trajectories (moving probes). All keys: Documentation/output.md.
+StationaryProbeOutputCycle  = 0         # Sampling interval; <=0 disables [default: 0]
+StationaryProbeAverageCells = 0         # Half-widths cx cy cz in cells, or one for all; 0=CIC [default: 0]
+MovingProbeOutputCycle      = 0         # Sampling interval; <=0 disables [default: 0]
+MovingProbeAverageCells     = 0         # Half-widths cx cy cz in cells, or one for all; 0=CIC [default: 0]
+# Stationary probes, when on, need StationaryProbeNumber and
+# StationaryProbePositions (x y z of each probe). Moving probes need
+# MovingProbeNumber and MovingProbeTrajectories (for each probe a file of
+# "t x y z" lines, or the word orbit). A blank line ends a list.
+# Orbits need MovingProbeOrbitMu, MovingProbeOrbitPeriapsis and
+# MovingProbeOrbitApoapsis; MovingProbeOrbitCenter, MovingProbeOrbitInclination,
+# MovingProbeOrbitNode, MovingProbeOrbitPeriapsisArgument,
+# MovingProbeOrbitPeriapsisTime and MovingProbeOrbitSpeedup are optional.
+
 # %%%%%%%%%%%%%%%%%%%% BOUNDARY CONDITIONS %%%%%%%%%%%%%%%%%%%%
 # Phi BC: no effect (only copied into the HDF5 output settings).
 bcPHIfaceXright = 1                     # [default: 1]

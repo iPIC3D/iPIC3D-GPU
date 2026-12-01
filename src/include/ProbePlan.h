@@ -10,9 +10,9 @@
  * Every quantity a probe samples is on the nodes, and its value is a sum over
  * nodes of the product of one weight per axis:
  *
- * - On an axis of half-width 0 (ProbesAverageCells), the two nodes of the
- *   cell of the probe have the weights of the particles (CIC): 1 - xi and xi,
- *   xi in [0, 1] being the place of the probe in its cell.
+ * - On an axis of half-width 0 (AverageCells of its set), the two nodes of
+ *   the cell of the probe have the weights of the particles (CIC): 1 - xi and
+ *   xi, xi in [0, 1] being the place of the probe in its cell.
  * - On an axis of half-width c > 0, the probe averages the cells I - c to
  *   I + c around its cell I, cut at the domain (at periodic faces too). A cell
  *   counts as the mean of its two nodes, so the sum over the cells is that
@@ -22,13 +22,16 @@
  * The cells of a box on one rank are a piece. A piece has its own two ends
  * (1/2 each), so the sums of the pieces of a box add up to that of the box:
  * a cell belongs to one rank, no node is counted twice, and no piece reads
- * a ghost node. The rank of the cell of a probe owns it: it adds the sum of
- * its own piece and those that the other ranks of the box send
- * (totalProbeSums), and writes the value.
+ * a ghost node. One rank owns a probe: it adds the sum of its own piece, if
+ * it has one, and those that the other ranks of the box send
+ * (totalProbeSums), and writes the value. The owner of a stationary probe is
+ * the rank of its cell. A moving probe changes cell, box and ranks from a
+ * sample to the next, so kMovingProbeOwner owns it wherever it is, and
+ * writes one file for the whole run.
  *
- * The plan follows from the input alone, with integers for the cells and
- * their ranks, so every rank computes the same without communication, and
- * every probe has exactly one owner.
+ * The plan follows from the input and the time alone, with integers for the
+ * cells and their ranks, so every rank computes the same without
+ * communication, and every probe has exactly one owner.
  */
 
 #include "ProbesInput.h"
@@ -39,12 +42,26 @@
 #include <cstddef>
 #include <vector>
 
+/** The rank that owns the moving probes. */
+inline constexpr int kMovingProbeOwner = 0;
+
 /** The global grid, its decomposition, and the place of this rank in it. */
 struct ProbeGrid {
   std::array<int, 3> cells;     // global cells (nxc, nyc, nzc)
   std::array<int, 3> ranks;     // XLEN, YLEN, ZLEN
   std::array<int, 3> coords;    // of this rank
   std::array<double, 3> length; // Lx, Ly, Lz
+  /** Per axis, whether a moving probe that leaves the domain through a face
+   *  comes back through the opposite one. */
+  std::array<bool, 3> periodic{false, false, false};
+
+  /** Whether x along an axis is in the domain, its faces included; not if it
+   *  is no number. */
+  bool holds(int axis, double x) const { return x >= 0.0 && x <= length[axis]; }
+  /** Brings the position of a moving probe back into the domain through the
+   *  periodic faces. @return whether it is then in the domain: not beyond
+   *  another face. */
+  bool wrap(std::array<double, 3>& x) const;
 
   double spacing(int axis) const { return length[axis] / cells[axis]; }
   /** The cells of each rank along an axis. */
@@ -72,9 +89,13 @@ struct ProbeGrid {
   int rank() const { return rankOf(coords[0], coords[1], coords[2]); }
 };
 
-/** A probe, the same on every rank. Its id is its index in the input. */
+/** A probe where it is at a sample, the same on every rank. Its id is its
+ *  index in the input. A moving probe outside the domain has no cell: its
+ *  box and its ranks are empty. */
 struct Probe {
-  std::array<double, 3> position; // of the input
+  std::array<double, 3> position; // of the input, or of the trajectory
+                                  // (back in the domain on a periodic axis)
+  std::array<double, 3> velocity; // along the trajectory; 0 if stationary
   std::array<int, 3> cell;        // global
   std::array<double, 3> xi;       // place in the cell, in [0, 1]
   std::array<bool, 3> averaged;   // per axis: half-width > 0, otherwise CIC
@@ -87,9 +108,15 @@ struct Probe {
                                    // on a CIC axis, the middle of the box on
                                    // an averaged one
   double norm;                     // 1 / cells of the averaged axes
-  int owner;                       // rank of the cell
+  int owner;                       // rank of the cell, or kMovingProbeOwner
   std::vector<int> ranks;          // of the box, increasing
 
+  /** Whether the probe is in the domain, as every stationary one. */
+  bool inDomain() const { return !ranks.empty(); }
+  /** The cells of the box; none outside the domain. */
+  long long cells() const {
+    return (long long)boxCells[0] * boxCells[1] * boxCells[2];
+  }
   /** Whether the domain cuts the box. */
   bool cutAtDomain() const {
     for (const std::array<bool, 2>& sides : cut)
@@ -118,7 +145,9 @@ struct ProbeMessage {
 
 /** What a rank does for the probes. */
 struct ProbePlan {
-  std::vector<int> owned; // the probes of this rank (ids, increasing)
+  /** The probes that this rank owns (ids, increasing), with a piece on it
+   *  or not. */
+  std::vector<int> owned;
   /** The probe of each piece that this rank sums (pieceOf), by owner, then
    *  by probe: a message sends the contiguous pieces of its receiver, in
    *  the order in which the receiver expects them. */
@@ -130,8 +159,9 @@ struct ProbePlan {
   /** For each received sum, in the order of the receive messages, the index
    *  of its probe in owned. */
   std::vector<int> receivedOwned;
-  /** Whether the box of some probe lies on several ranks, so that the ranks
-   *  communicate: the same on every rank, never without averaging. */
+  /** Whether a rank other than its owner has cells of the box of some probe,
+   *  so that the ranks communicate: the same on every rank; for stationary
+   *  probes never without averaging. */
   bool exchange = false;
 };
 
@@ -152,9 +182,10 @@ inline void totalProbeSums(const ProbePlan& plan, const double* sums,
   add(plan.receivedOwned, received);
 }
 
-/** The probes of the input, each in the domain of the grid. */
-std::vector<Probe> locateProbes(const ProbesInput& input,
-                                const ProbeGrid& grid);
+/** The probes of the input where they are at a time, which only the moving
+ *  ones depend on. The stationary ones are in the domain of the grid. */
+std::vector<Probe> locateProbes(const ProbesInput& input, const ProbeGrid& grid,
+                                double time = 0.0);
 
 /** For each probe, the first probe of the same values, itself if none before
  *  it has them: on each axis the same position, or the same cell if the axis
@@ -165,7 +196,13 @@ std::vector<int> firstOfSameValues(const std::vector<Probe>& probes);
 ProbePiece pieceOf(const Probe& probe, const ProbeGrid& grid);
 
 /** The part of the rank at grid.coords in the sampling of the probes
- *  (locateProbes of a ProbesInput on this grid). */
+ *  (locateProbes of a ProbesInput on this grid, at a time). */
 ProbePlan planProbes(const std::vector<Probe>& probes, const ProbeGrid& grid);
+
+/** Whether the box of every probe is on the same ranks in the two lists,
+ *  those of the same moving probes at two times: the plan of every rank is
+ *  then the same at both, since the owner of a moving probe does not
+ *  change. */
+bool onSameRanks(const std::vector<Probe>& a, const std::vector<Probe>& b);
 
 #endif // PROBE_PLAN_H

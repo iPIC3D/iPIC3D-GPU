@@ -19,7 +19,10 @@
  *   field writers   each field backend of the build writes its files.
  *   cases           every initial condition runs and stays finite, and a
  *                   probe has the values of the field output, all of them, at
- *                   every cycle.
+ *                   every cycle: a stationary one, a moving one that
+ *                   comes to other ranks and through the stationary one,
+ *                   where the two have the same values, and one on an orbit
+ *                   around it, sped up.
  *   probes          the same with the other ways the solver advances E: no
  *                   smoothing, an odd number of its passes, theta below 1.
  *   test particles  the test species of a deck are written.
@@ -76,13 +79,41 @@ constexpr double kMaxDepositDifference = 1e-5;
  *  against a run without a restart, relative to the largest value. */
 constexpr double kMaxProbeDifference = 2e-7;
 constexpr double kMaxProbeRestartDifference = 1e-6;
-/** The place of the probe along each axis, in the box: in x and y, the
- *  corner of the subdomains of 2 x 2 ranks. */
+/** The place of the stationary probe along each axis, in the box: in x and
+ *  y, the corner of the subdomains of 2 x 2 ranks. */
 constexpr std::array<double, 3> kProbePlace = {0.5, 0.5, 0.37};
+/** The points of the trajectory of the moving probe: the cycle at which it
+ *  is at each, and the place in the box. It starts on a rank, is at
+ *  kProbePlace at kMeetCycle, and ends on a third rank. */
+struct MovingPoint {
+  int cycle;
+  std::array<double, 3> place;
+};
+constexpr int kMeetCycle = 1;
+constexpr MovingPoint kMovingPoints[] = {
+    {0, {0.2, 0.3, 0.37}}, {kMeetCycle, kProbePlace}, {3, {0.8, 0.2, 0.37}}};
+constexpr const char* kTrajectoryFile = "trajectory.txt";
+/** The orbit of the second moving probe, around kProbePlace, through the
+ *  four subdomains: its radii over the shorter of Lx and Ly, its node angle
+ *  in degrees, the cycles of a revolution without the speed-up, the cycle of
+ *  a periapsis, and the speed-up. */
+constexpr double kOrbitPeriapsis = 0.1, kOrbitApoapsis = 0.3;
+constexpr double kOrbitNode = 30.0;
+constexpr double kOrbitCycles = 18.0, kOrbitPeriapsisCycle = -1.5;
+constexpr double kOrbitSpeedup = 3.0;
+/** The halvings that solve Kepler's equation, from an interval of 2. */
+constexpr int kKeplerHalvings = 60;
 /** The bytes of the header of a probe record, and of its cycle in it. */
 constexpr size_t kProbeHeaderBytes = 32, kProbeCycleOffset = 4;
-/** The columns of the probes: of the fields, and of each species. */
+/** The columns of the probes: of the fields, and of each species; before
+ *  them, of a moving probe, x, y, z, its velocity and the cells of its
+ *  box. */
 constexpr int kProbeFieldColumns = 6, kProbeSpeciesColumns = 10;
+constexpr int kProbePlaceColumns = 7;
+/** Largest distance of a moving probe from its trajectory, over the length
+ *  of the box, and of its velocity from that of its orbit, over the speed:
+ *  the round-off of the line between two points, and of the orbit. */
+constexpr double kMaxPlaceDifference = 1e-12;
 /** Lines of a failed run's log that are printed. */
 constexpr size_t kLogTail = 25;
 
@@ -267,24 +298,136 @@ std::array<double, 3> boxOf(const std::string& text) {
           std::stod(deckValue(text, "Lz"))};
 }
 
-/** A probe at kProbePlace, sampled at every cycle. */
-Keys probeKeys(const std::string& text, const std::string& halfWidths) {
-  std::ostringstream at;
-  at.precision(17);
-  for (int a = 0; a < 3; a++)
-    at << kProbePlace[a] * boxOf(text)[a] << " ";
-  return {{"ProbesOutputCycle", "1"},
-          {"ProbesNumber", "1"},
-          {"ProbesPositions", at.str()},
-          {"ProbesAverageCells", halfWidths}};
+/** A number of an input list or of a trajectory, to the last bit. */
+std::string number(double value) {
+  std::ostringstream out;
+  out.precision(17);
+  out << value;
+  return out.str();
 }
 
-/** The samples of the one probe of a run: cycle and values. */
+/** A place in the box of a deck, as the numbers of an input list. */
+std::string placeText(const std::string& text,
+                      const std::array<double, 3>& place) {
+  const std::array<double, 3> box = boxOf(text);
+  std::string at;
+  for (int a = 0; a < 3; a++)
+    at += number(place[a] * box[a]) + " ";
+  return at;
+}
+
+/** The orbit of the second moving probe in a run of a deck, in the plane
+ *  z of its centre. */
+struct Orbit {
+  std::array<double, 3> centre;
+  double periapsis, apoapsis, mu, periapsisTime;
+};
+
+Orbit orbitOf(const std::string& text) {
+  const std::array<double, 3> box = boxOf(text);
+  const double length = std::min(box[0], box[1]);
+  const double dt = std::stod(deckValue(text, "dt"));
+  Orbit orbit;
+  for (int a = 0; a < 3; a++)
+    orbit.centre[a] = kProbePlace[a] * box[a];
+  orbit.periapsis = kOrbitPeriapsis * length;
+  orbit.apoapsis = kOrbitApoapsis * length;
+  const double a = 0.5 * (orbit.periapsis + orbit.apoapsis);
+  const double period = kOrbitCycles * dt;
+  orbit.mu = 4 * M_PI * M_PI * a * a * a / (period * period);
+  orbit.periapsisTime = kOrbitPeriapsisCycle * dt;
+  return orbit;
+}
+
+/** Where that orbit has the probe at a cycle, and its velocity, from
+ *  Kepler's equation solved by halving. */
+struct OrbitState {
+  std::array<double, 3> position, velocity;
+};
+
+OrbitState orbitState(const std::string& text, int cycle) {
+  const Orbit orbit = orbitOf(text);
+  const double a = 0.5 * (orbit.periapsis + orbit.apoapsis);
+  const double e =
+      (orbit.apoapsis - orbit.periapsis) / (orbit.apoapsis + orbit.periapsis);
+  const double b = a * std::sqrt(1 - e * e);
+  const double motion = std::sqrt(orbit.mu / (a * a * a));
+  const double time = cycle * std::stod(deckValue(text, "dt"));
+  const double M = kOrbitSpeedup * motion * (time - orbit.periapsisTime);
+  // E - e sin E grows with E, and E is within e of M
+  double low = M - 1, high = M + 1;
+  for (int half = 0; half < kKeplerHalvings; half++) {
+    const double E = 0.5 * (low + high);
+    (E - e * std::sin(E) < M ? low : high) = E;
+  }
+  const double E = 0.5 * (low + high);
+  const double rate = motion / (1 - e * std::cos(E));
+  // in the plane of the orbit, then turned by the node angle about z
+  const double x = a * (std::cos(E) - e), y = b * std::sin(E);
+  const double u = -rate * a * std::sin(E), v = rate * b * std::cos(E);
+  const double c = std::cos(kOrbitNode * M_PI / 180);
+  const double s = std::sin(kOrbitNode * M_PI / 180);
+  return {{orbit.centre[0] + c * x - s * y, orbit.centre[1] + s * x + c * y,
+           orbit.centre[2]},
+          {c * u - s * v, s * u + c * v, 0.0}};
+}
+
+/** A stationary probe at kProbePlace and two moving ones, on the trajectory
+ *  of writeTrajectory and on the orbit of orbitOf, all sampled at every
+ *  cycle. */
+Keys probeKeys(const std::string& text, const std::string& halfWidths) {
+  const Orbit orbit = orbitOf(text);
+  return {{"StationaryProbeOutputCycle", "1"},
+          {"StationaryProbeNumber", "1"},
+          {"StationaryProbePositions", placeText(text, kProbePlace)},
+          {"StationaryProbeAverageCells", halfWidths},
+          {"MovingProbeOutputCycle", "1"},
+          {"MovingProbeNumber", "2"},
+          {"MovingProbeTrajectories", std::string(kTrajectoryFile) + " orbit"},
+          {"MovingProbeAverageCells", halfWidths},
+          {"MovingProbeOrbitMu", number(orbit.mu)},
+          {"MovingProbeOrbitCenter", placeText(text, kProbePlace)},
+          {"MovingProbeOrbitPeriapsis", number(orbit.periapsis)},
+          {"MovingProbeOrbitApoapsis", number(orbit.apoapsis)},
+          {"MovingProbeOrbitNode", number(kOrbitNode)},
+          {"MovingProbeOrbitPeriapsisTime", number(orbit.periapsisTime)},
+          {"MovingProbeOrbitSpeedup", number(kOrbitSpeedup)}};
+}
+
+/** The trajectory of the moving probe of a run of a deck, in its folder:
+ *  kMovingPoints, with a comment and a blank line. */
+void writeTrajectory(const fs::path& dir, const std::string& text) {
+  fs::create_directories(dir);
+  const double dt = std::stod(deckValue(text, "dt"));
+  std::ofstream out(dir / kTrajectoryFile);
+  out << "# t x y z\n\n";
+  for (const MovingPoint& point : kMovingPoints)
+    out << number(point.cycle * dt) << " " << placeText(text, point.place)
+        << "# cycle " << point.cycle << "\n";
+}
+
+/** Where that trajectory has the probe at a cycle, along an axis, as a part
+ *  of the box. */
+double movingPlace(int cycle, int a) {
+  const MovingPoint* to = std::begin(kMovingPoints) + 1;
+  while (to + 1 < std::end(kMovingPoints) && to->cycle <= cycle)
+    to++;
+  const MovingPoint& from = to[-1];
+  const double part =
+      std::min(1.0, (double)(cycle - from.cycle) / (to->cycle - from.cycle));
+  return (1 - part) * from.place[a] + part * to->place[a];
+}
+
+/** The samples of a probe of a set of a run (stationary or moving): cycle
+ *  and values. */
 using ProbeSamples = std::vector<std::pair<int, std::vector<double>>>;
 
-ProbeSamples readProbe(const fs::path& dir, int values) {
+ProbeSamples readProbe(const fs::path& dir, const char* set, int id,
+                       int values) {
   ProbeSamples samples;
-  std::ifstream in(dir / "data" / "probes" / "probe0.bin", std::ios::binary);
+  std::ifstream in(dir / "data" / "probes" / set /
+                       ("probe" + std::to_string(id) + ".bin"),
+                   std::ios::binary);
   std::vector<double> data(values);
   for (char header[kProbeHeaderBytes]; in.read(header, sizeof(header));) {
     std::int32_t cycle;
@@ -343,11 +486,12 @@ VtkField readVtk(const fs::path& path) {
   return field;
 }
 
-/** The largest difference at a cycle between the values of the probe and
+/** The largest difference at a cycle between the values of a probe at x and
  *  those of its definition in the field output, over the largest value of
  *  each field; the column in name. */
 double probeDifference(const fs::path& dir, const std::string& text,
                        const std::array<int, 3>& halfWidth, int cycle,
+                       const std::array<double, 3>& x,
                        const std::vector<double>& values, std::string& name) {
   const std::string prefix = deckValue(text, "SimulationName") + "_";
   const std::string suffix = "_" + std::to_string(cycle) + ".vtk";
@@ -373,9 +517,6 @@ double probeDifference(const fs::path& dir, const std::string& text,
     const VtkField field = readVtk(dir / "data" / (prefix + quantity + suffix));
     const std::array<int, 3> cells = {field.nodes[0] - 1, field.nodes[1] - 1,
                                       field.nodes[2] - 1};
-    const std::array<double, 3> x = {kProbePlace[0] * box[0],
-                                     kProbePlace[1] * box[1],
-                                     kProbePlace[2] * box[2]};
     double largest = 0;
     for (int i = 0; i <= cells[0]; i++)
       for (int j = 0; j <= cells[1]; j++)
@@ -506,14 +647,15 @@ void testRestart(const Build& build) {
   if (store.empty())
     return;
   std::cout << "restart\n";
-  const Keys common =
-      kQuiet +
-      probeKeys(deckText(build.decks / kGem2D, gemKeys(2, 2, 8)), "0") +
-      Keys{{"RestartWriteMethod", store},
-           {"RestartOutputCycle", "4"},
-           {"CallFinalize", "1"}};
+  const std::string text = deckText(build.decks / kGem2D, gemKeys(2, 2, 8));
+  const Keys common = kQuiet + probeKeys(text, "0") +
+                      Keys{{"RestartWriteMethod", store},
+                           {"RestartOutputCycle", "4"},
+                           {"CallFinalize", "1"}};
   const fs::path whole = build.work / "restart_whole";
   const fs::path cut = build.work / "restart_cut";
+  writeTrajectory(whole, text);
+  writeTrajectory(cut, text);
   if (!runSolver(build, whole, kGem2D, gemKeys(2, 2, 8) + common, kRanks) ||
       !runSolver(build, cut, kGem2D, gemKeys(2, 2, 4) + common, kRanks) ||
       !runSolver(build, cut, kGem2D, gemKeys(2, 2, 4) + common, kRanks, true))
@@ -526,20 +668,26 @@ void testRestart(const Build& build) {
   check(magnetic < kMaxRestartBDifference,
         "B energy at the restart cycle, rebuilt from node B: " + sci(magnetic));
   // the probes: node B, as it is in the checkpoint
-  const int values = kProbeFieldColumns + 4 * kProbeSpeciesColumns;
-  const ProbeSamples pa = readProbe(whole, values), pb = readProbe(cut, values);
-  const bool cycles = holdsCycles(pa, 8) && holdsCycles(pb, 8);
-  check(cycles, "the restart continues the probes, each cycle once");
-  double probes = cycles ? 0 : HUGE_VAL;
-  for (int v = 0; cycles && v < values; v++) {
-    double largest = 0;
-    for (const auto& sample : pa)
-      largest = std::max(largest, std::fabs(sample.second[v]));
-    probes = std::max(probes, std::fabs(pa[4].second[v] - pb[4].second[v]) /
-                                  (largest > 0 ? largest : 1));
+  for (const char* set : {"stationary", "moving"}) {
+    const int values = (set[0] == 'm' ? kProbePlaceColumns : 0) +
+                       kProbeFieldColumns + 4 * kProbeSpeciesColumns;
+    const ProbeSamples pa = readProbe(whole, set, 0, values),
+                       pb = readProbe(cut, set, 0, values);
+    const bool cycles = holdsCycles(pa, 8) && holdsCycles(pb, 8);
+    check(cycles, std::string("the restart continues the ") + set +
+                      " probe, each cycle once");
+    double probes = cycles ? 0 : HUGE_VAL;
+    for (int v = 0; cycles && v < values; v++) {
+      double largest = 0;
+      for (const auto& sample : pa)
+        largest = std::max(largest, std::fabs(sample.second[v]));
+      probes = std::max(probes, std::fabs(pa[4].second[v] - pb[4].second[v]) /
+                                    (largest > 0 ? largest : 1));
+    }
+    check(probes < kMaxProbeRestartDifference,
+          std::string("the ") + set +
+              " probe at the restart cycle: " + sci(probes));
   }
-  check(probes < kMaxProbeRestartDifference,
-        "the probes at the restart cycle: " + sci(probes));
 }
 
 void testDeposit(const Build& build) {
@@ -736,11 +884,14 @@ void testFieldWriters(const Build& build) {
 }
 
 /**
- * Runs the deck with a probe, interpolated or averaged, and compares all its
- * values with the field output at every cycle. These are consecutive: the
- * solver can swap E between two arrays at each step, so a wrong one would be
- * the right one at every second cycle. Some cycles correct div(E), and the
- * probe and the output then have the corrected E.
+ * Runs the deck with a stationary probe and two moving ones, with points
+ * and on an orbit, interpolated or averaged, and compares all their values
+ * with the field output at every cycle, those of the moving ones where their
+ * records have them. These are consecutive: the solver can swap E between
+ * two arrays at each step, so a wrong one would be the right one at every
+ * second cycle. Some cycles correct div(E), and the probes and the output
+ * then have the corrected E. At kMeetCycle the probe with points is where
+ * the stationary one is: interpolated, the two have the same values.
  */
 void runWithProbe(const Build& build, const std::string& name,
                   const std::string& deck, const Keys& setup, bool average) {
@@ -755,29 +906,77 @@ void runWithProbe(const Build& build, const std::string& name,
                        {"MomentsOutputTag", "rho+J+P"},
                        {"PoissonCorrection", "yes"},
                        {"PoissonCorrectionCycle", "2"}};
+  writeTrajectory(dir, text);
   if (!runSolver(build, dir, deck, setup + output + probeKeys(text, widths),
                  kRanks))
     return;
   check(readConserved(dir).finite(), name + ": diagnostics finite");
   const int ns = std::stoi(deckValue(text, "ns"));
   const int cycles = std::stoi(deckValue(text, "ncycles"));
-  const ProbeSamples samples =
-      readProbe(dir, kProbeFieldColumns + ns * kProbeSpeciesColumns);
-  double worst = holdsCycles(samples, cycles) ? 0 : HUGE_VAL;
-  std::string where = "no samples of the cycles";
-  for (int cycle = 0; worst < HUGE_VAL && cycle < cycles; cycle++) {
-    std::string column;
-    const double difference = probeDifference(dir, text, halfWidth, cycle,
-                                              samples[cycle].second, column);
-    if (!(difference < worst)) { // also a NaN
-      worst = difference;
-      where = column + " at cycle " + std::to_string(cycle);
+  const int values = kProbeFieldColumns + ns * kProbeSpeciesColumns;
+  const std::array<double, 3> box = boxOf(text);
+  // the stationary probe, the moving one with points, the one on the orbit
+  const struct {
+    const char* name;
+    const char* set;
+    int id;
+  } probes[] = {{"stationary", "stationary", 0},
+                {"moving", "moving", 0},
+                {"orbiting", "moving", 1}};
+  std::vector<double> met[2]; // the values of the first two at kMeetCycle
+  bool onTrajectory = true;
+  for (int p = 0; p < 3; p++) {
+    const int place = p > 0 ? kProbePlaceColumns : 0;
+    const ProbeSamples samples =
+        readProbe(dir, probes[p].set, probes[p].id, place + values);
+    double worst = holdsCycles(samples, cycles) ? 0 : HUGE_VAL;
+    std::string where = "no samples of the cycles";
+    for (int cycle = 0; worst < HUGE_VAL && cycle < cycles; cycle++) {
+      const std::vector<double>& row = samples[cycle].second;
+      // the stationary probe is at its place; a moving one is where its
+      // record has it, which is on its trajectory: its points, or its
+      // orbit, then with the velocity of the orbit
+      std::array<double, 3> x;
+      const OrbitState orbit = orbitState(text, cycle);
+      const double speed = std::hypot(orbit.velocity[0], orbit.velocity[1]);
+      for (int a = 0; a < 3; a++) {
+        x[a] = p == 0 ? kProbePlace[a] * box[a] : row[a];
+        if (p == 1)
+          onTrajectory = onTrajectory &&
+                         std::fabs(x[a] - movingPlace(cycle, a) * box[a]) <=
+                             kMaxPlaceDifference * box[a];
+        if (p == 2)
+          onTrajectory = onTrajectory &&
+                         std::fabs(x[a] - orbit.position[a]) <=
+                             kMaxPlaceDifference * box[a] &&
+                         std::fabs(row[3 + a] - orbit.velocity[a]) <=
+                             kMaxPlaceDifference * speed;
+      }
+      const std::vector<double> sampled(row.begin() + place, row.end());
+      if (p < 2 && cycle == kMeetCycle)
+        met[p] = sampled;
+      std::string column;
+      const double difference =
+          probeDifference(dir, text, halfWidth, cycle, x, sampled, column);
+      if (!(difference < worst)) { // also a NaN
+        worst = difference;
+        where = column + " at cycle " + std::to_string(cycle);
+      }
     }
+    check(worst < kMaxProbeDifference,
+          name + ": the " + probes[p].name + " probe, half-widths " + widths +
+              "has the values of the field output: " + sci(worst) + " (" +
+              where + ")");
   }
-  check(worst < kMaxProbeDifference,
-        name + ": the probe, half-widths " + widths +
-            "has the values of the field output: " + sci(worst) + " (" + where +
-            ")");
+  check(onTrajectory,
+        name + ": the moving probes are on their trajectories at every "
+               "cycle, the orbiting one with the velocity of its orbit");
+  // interpolated: the same sum of the same nodes, to the last bit (the
+  // owners of the two add the sums of an average in another order)
+  if (!average)
+    check(!met[0].empty() && met[0] == met[1],
+          name + ": the moving probe has the values of the stationary one "
+                 "where they meet");
 }
 
 void testCases(const Build& build) {

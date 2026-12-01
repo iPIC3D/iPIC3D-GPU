@@ -36,6 +36,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdarg>
+#include <fstream>
 #include <math.h>
 #include <mpi.h>
 #include <numeric>
@@ -61,6 +62,9 @@ constexpr bool kBuildHasParallelHDF5 = false;
 // restart length and the fields of a halo batch per direction.
 constexpr double kGmresM = 20.0;       // EMfields3D::GMRES_M
 constexpr double kHaloMaxBatch = 64.0; // EMfields3D::HALO_MAX_BATCH
+// The points round the orbit of a probe at which Print looks whether it
+// leaves the domain.
+constexpr int kOrbitPrintPoints = 360;
 
 // order must agree with Enum in Collective.h
 static const char* enumNames[] = {
@@ -120,17 +124,22 @@ bool readList(const std::string& text, std::vector<T>& read) {
     T value;
     if (!(iss >> value) || !(iss.eof() || std::isspace(iss.peek())))
       return false;
+    // some C++ libraries read "inf" and "nan" as numbers
+    if constexpr (std::is_floating_point_v<T>)
+      if (!std::isfinite(value))
+        return false;
     read.push_back(value);
   }
   return true;
 }
 
-/** Per-species values of an optional input list "a b c ...": absent, it
- *  keeps `values`; one value goes to every species, otherwise one value per
- *  species. @return false for another number of values or a value that is
- *  not a number of the type (out of its range too). */
+/** The values of an optional input list "a b c ..." for the items of
+ *  `values` (the species, the orbits of the probes): absent, it keeps them;
+ *  one value goes to every item, otherwise one value per item. @return false
+ *  for another number of values or a value that is not a number of the type
+ *  (out of its range too). */
 template <typename T>
-bool readSpeciesList(const ConfigFile& config, const char* key,
+bool readListPerItem(const ConfigFile& config, const char* key,
                      std::vector<T>& values) {
   std::vector<T> read;
   if (!readList(config.read<std::string>(key, std::string()), read))
@@ -424,7 +433,7 @@ void Collective::ReadInput(const ConfigFile& config) {
     // by default
     std::vector<int> particleSpecies(ns, 1);
     requireInput(
-        readSpeciesList(config, "ParticlesOutputSpecies", particleSpecies),
+        readListPerItem(config, "ParticlesOutputSpecies", particleSpecies),
         "ParticlesOutputSpecies needs one number, or one per species (%d)", ns);
     AllSpecies.resize(ns);
     std::iota(AllSpecies.begin(), AllSpecies.end(), 0);
@@ -439,7 +448,7 @@ void Collective::ReadInput(const ConfigFile& config) {
     // the particle output writes at most this many particles of each
     // species in a cell, 0: all of them (particleOutputSelect.cuh)
     ParticlesOutputMaxPerCell.assign(ns, 0);
-    requireInput(readSpeciesList(config, "ParticlesOutputMaxPerCell",
+    requireInput(readListPerItem(config, "ParticlesOutputMaxPerCell",
                                  ParticlesOutputMaxPerCell) &&
                      std::all_of(ParticlesOutputMaxPerCell.begin(),
                                  ParticlesOutputMaxPerCell.end(),
@@ -451,7 +460,7 @@ void Collective::ReadInput(const ConfigFile& config) {
     // u < this fraction (particleOutputSelect.cuh), ParticlesOutputMaxPerCell
     // then ignored: 1 all, 0 none; -1 off
     ParticlesOutputTrackedFraction.assign(ns, -1.0);
-    requireInput(readSpeciesList(config, "ParticlesOutputTrackedFraction",
+    requireInput(readListPerItem(config, "ParticlesOutputTrackedFraction",
                                  ParticlesOutputTrackedFraction) &&
                      std::all_of(ParticlesOutputTrackedFraction.begin(),
                                  ParticlesOutputTrackedFraction.end(),
@@ -845,7 +854,7 @@ void Collective::readDataAnalysisInput(const ConfigFile& config) {
   auto readSpeciesMask = [&](const char* key, int all, const char* switchKey,
                              bool on, std::vector<int>& mask) {
     mask.assign(ns, all);
-    requireSpeciesList(readSpeciesList(config, key, mask), key);
+    requireSpeciesList(readListPerItem(config, key, mask), key);
     requireInput(!on || std::any_of(mask.begin(), mask.end(),
                                     [](int s) { return s != 0; }),
                  "%s = 1 needs a species in %s", switchKey, key);
@@ -864,13 +873,13 @@ void Collective::readDataAnalysisInput(const ConfigFile& config) {
     in.histogramMax[s] =
         qom[s] < 0 ? kHistogramVmaxElectrons : kHistogramVmaxIons;
   requireSpeciesList(
-      readSpeciesList(config, "VelocityHistogramMax", in.histogramMax),
+      readListPerItem(config, "VelocityHistogramMax", in.histogramMax),
       "VelocityHistogramMax");
   in.histogramMin.resize(ns);
   for (int s = 0; s < ns; s++)
     in.histogramMin[s] = -in.histogramMax[s];
   requireSpeciesList(
-      readSpeciesList(config, "VelocityHistogramMin", in.histogramMin),
+      readListPerItem(config, "VelocityHistogramMin", in.histogramMin),
       "VelocityHistogramMin");
   for (int s = 0; s < ns; s++)
     requireInput(in.histogramMax[s] > 0 &&
@@ -979,60 +988,191 @@ bool Collective::particle_output_requested() const {
   return !particle_output_is_off() && ParticlesOutputArrays.any();
 }
 void Collective::readProbesInput(const ConfigFile& config) {
-  ProbesInput& in = probes_;
-  in = ProbesInput();
   // the numbers of an optional list
-  const auto readNumbers = [&](const char* key, const char* absent,
+  const auto readNumbers = [&](const string& key, const char* absent,
                                auto& values) {
     using T = typename std::decay_t<decltype(values)>::value_type;
     const string text = config.read<string>(key, absent);
     requireInput(readList(text, values),
-                 "%s needs %s separated by spaces, not \"%s\"", key,
+                 "%s needs %s separated by spaces, not \"%s\"", key.c_str(),
                  std::is_integral_v<T> ? "integers" : "numbers", text.c_str());
   };
-  std::vector<int> cycle, number, halfWidth;
-  readNumbers("ProbesOutputCycle", "0", cycle);
-  requireInput(cycle.size() == 1,
-               "ProbesOutputCycle needs one number, the interval in cycles (0: "
-               "off)");
-  in.cycle = cycle[0];
-  if (!in.on())
-    return;
+  for (const bool moving : {false, true}) {
+    ProbesInput& in = probes_[moving];
+    in = ProbesInput();
+    in.moving = moving;
+    const string keys = moving ? "MovingProbe" : "StationaryProbe";
+    const string cycleKey = keys + "OutputCycle",
+                 widthKey = keys + "AverageCells", numberKey = keys + "Number";
+    std::vector<int> cycle, number, halfWidth;
+    readNumbers(cycleKey, "0", cycle);
+    requireInput(cycle.size() == 1,
+                 "%s needs one number, the interval in cycles (0: off)",
+                 cycleKey.c_str());
+    in.cycle = cycle[0];
+    if (!in.on())
+      continue;
 
-  readNumbers("ProbesAverageCells", "0", halfWidth);
-  requireInput((halfWidth.size() == 1 || halfWidth.size() == 3) &&
-                   std::all_of(halfWidth.begin(), halfWidth.end(),
-                               [](int c) { return c >= 0; }),
-               "ProbesAverageCells needs one number, or three (cx cy cz), at "
-               "least 0");
-  for (int a = 0; a < 3; a++)
-    in.halfWidth[a] = halfWidth[halfWidth.size() == 1 ? 0 : a];
+    readNumbers(widthKey, "0", halfWidth);
+    requireInput((halfWidth.size() == 1 || halfWidth.size() == 3) &&
+                     std::all_of(halfWidth.begin(), halfWidth.end(),
+                                 [](int c) { return c >= 0; }),
+                 "%s needs one number, or three (cx cy cz), at least 0",
+                 widthKey.c_str());
+    for (int a = 0; a < 3; a++)
+      in.halfWidth[a] = halfWidth[halfWidth.size() == 1 ? 0 : a];
 
-  // The number of probes is required: a blank line ends the list of the
-  // positions (ConfigFile), and would otherwise drop the others unnoticed
-  readNumbers("ProbesNumber", "0", number);
-  requireInput(number.size() == 1 && number[0] >= 1,
-               "ProbesOutputCycle = %d needs ProbesNumber, the number of "
-               "probes, at least 1",
-               in.cycle);
-  std::vector<double> positions;
-  readNumbers("ProbesPositions", "", positions);
-  requireInput(positions.size() == 3 * (size_t)number[0],
-               "ProbesPositions needs x y z of each of the ProbesNumber = %d "
-               "probes, %zu numbers, not %zu (a blank line ends the list)",
-               number[0], 3 * (size_t)number[0], positions.size());
-  const char* axes = "xyz";
-  const double length[3] = {Lx, Ly, Lz};
-  in.positions.resize(number[0]);
-  for (int p = 0; p < number[0]; p++)
-    for (int a = 0; a < 3; a++) {
-      const double x = positions[3 * (size_t)p + a];
-      requireInput(x >= 0.0 && x <= length[a],
-                   "ProbesPositions: %c = %g of probe %d (they count from 0) "
-                   "is not in [0, L%c] = [0, %g]",
-                   axes[a], x, p, axes[a], length[a]);
-      in.positions[p][a] = x;
+    // The number of probes is required: a blank line ends a list
+    // (ConfigFile), and would otherwise drop the others unnoticed
+    readNumbers(numberKey, "0", number);
+    requireInput(number.size() == 1 && number[0] >= 1,
+                 "%s = %d needs %s, the number of probes, at least 1",
+                 cycleKey.c_str(), in.cycle, numberKey.c_str());
+    if (moving) {
+      std::istringstream names(
+          config.read<string>("MovingProbeTrajectories", ""));
+      std::vector<string> files;
+      for (string file; names >> file;)
+        files.push_back(file);
+      requireInput(files.size() == (size_t)number[0],
+                   "MovingProbeTrajectories needs the file of each of the "
+                   "MovingProbeNumber = %d probes, or the word %s for a probe "
+                   "on an orbit, not %zu of them (a blank line ends the list)",
+                   number[0], kProbeOrbitName, files.size());
+      // the orbits, in the order of their probes
+      const std::vector<ProbeOrbit> orbits = readProbeOrbits(
+          config, std::count(files.begin(), files.end(), kProbeOrbitName));
+      size_t orbit = 0;
+      for (const string& file : files) {
+        if (file == kProbeOrbitName) {
+          in.trajectories.emplace_back();
+          in.trajectories.back().orbit = orbits[orbit++];
+        } else {
+          in.trajectories.push_back(readProbeTrajectory(file));
+        }
+      }
+      continue;
     }
+    std::vector<double> positions;
+    readNumbers("StationaryProbePositions", "", positions);
+    requireInput(positions.size() == 3 * (size_t)number[0],
+                 "StationaryProbePositions needs x y z of each of the "
+                 "StationaryProbeNumber = %d probes, %zu numbers, not %zu (a "
+                 "blank line ends the list)",
+                 number[0], 3 * (size_t)number[0], positions.size());
+    const char* axes = "xyz";
+    const ProbeGrid grid = getProbeGrid({0, 0, 0});
+    in.positions.resize(number[0]);
+    for (int p = 0; p < number[0]; p++)
+      for (int a = 0; a < 3; a++) {
+        const double x = positions[3 * (size_t)p + a];
+        requireInput(grid.holds(a, x),
+                     "StationaryProbePositions: %c = %g of probe %d (they "
+                     "count from 0) is not in [0, L%c] = [0, %g]",
+                     axes[a], x, p, axes[a], grid.length[a]);
+        in.positions[p][a] = x;
+      }
+  }
+}
+
+ProbeTrajectory Collective::readProbeTrajectory(const string& file) const {
+  const char* key = "MovingProbeTrajectories";
+  ProbeTrajectory trajectory;
+  trajectory.file = file;
+  // its name is written in the JSON descriptions as it is
+  requireInput(file.find_first_of("\"\\") == string::npos,
+               "%s: the file name %s has a quote or a backslash", key,
+               file.c_str());
+  std::ifstream in(file);
+  requireInput(in.good(), "%s: cannot read the trajectory %s", key,
+               file.c_str());
+  string line;
+  for (int number = 1; std::getline(in, line); number++) {
+    std::vector<double> point;
+    const bool numbers = readList(line.substr(0, line.find('#')), point);
+    if (numbers && point.empty())
+      continue;
+    requireInput(numbers && point.size() == 4,
+                 "%s: line %d of %s needs t x y z, four numbers, not \"%s\"",
+                 key, number, file.c_str(), line.c_str());
+    requireInput(trajectory.time.empty() || point[0] > trajectory.time.back(),
+                 "%s: line %d of %s has the time %g, not after that of the "
+                 "point before it",
+                 key, number, file.c_str(), point[0]);
+    trajectory.time.push_back(point[0]);
+    trajectory.position.push_back({point[1], point[2], point[3]});
+  }
+  // a read that fails ends the lines as the end of the file does
+  requireInput(in.eof() && !in.bad(),
+               "%s: the trajectory %s cannot be read to its end", key,
+               file.c_str());
+  requireInput(!trajectory.time.empty(), "%s: the trajectory %s has no point",
+               key, file.c_str());
+  return trajectory;
+}
+
+std::vector<ProbeOrbit> Collective::readProbeOrbits(const ConfigFile& config,
+                                                    size_t count) const {
+  std::vector<ProbeOrbit> orbits(count);
+  if (count == 0)
+    return orbits;
+  // of the body, for every orbit
+  std::vector<double> mu, centre;
+  requireInput(readList(config.read<string>("MovingProbeOrbitMu", ""), mu) &&
+                   mu.size() == 1 && mu[0] > 0.0,
+               "MovingProbeOrbitMu needs one number above 0: G M of the body "
+               "that the probes orbit, in the units of the code");
+  requireInput(
+      readList(config.read<string>("MovingProbeOrbitCenter", ""), centre) &&
+          (centre.empty() || centre.size() == 3),
+      "MovingProbeOrbitCenter needs x y z, three numbers");
+  if (centre.empty())
+    centre = {x_center_planet, y_center_planet, z_center_planet};
+
+  // of each orbit: one value for all of them, or one each
+  const struct {
+    const char* key;
+    double ProbeOrbit::* value;
+  } lists[] = {
+      {"MovingProbeOrbitPeriapsis", &ProbeOrbit::periapsis},
+      {"MovingProbeOrbitApoapsis", &ProbeOrbit::apoapsis},
+      {"MovingProbeOrbitInclination", &ProbeOrbit::inclination},
+      {"MovingProbeOrbitNode", &ProbeOrbit::node},
+      {"MovingProbeOrbitPeriapsisArgument", &ProbeOrbit::periapsisArgument},
+      {"MovingProbeOrbitPeriapsisTime", &ProbeOrbit::periapsisTime},
+      {"MovingProbeOrbitSpeedup", &ProbeOrbit::speedup}};
+  for (const auto& list : lists) {
+    std::vector<double> values(count, ProbeOrbit().*list.value);
+    requireInput(readListPerItem(config, list.key, values),
+                 "%s needs one number, or one for each of the %zu probes on "
+                 "an orbit",
+                 list.key, count);
+    for (size_t k = 0; k < count; k++)
+      orbits[k].*list.value = values[k];
+  }
+  for (size_t k = 0; k < count; k++) {
+    ProbeOrbit& orbit = orbits[k];
+    orbit.mu = mu[0];
+    orbit.centre = {centre[0], centre[1], centre[2]};
+    // an ellipse, which a probe goes round in some time: not so thin, small
+    // or large that the doubles cannot tell
+    requireInput(orbit.periapsis > 0.0 && orbit.apoapsis >= orbit.periapsis &&
+                     orbit.eccentricity() < 1.0 && orbit.period() > 0.0 &&
+                     std::isfinite(orbit.period()),
+                 "MovingProbeOrbitPeriapsis = %g and MovingProbeOrbitApoapsis "
+                 "= %g of orbit %zu (they count from 0): the radii of an "
+                 "ellipse need 0 < periapsis <= apoapsis",
+                 orbit.periapsis, orbit.apoapsis, k);
+    requireInput(orbit.inclination >= 0.0 && orbit.inclination <= 180.0,
+                 "MovingProbeOrbitInclination = %g of orbit %zu (they count "
+                 "from 0) is not in [0, 180] degrees",
+                 orbit.inclination, k);
+    requireInput(orbit.speedup > 0.0,
+                 "MovingProbeOrbitSpeedup = %g of orbit %zu (they count from "
+                 "0) is not above 0",
+                 orbit.speedup, k);
+  }
+  return orbits;
 }
 
 bool Collective::diagnostics_due(int cycle) const {
@@ -1197,22 +1337,61 @@ void Collective::init_derived_parameters() {
   }
 }
 
-void Collective::printProbes() const {
-  const std::array<int, 3>& width = probes_.halfWidth;
-  const std::vector<Probe> probes =
-      locateProbes(probes_, getProbeGrid({0, 0, 0}));
-  cout << probes.size() << " every " << probes_.cycle << " cycles, ";
-  if (!probes_.averages())
-    cout << "CIC interpolation in their cells" << endl;
+void Collective::printProbes(const ProbesInput& input) const {
+  const std::array<int, 3>& width = input.halfWidth;
+  const ProbeGrid grid = getProbeGrid({0, 0, 0});
+  cout << input.count() << " every " << input.cycle << " cycles, ";
+  if (!input.averages())
+    cout << "CIC interpolation in their cells";
   else
     cout << "average over " << width[0] << " " << width[1] << " " << width[2]
-         << " cells on each side (0: CIC on that axis), "
+         << " cells on each side (0: CIC on that axis)";
+  if (input.moving) {
+    cout << ", written by subdomain " << kMovingProbeOwner << endl;
+    // whether a place is beyond a face through which no probe comes back
+    const auto outside = [&grid](std::array<double, 3> x) {
+      return !grid.wrap(x);
+    };
+    for (size_t p = 0; p < input.count(); p++) {
+      const ProbeTrajectory& trajectory = input.trajectories[p];
+      const ProbeOrbit& orbit = trajectory.orbit;
+      cout << "  probe " << p << ": ";
+      // between two points in the domain a probe is in it; an orbit is
+      // looked at all round, at even steps of the eccentric anomaly
+      bool leaves = std::any_of(trajectory.position.begin(),
+                                trajectory.position.end(), outside);
+      if (trajectory.orbits()) {
+        for (int k = 0; k < kOrbitPrintPoints; k++)
+          leaves =
+              leaves ||
+              outside(
+                  orbit.atAnomaly(2.0 * M_PI * k / kOrbitPrintPoints).position);
+        const double round = orbit.period() / orbit.speedup;
+        cout << "orbit around " << orbit.centre[0] << " " << orbit.centre[1]
+             << " " << orbit.centre[2] << " of periapsis " << orbit.periapsis
+             << " and apoapsis " << orbit.apoapsis << " (eccentricity "
+             << orbit.eccentricity() << "), the probe goes round in " << round
+             << " (" << round / dt << " cycles, speed-up " << orbit.speedup
+             << ")";
+      } else {
+        cout << trajectory.file << ", " << trajectory.time.size()
+             << " point(s) from t = " << trajectory.time.front() << " to "
+             << trajectory.time.back();
+      }
+      cout << (leaves ? ", leaves the domain (no values there)" : "") << endl;
+    }
+    return;
+  }
+  const std::vector<Probe> probes = locateProbes(input, grid);
+  if (input.averages())
+    cout << ", "
          << std::count_if(probes.begin(), probes.end(),
                           [](const Probe& p) { return p.cutAtDomain(); })
          << " cut at the domain, "
          << std::count_if(probes.begin(), probes.end(),
                           [](const Probe& p) { return p.onSeveralRanks(); })
-         << " on several ranks" << endl;
+         << " on several ranks";
+  cout << endl;
   // the probes of the same values as one before them
   const std::vector<int> first = firstOfSameValues(probes);
   std::vector<int> repeated;
@@ -1372,13 +1551,15 @@ void Collective::Print() {
          << endl;
   else
     cout << "off" << endl;
-  cout << "Probes            : ";
-  if (!probes_.on())
-    cout << "off" << endl;
-  else if (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
-    cout << "not in this build (BENCHMARK_MODE > 0)" << endl;
-  else
-    printProbes();
+  for (const ProbesInput& probes : probes_) {
+    cout << (probes.moving ? "Moving probes     : " : "Stationary probes : ");
+    if (!probes.on())
+      cout << "off" << endl;
+    else if (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
+      cout << "not in this build (BENCHMARK_MODE > 0)" << endl;
+    else
+      printProbes(probes);
+  }
   cout << "---------------------" << endl;
   cout << "EM Field Boundary Conditions" << endl;
   cout << "---------------------" << endl;

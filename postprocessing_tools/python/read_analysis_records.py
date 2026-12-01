@@ -28,9 +28,14 @@ region, by increasing bin, the first axis fastest) and which bins they are
 the region when smaller, see "index_encoding"). The GMM records keep the
 fitted regions only, and of each fit its active components.
 
-The probes (<SaveDirName>/probes) have the same format, with one record per
-sample: probe<id>.bin holds the samples of a probe, probes.json lists the
-probes and their files.
+The probes have the same format, with one record per sample: probe<id>.bin
+holds the samples of a probe, probes.json lists the probes and their files.
+The two sets of a run each have a folder, <SaveDirName>/probes/stationary and
+<SaveDirName>/probes/moving; a moving probe has, before its values, the
+columns x, y, z (where it is at the sample), vx, vy, vz (its velocity; on an
+orbit that of the orbit, without the speed-up) and cells (those of its box: 0
+outside the domain, where its values are NaN). Its values are in the simulation
+frame, not in its own: Documentation/output.md has the change of frame.
 
 Examples
 --------
@@ -51,14 +56,17 @@ for g in read_gmm("velocityGMM/subDomain0_gmm.bin", species=1):
 
 # The probes of a run, and the time series of one of them as text (a line of
 # names, then cycle, time and the columns, separated by a space):
-python read_analysis_records.py data/probes
-python read_analysis_records.py data/probes --probe 3 --text probe3.txt
+python read_analysis_records.py data/probes/stationary
+python read_analysis_records.py data/probes/moving --probe 3 --text probe3.txt
 
 from read_analysis_records import read_probes
-probes = read_probes("data/probes")   # or the .bin file of one probe
+probes = read_probes("data/probes/stationary")  # or the .bin of one probe
 by = probes["By"]                     # (samples, probes), as probes.time
 probes.sampled_at, probes.subdomain   # (probes, 3), (probes,)
 p = probes.thermal_pressure(1)        # species 1: (samples, probes, 3, 3)
+moving = read_probes("data/probes/moving")
+moving["x"], moving["vx"]             # where each probe is, its velocity
+moving["By"]                          # and By there
 """
 
 from __future__ import annotations
@@ -327,11 +335,17 @@ def is_gmm(path) -> bool:
 
 @dataclass
 class Probes:
-    """The samples of a probe or of the probes of a run, in the order of
-    their ids. probes["Ex"] is a column, (samples, probes)."""
-    id: np.ndarray          # (probes,), their index in ProbesPositions
-    position: np.ndarray    # (probes, 3), that of the input file
-    sampled_at: np.ndarray  # (probes, 3), the point the values are at
+    """The samples of a probe or of the probes of a set of a run (the
+    stationary ones or the moving ones), in the order of their ids.
+    probes["Ex"] is a column, (samples, probes); moving probes have the
+    columns "x", "y", "z", "vx", "vy", "vz" and "cells" too."""
+    id: np.ndarray          # (probes,), their index in the input file
+    position: np.ndarray    # (probes, 3), that of the input file; NaN for
+    #                         moving probes
+    sampled_at: np.ndarray  # (probes, 3), the point the values are at; NaN
+    #                         for moving probes
+    trajectory: list        # (probes,), of moving probes their file or
+    #                         "orbit"; None for stationary ones
     subdomain: np.ndarray   # (probes,), the rank that wrote their file last
     cycle: np.ndarray       # (samples,)
     time: np.ndarray        # (samples,)
@@ -386,8 +400,11 @@ def _read_probe(path: Path) -> Probes:
               (samples["probe"] != probe["id"]) |
               (samples["record_bytes"] != record.itemsize)):
         raise ValueError(f"{path}: records that are not those of its .json")
-    return Probes(np.array([probe["id"]]), np.array([probe["position"]]),
-                  np.array([probe["sampled_at"]]),
+    nowhere = [np.nan] * 3  # a moving probe has its place in its records
+    return Probes(np.array([probe["id"]]),
+                  np.array([probe.get("position", nowhere)]),
+                  np.array([probe.get("sampled_at", nowhere)]),
+                  [probe.get("trajectory")],
                   np.array([meta["subdomain_rank"]]),
                   samples["cycle"].astype(int),
                   samples["time"].astype(float), columns,
@@ -395,9 +412,10 @@ def _read_probe(path: Path) -> Probes:
 
 
 def read_probes(path) -> Probes:
-    """The samples of the probes of a run (its folder, <SaveDirName>/probes)
-    or of one probe (its .bin file). Of a run that was killed, the samples
-    that every probe has in its file."""
+    """The samples of the probes of a set of a run (its folder,
+    <SaveDirName>/probes/stationary or <SaveDirName>/probes/moving) or of one
+    probe (its .bin file). Of a run that was killed, the samples that every
+    probe has in its file."""
     path = Path(path)
     if not path.is_dir():
         return _read_probe(path)
@@ -412,6 +430,7 @@ def read_probes(path) -> Probes:
     def joined(name):
         return np.concatenate([getattr(probe, name) for probe in probes])
     return Probes(joined("id"), joined("position"), joined("sampled_at"),
+                  [probe.trajectory[0] for probe in probes],
                   joined("subdomain"), cycles, probes[0].time[kept[0]],
                   probes[0].columns,
                   np.concatenate([probe.data[k] for probe, k in
@@ -438,16 +457,20 @@ def list_probes(probes: Probes) -> None:
         if len(probes.cycle) else ""
     print(f"{len(probes.id)} probes, {len(probes.cycle)} samples{span}, "
           f"half-widths {probes.meta['average_cells']}")
-    print(f"{'probe':>6} {'subdomain':>9}  sampled at")
-    for i, rank, at in zip(probes.id, probes.subdomain, probes.sampled_at):
-        print(f"{i:6d} {rank:9d}  " + " ".join(f"{x:g}" for x in at))
+    moving = probes.trajectory[0] is not None
+    print(f"{'probe':>6} {'subdomain':>9}  "
+          + ("trajectory" if moving else "sampled at"))
+    for i, rank, at, trajectory in zip(probes.id, probes.subdomain,
+                                       probes.sampled_at, probes.trajectory):
+        print(f"{i:6d} {rank:9d}  "
+              + (trajectory if moving else " ".join(f"{x:g}" for x in at)))
     print("columns:", " ".join(probes.columns))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("path", help="a .bin records file, or the folder of "
-                        "the probes of a run")
+                        "a set of probes of a run")
     parser.add_argument("--probe", type=int, metavar="ID",
                         help="with --text: the probe to write")
     parser.add_argument("--text", metavar="FILE",

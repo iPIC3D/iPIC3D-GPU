@@ -12,7 +12,7 @@ Physical units and the scaling of written quantities are in [Units](units.md). C
 | Particles | `ParticlesOutputCycle` | `ParticlesOutputTag`, species of `ParticlesOutputSpecies` | `ParticlesWriteMethod` |
 | Checkpoints | `RestartOutputCycle`, and at the end with `CallFinalize` | Fields and all particles (test particles only with `shdf5`) | `RestartWriteMethod` |
 | Energy diagnostics | `DiagnosticsOutputCycle` | Energies, momentum, charge | Text |
-| [Probes](#probes) | `ProbesOutputCycle` | E, B and the moments of each species at fixed points | Binary records |
+| [Probes](#probes) | `StationaryProbeOutputCycle`, `MovingProbeOutputCycle` | E, B and the moments of each species at fixed points and along trajectories | Binary records |
 
 These outputs go to `SaveDirName`, the checkpoints to `RestartDirName`, and the [data-analysis](data-analysis.md) records to `DataAnalysisOutputDir`.
 
@@ -158,7 +158,7 @@ Fields are written on the global node grid `(nxc+1) × (nyc+1) × (nzc+1)`, exce
 | Test particles | serial HDF5 | `proc<rank>.hdf`: `/testparticles/species_<s>/{x,y,z,u,v,w,ID}/cycle_<N>`, with `s` counting on after the `ns` species |
 | Checkpoints | `adios2`, `shdf5` | See [Restart](restart.md#checkpoint-slots) |
 | Energy diagnostics | text | `ConservedQuantities.txt` |
-| [Probes](#probes) | binary, JSON | `probes/probe<id>.bin` with `.json`, `probes/probes.json` |
+| [Probes](#probes) | binary, JSON | In `probes/stationary` and `probes/moving`: `probe<id>.bin` with `.json`, `probes.json` |
 | Planet surface balance | text | `PlanetBC.txt`, see [Planet surface](boundary-conditions.md#planet-surface-dipole-dipole2d) |
 | Run record | text | `SimulationData.txt`, `particleNum<rank>.csv` (particles of each species, every cycle) |
 
@@ -216,24 +216,90 @@ Every `DiagnosticsOutputCycle` cycles, the last MPI rank appends a row to `Conse
 
 ## Probes
 
-Probes sample E, B and the moments of every species at fixed points, in any case. They replace no other output: a sample is small enough to take at every cycle.
+Probes sample E, B and the moments of every species at points of the domain, in any case. They replace no other output: a sample is small enough to take at every cycle. A run can have two sets of them, each with its own keys, interval, half-widths and files:
+
+- **Stationary probes** stay at the positions of the input file.
+- **Moving probes** follow [trajectories](#trajectories-of-the-moving-probes): each the points of a file, or an [orbit](#orbits-of-the-moving-probes) around a body.
 
 ```text
-ProbesOutputCycle  = 1               # sample at every cycle
-ProbesAverageCells = 0               # CIC interpolation
-ProbesNumber       = 2
-ProbesPositions    = 12.5 5.0 0.1    # x y z of probe 0
-                     20.0 5.0 0.1    # probe 1
+StationaryProbeOutputCycle  = 1               # sample at every cycle
+StationaryProbeAverageCells = 0               # CIC interpolation
+StationaryProbeNumber       = 2
+StationaryProbePositions    = 12.5 5.0 0.1    # x y z of probe 0
+                              20.0 5.0 0.1    # probe 1
+
+MovingProbeOutputCycle      = 1
+MovingProbeAverageCells     = 2 2 0           # mean over 5 x 5 cells, CIC along z
+MovingProbeNumber           = 3
+MovingProbeTrajectories     = flyby.txt orbit orbit   # a file of points, or an orbit
+```
+
+Check the `Stationary probes` and `Moving probes` lines printed at startup: a misspelt key is [ignored](input-file.md#syntax), and a set whose `OutputCycle` key is missing or misspelt is `off`. Each key belongs to one set:
+
+| Key | Default | Description |
+|---|---|---|
+| `StationaryProbeOutputCycle`, `MovingProbeOutputCycle` | `0` | Interval in cycles. `<= 0` switches the set off, and its other keys are not read |
+| `StationaryProbeAverageCells`, `MovingProbeAverageCells` | `0` | [Half-widths](#values-of-a-probe) `cx cy cz` in cells, or one number for the three |
+| `StationaryProbeNumber`, `MovingProbeNumber` | required | Number of probes of the set |
+| `StationaryProbePositions` | required | `x y z` of each probe, in the units of `Lx`, inside the box or on its faces |
+| `MovingProbeTrajectories` | required | For each probe, separated by spaces, the file of its points, or the word `orbit` for a probe on an [orbit](#orbits-of-the-moving-probes), which has its own keys. The files are paths from the working directory, without spaces, quotes or backslashes |
+
+A required key is needed only when its set is on. A list may take several lines, but **a blank line ends it**: the number of probes then does not match and the run stops. So does a wrong number of values, a value that is not a number, a negative half-width, a stationary position outside the box, a trajectory file that cannot be read and an orbit that is no ellipse. Startup prints, for the stationary probes, how many boxes are cut at the domain or lie on several ranks, and warns of probes that give the same values; for the moving ones, the points of each trajectory, or the eccentricity of its orbit and the cycles in which the probe goes round it, and whether it leaves the domain.
+
+### Trajectories of the moving probes
+
+A trajectory with points is a text file with one point per line, `t x y z`:
+
+```text
+# t      x     y    z
+  0.0    1.0   3.0  0.1
+120.0   45.0   7.0  0.1
+```
+
+- **Units.** `t` is the time of the code, `n dt` at cycle `n`. `x y z` are in the units of `Lx` from the corner of the box, like the stationary positions.
+- **Format.** The times increase. `#` starts a comment, blank lines are skipped.
+- **Between two points** the probe is on the line between them. Before the first point it waits there, and after the last one it stays there: a file of one point is a probe that does not move, and a straight flight needs two.
+- **Curves** need points close enough: the line between two points of an arc of radius `R`, a distance `s` apart, is at most `s²/8R` from it.
+- **Leaving the domain.** Along a periodic axis (`PERIODICX`, ...) the probe comes back through the opposite face, so a long straight line flies through a periodic box many times. Beyond any other face it has no values until it is back: its records then have `cells = 0` and NaN.
+
+Every rank reads the files at startup, so every node must see them, and computes the same positions from them, to the last bit: no rank is told where a probe is.
+
+### Orbits of the moving probes
+
+A probe on an orbit goes round a body on the ellipse of the two-body problem, which has the centre of the body at a focus. At each sample it is where the exact solution has it, from Kepler's equation:
+
+```text
+MovingProbeTrajectories           = orbit orbit
+MovingProbeOrbitMu                = 2.26e-7       # G M of the body
+MovingProbeOrbitCenter            = 32 32 32      # default: the planet
+MovingProbeOrbitPeriapsis         = 11.97 12.42   # one per orbit, or one for all
+MovingProbeOrbitApoapsis          = 16.15 57.7
+MovingProbeOrbitInclination       = 90
+MovingProbeOrbitNode              = 0             # from +x of the box
+MovingProbeOrbitPeriapsisArgument = 60 0
+MovingProbeOrbitPeriapsisTime     = 0
+MovingProbeOrbitSpeedup           = 1000
 ```
 
 | Key | Default | Description |
 |---|---|---|
-| `ProbesOutputCycle` | `0` | Interval in cycles. `<= 0` switches the probes off, and the other keys are not read |
-| `ProbesAverageCells` | `0` | [Half-widths](#values-of-a-probe) `cx cy cz` in cells, or one number for the three |
-| `ProbesNumber` | required | Number of probes |
-| `ProbesPositions` | required | `x y z` of each probe, in the units of `Lx`, inside the box or on its faces. The list may take several lines, but **a blank line ends it**: `ProbesNumber` then does not match and the run stops |
+| `MovingProbeOrbitMu` | required | `G M` of the body, in the units of the code, length³ / time²: `G M T0² / L0³` for a code length of `L0` and a code time of `T0` |
+| `MovingProbeOrbitCenter` | `x_center_planet y_center_planet z_center_planet` | Centre of the body, `x y z` in the box |
+| `MovingProbeOrbitPeriapsis`, `MovingProbeOrbitApoapsis` | required | Radii from the centre, in the units of `Lx`, with `0 < periapsis <= apoapsis` |
+| `MovingProbeOrbitInclination` | `0` | Degrees between the normal of the orbit (`r × v`) and `+z`, from 0 to 180: 90 is a polar orbit, above 90 a retrograde one |
+| `MovingProbeOrbitNode` | `0` | Degrees from `+x` towards `+y` to the ascending node, where the probe goes up through the plane `z` of the centre |
+| `MovingProbeOrbitPeriapsisArgument` | `0` | Degrees from that node to the periapsis, in the direction of motion |
+| `MovingProbeOrbitPeriapsisTime` | `0` | A time of the code at which the probe is at the periapsis; it may be negative |
+| `MovingProbeOrbitSpeedup` | `1` | How many times faster the probe goes round, above 0 |
 
-A wrong number of values, a value that is not a number, a negative half-width or a position outside the box stops the run. Startup prints how many boxes are cut at the domain or lie on several ranks, and warns of probes that give the same values.
+`Mu` and `Center` are those of the body, for every orbit. Each of the other keys takes one value for all the orbits, or one per orbit, in the order of the probes.
+
+- **Shape.** `a = (rp + ra) / 2` and `e = (ra − rp) / (ra + rp)`; a revolution of the orbit takes `2π sqrt(a³ / G M)`, its `period` in the files.
+- **Axes.** The angles are in the axes of the box. An orbit known in a frame whose `X` points against the flow of the box along `+x` (for a planet, towards the Sun) has a node angle 180 degrees larger here, plus the angle between the two frames about `z`, if any.
+- **Speed-up.** The probe goes round the same ellipse that many times faster, in the period over the speed-up, so that a run samples more of it. `vx vy vz` in its records stay the velocity of the orbit, without the speed-up: that of a spacecraft there, which the [change of frame](#frame-of-the-values) needs.
+- **Same processors.** An orbit needs the sine and the cosine of the C library, which every rank evaluates. The nodes of a run must have the same processors, so that every rank gets the same positions.
+
+An orbit can leave the domain as a trajectory with points can, with the same rule.
 
 ### Values of a probe
 
@@ -242,55 +308,103 @@ Each axis follows its own rule, so `2 2 0` averages along x and y, and interpola
 | Half-width | Value along that axis |
 |---|---|
 | `0` | Linear interpolation between the two nodes of the cell of the probe, with the **CIC weights** that the particles use to read the fields and to deposit the moments |
-| `c > 0` | Mean over the cells from `c` before the cell of the probe to `c` after it, where each cell counts as the mean of its nodes. The box is cut at the domain, **also at periodic faces**, so the value then belongs to the middle of what is left (`sampled_at` in the files) |
+| `c > 0` | Mean over the cells from `c` before the cell of the probe to `c` after it, where each cell counts as the mean of its nodes. The box is cut at the domain, **also at periodic faces**, so the value then belongs to the middle of what is left (`sampled_at` in the files of a stationary probe) |
 
-The cell of a probe at `x` is `floor(x / dx)`, and at `x = Lx` the last one. Rounding can give a position on a cell face to either cell; the files say which. Interpolation gives the same value from both, averages do not.
+The cell of a probe at `x` is `floor(x / dx)`, and at `x = Lx` the last one. Rounding can give a position on a cell face to either cell: the file of a stationary probe says which (`cell`), and for a moving one it is `floor(x / cell_size)` of each record. Interpolation gives the same value from both, averages do not. The box of a moving probe is around the cell it is in at the sample: it moves on by a whole cell when the probe does, and `cells` in each record counts those that the domain leaves of it.
 
-- **Time.** The values are those of cycle `n` at the time `n dt`, the same as the field output of that cycle: E (after the ∇·E correction, if any), B and the moments are at the same time. The mover reads E at `n + θ` instead.
+- **Time.** The values are those of cycle `n` at the time `n dt`, the same as the field output of that cycle: E (after the ∇·E correction, if any), B and the moments are at the same time. E is that of the solver, not smoothed. The mover reads another one, E at `n + θ`, [smoothed](field-solver.md#smoothing) if smoothing is on. A moving probe is where its trajectory has it at `n dt`.
 - **B** is the B of the nodes plus the external field, as in the field output.
 - **Moments** are those of each species, never summed over species, in the [written units](units.md#written-quantities): ρ is multiplied by 4π, and P is the second moment, with the bulk flow. It averages exactly; the [thermal pressure](units.md#derived-quantities) does not, so compute it from the averaged ρ, J and P. It then includes the differences of the bulk flow within the box.
 - **Planet and outflow layer.** Nodes there have the moments that the solver sets: see [Boundary conditions](boundary-conditions.md).
+- **Frame.** The values are those of the simulation frame, also for a moving probe: see [below](#frame-of-the-values).
+
+### Frame of the values
+
+Every value is in the **simulation frame**, where the grid and the planet are at rest, as in the field output. This holds for a moving probe too: its motion only changes where it samples, and E, J and P are **not transformed** to its frame. Its records have what the transformation needs: its velocity $\mathbf V$ = (`vx`, `vy`, `vz`), with E, B and the moments at the same place and time. For a probe much slower than light, as a spacecraft is:
+
+| Value | In the frame of the probe |
+|---|---|
+| E | $\mathbf E'=\mathbf E+\mathbf V\times\mathbf B/c$, with the `c` of the input file. Only the part of E perpendicular to B changes |
+| B, and ρ of a species | Unchanged |
+| J of a species | $\mathbf J'=\mathbf J-\rho\mathbf V$ |
+| P of a species | $P'_{ij}=P_{ij}-V_iJ_j-J_iV_j+\rho V_iV_j$ |
+
+- **ρ** is here the written one divided by 4π, a factor that J and P do not have.
+- The [thermal pressure](units.md#derived-quantities) is the same in both frames.
+- The formulas are linear in the sampled values, so they also hold for averages.
+- **On an orbit**, use `vx vy vz` as they are: the velocity of the orbit, without the speed-up. Do not multiply it by `MovingProbeOrbitSpeedup`, and do not take the velocity from the recorded positions, which change that many times faster: $\mathbf V\times\mathbf B$ would be too large by the same factor.
+- **With points**, `vx vy vz` is the slope of the line between two of them. If the times of the file are compressed, to fly the trajectory some number of times faster, divide `vx vy vz` by that number first.
+
+The [Python reader](#reading-the-probes) gives the values in the simulation frame too, with an example of the transformation of E.
 
 ### Communication
 
-With `ProbesAverageCells = 0` the probes make **no MPI call**: the 8 nodes of a cell are on the rank of the cell. The same holds for averages whose boxes all lie on one rank. Otherwise each rank sends the sums of its part of a box to the rank of the probe, 8 bytes per value whatever the size of the box, with buffers and messages set up once at startup. A box can reach any number of ranks.
+- **Stationary probes.** With `StationaryProbeAverageCells = 0` they make **no MPI call**: the 8 nodes of a cell are on the rank of the cell. The same holds for averages whose boxes all lie on one rank. Otherwise each rank sends the sums of its part of a box to the rank of the probe, 8 bytes per value whatever the size of the box, with buffers and messages set up once at startup. A box can reach any number of ranks.
+- **Moving probes.** Rank 0 owns them all, wherever they are, so that the file of a probe has one writer for the whole run. Each rank with cells of the box of a probe sends its sums to rank 0, also without averaging: one message per sample from each such rank, 8 bytes per value and probe. What happens when a probe comes to another rank: [Architecture](architecture.md#probes).
 
 ### Files of the probes
 
-Each probe has its own pair of files, written by the rank of its cell:
+The stationary probes write in `<SaveDirName>/probes/stationary` and the moving ones in `<SaveDirName>/probes/moving`. Each probe has its own pair of files there, written by the rank of its cell (stationary) or by rank 0 (moving):
 
-- **`probe<id>.bin`**: one record per sample, a 32-byte header (`magic`, `cycle`, `time`, `probe`, `values`, `record_bytes`), then `values` float64. The values are `Ex Ey Ez Bx By Bz`, then for each species `s` `rho_s Jx_s Jy_s Jz_s PXX_s PXY_s PXZ_s PYY_s PYZ_s PZZ_s`. `<id>` is the place of the probe in `ProbesPositions`, from 0, and is in every record (`probe`).
-- **`probe<id>.json`** describes it: the names of the values (`columns`), `qom` and `dt`, and the `probe`: its `id`, its `position`, the point its values are at (`sampled_at`), its `cell` and place in it (`xi`), and its box (`box_first_cell`, `box_cells`, `cells`, the sides that were `cut`). It also names the rank that writes the file and all the `subdomains` of the box.
-- **`probes.json`**, by rank 0: each probe with its file.
+- **`probe<id>.bin`**: one record per sample, a 32-byte header (`magic`, `cycle`, `time`, `probe`, `values`, `record_bytes`), then `values` float64. The values are `Ex Ey Ez Bx By Bz`, then for each species `s` `rho_s Jx_s Jy_s Jz_s PXX_s PXY_s PXZ_s PYY_s PYZ_s PZZ_s`. Those of a moving probe start with seven more, `x y z vx vy vz cells`: where it is at the sample, back in the domain along a periodic axis; its velocity, that of the line between two points (at rest before the first and after the last) or that of the orbit, without the speed-up; and the cells of its box (`0` outside the domain). `<id>` is the place of the probe in the list of its set, from 0, and is in every record (`probe`).
+- **`probe<id>.json`** describes it: the names of the values (`columns`), `qom` and `dt`, the rank that writes the file, and the `probe`. A stationary one has its `id`, its `position`, the point its values are at (`sampled_at`), its `cell` and place in it (`xi`), its box (`box_first_cell`, `box_cells`, `cells`, the sides that were `cut`) and all the `subdomains` of the box. A moving one has its `id` and its `trajectory`: the file, with the number of `points` and the `time` of the first and the last, or `orbit`, with the values of the orbit keys and its `semi_major_axis`, `eccentricity` and `period`.
+- **`probes.json`**, by rank 0: each probe of the set with its file.
 
-A sample of a probe takes `32 + 8 (6 + 10 ns)` bytes: 400 bytes with 4 species, so 100 probes sampled 100 000 times take 4 GB. The folder holds two files per probe.
+A sample of a stationary probe takes `32 + 8 (6 + 10 ns)` bytes: 400 bytes with 4 species, so 100 probes sampled 100 000 times take 4 GB. A moving one takes 56 bytes more. A folder holds two files per probe.
 
-A thread of its own appends the samples, with [`AsyncOutput`](#deferred-writing) `= 1`; with `0` the main thread writes them. A write opens the file of each probe of the rank once, for all the samples it holds. It happens when a 4 MB buffer is full, at the first sample taken 30 s or more after the first one in the buffer (unless the other buffer is still being written), before every checkpoint and at the end of the run. A run that is killed therefore loses only samples that a restart from its last checkpoint takes again (a crash of the node can lose more: nothing forces the files to the disk). The main thread waits only for a disk that falls a full buffer behind. A failed write (a full disk) is taken back, and the run stops.
+A thread of its own appends the samples of each set, with [`AsyncOutput`](#deferred-writing) `= 1`; with `0` the main thread writes them. A write opens the file of each probe of the rank once, for all the samples it holds. It happens when a 4 MB buffer is full, at the first sample taken 30 s or more after the first one in the buffer (unless the other buffer is still being written), before every checkpoint and at the end of the run. A run that is killed therefore loses only samples that a restart from its last checkpoint takes again (a crash of the node can lose more: nothing forces the files to the disk). The main thread waits only for a disk that falls a full buffer behind. A failed write (a full disk) is taken back, and the run stops.
 
 ### Probes on a restart
 
-- **The same probes, half-widths and species:** the samples from the restart cycle on are cut, then the files continue, with each cycle once. This holds on another decomposition too: a file belongs to its probe, whatever rank writes it.
-- **Anything else:** rank 0 warns and keeps the files of every probe as `*_before_cycle<N>.*`, and new ones start.
-- **Probes switched off:** rank 0 cuts the samples of every probe from the restart cycle on.
+The two sets restart independently, each by the same rule:
 
-At the restart cycle the values are those of the run without a restart. Afterwards they can differ, since a checkpoint holds only the B of the nodes, see [Restart](restart.md#checkpoint-content).
+- **The same probes, half-widths and species:** the samples from the restart cycle on are cut, then the files continue, with each cycle once. This holds on another decomposition too: a file belongs to its probe, whatever rank writes it. A moving probe is the same when its trajectory file has the same name, or when it is still on an orbit: the points and the orbit may change, since each record says where the probe was.
+- **Anything else:** rank 0 warns and keeps the files of every probe of the set as `*_before_cycle<N>.*`, and new ones start.
+- **Set switched off:** rank 0 cuts the samples of every probe of the set from the restart cycle on.
+
+A checkpoint holds nothing of the probes: a moving one is where its trajectory has it at the restart cycle. At that cycle the values are those of the run without a restart. Afterwards they can differ, since a checkpoint holds only the B of the nodes, see [Restart](restart.md#checkpoint-content).
 
 ### Reading the probes
 
-`postprocessing_tools/python/read_analysis_records.py` reads a run (its folder) or one probe (its `.bin` file):
+`postprocessing_tools/python/read_analysis_records.py` reads a set of a run (its folder) or one probe (its `.bin` file):
 
 ```python
+import numpy as np
 from read_analysis_records import read_probes
-probes = read_probes("data/probes")
+probes = read_probes("data/probes/stationary")
 probes["By"]                 # (samples, probes), with probes.time
 probes.sampled_at            # (probes, 3); probes.subdomain: their ranks
 probes.thermal_pressure(1)   # species 1: (samples, probes, 3, 3)
+moving = read_probes("data/probes/moving")
+moving["x"], moving["vx"]    # where each probe is, and its velocity
+moving["By"]                 # By there
+
+# E in the frame of each moving probe (c: that of the input file)
+def vector(name):            # (samples, probes, 3)
+    return np.stack([moving[name + a] for a in "xyz"], -1)
+c = 1.0
+E_probe = vector("E") + np.cross(vector("v"), vector("B")) / c
 ```
 
 ```shell
-python read_analysis_records.py data/probes                             # the probes
-python read_analysis_records.py data/probes --probe 3 --text probe3.txt # cycle, time, values
+python read_analysis_records.py data/probes/moving                             # the probes
+python read_analysis_records.py data/probes/moving --probe 3 --text probe3.txt # cycle, time, values
 ```
+
+### Plotting the trajectories
+
+`postprocessing_tools/python/plot_probe_trajectories.py` plots the moving probes in 3D, in the domain and around the planet. **Before a run** it needs the input file only, and shows where the probes will be at their samples. **After a run** it takes the probes too, and shows where they were:
+
+```shell
+python plot_probe_trajectories.py run.inp                                      # before the run
+python plot_probe_trajectories.py run.inp --cycles 20000                       # beyond ncycles, for restarts
+python plot_probe_trajectories.py run.inp data/probes/moving                   # after the run
+python plot_probe_trajectories.py run.inp data/probes/moving --probe 0 --save orbit.png
+```
+
+- **The prediction** starts at cycle 0 and has the same positions as the records of the run, up to rounding. Run the script where the run will start, since the trajectory files are paths from there. It refuses the [probe keys](#probes) of the trajectories that the run would refuse.
+- **What it prints:** for each probe, its samples, those outside the domain, its distances from the planet and, if any, its samples **inside the planet**, which the run does not check.
+- **Options:** `--probe ID` shows one probe (a plot has at most 8), `--view` sets where the plot is seen from, and `--save` writes it to a file. Without `--save` it opens on screen, where it can be turned.
 
 ## Test particles
 

@@ -300,7 +300,8 @@ c_Solver::c_Solver()
  */
 c_Solver::~c_Solver() {
   // before the fields they read, when Finalize() has not run
-  probes_.reset();
+  for (std::unique_ptr<Probes>& probes : probes_)
+    probes.reset();
 
 #if defined(USE_CATALYST) && IPIC3D_COMPILE_DISK_OUTPUT
   Adaptor::Finalize();
@@ -452,25 +453,26 @@ int c_Solver::Init(int argc, char** argv) {
     col->Print();
 #if IPIC3D_COMPILE_DISK_OUTPUT
     col->save(provenance);
-    // The folder of the probes, and the files of an earlier run in it: by
-    // rank 0 before the barrier below, so that they need no message
-    const ProbesInput& probes = col->getProbes();
-    const std::string probeFolder = probesFolder(SaveDirName);
-    if (probes.on()) {
-      const int aside =
-          prepareProbeFiles(probeFolder,
-                            describeProbes(probes, col->getProbeGrid({0, 0, 0}),
-                                           probeColumns(ns)),
-                            restart_status != 0, first_cycle);
-      if (aside > 0)
-        cerr << "[!] Warning: the files of " << aside << " probes in "
-             << probeFolder
-             << " are of other probes, half-widths or species than this "
-                "restart: they are kept as *_before_cycle"
-             << first_cycle << ".*" << endl;
-    } else if (restart_status != 0) {
-      // the samples that the restart would write again
-      cutProbeFiles(probeFolder, first_cycle);
+    // The folder of each set of probes, and the files of an earlier run in
+    // it: by rank 0 before the barrier below, so that they need no message
+    for (const ProbesInput& probes : col->getProbes()) {
+      const std::string probeFolder = probesFolder(SaveDirName, probes);
+      if (probes.on()) {
+        const int aside = prepareProbeFiles(
+            probeFolder,
+            describeProbes(probes, col->getProbeGrid({0, 0, 0}),
+                           probeColumns(ns)),
+            restart_status != 0, first_cycle);
+        if (aside > 0)
+          cerr << "[!] Warning: the files of " << aside << " probes in "
+               << probeFolder
+               << " are of other probes, half-widths or species than this "
+                  "restart: they are kept as *_before_cycle"
+               << first_cycle << ".*" << endl;
+      } else if (restart_status != 0) {
+        // the samples that the restart would write again
+        cutProbeFiles(probeFolder, first_cycle);
+      }
     }
 #else
     cout << "Benchmark mode " << BENCHMARK_MODE
@@ -706,8 +708,8 @@ int c_Solver::Init(int argc, char** argv) {
 
 void c_Solver::initProbes() {
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  const ProbesInput& input = col->getProbes();
-  if (!input.on())
+  const std::array<ProbesInput, 2>& inputs = col->getProbes();
+  if (!inputs[0].on() && !inputs[1].on())
     return;
 
   const std::array<int, 3> coords = {
@@ -732,30 +734,36 @@ void c_Solver::initProbes() {
   for (int s = 0; s < ns; s++)
     members << (s > 0 ? ", " : "") << col->getQOM(s);
   members << "],\n  \"dt\": " << col->getDt() << ",\n";
-  probes_ = std::make_unique<Probes>(
-      input, probeGrid, vct->getFieldComm(), probeColumns(ns),
-      ProbeOutput{probesFolder(SaveDirName), members.str(), restart_status != 0,
-                  col->getAsyncOutput(), first_cycle});
+  for (const ProbesInput& input : inputs)
+    if (input.on())
+      probes_[input.moving] = std::make_unique<Probes>(
+          input, probeGrid, vct->getFieldComm(), probeColumns(ns),
+          ProbeOutput{probesFolder(SaveDirName, input), members.str(),
+                      restart_status != 0, col->getAsyncOutput(), first_cycle});
 #endif
 }
 
 void c_Solver::SampleProbes(int cycle) {
-  if (!probes_ || !probes_->due(cycle))
-    return;
-  // E^n is where the solver has it at this cycle: with theta = 1 it swaps
-  // its arrays with those of the E of the mover at each step (gpuAdvanceE)
-  setProbeArrays(*EMf, ns, probes_->arrays());
-  probes_->sample(cycle, cycle * col->getDt(), solverDoneEvent);
+  for (const std::unique_ptr<Probes>& probes : probes_) {
+    if (!probes || !probes->due(cycle))
+      continue;
+    // E^n is where the solver has it at this cycle: with theta = 1 it swaps
+    // its arrays with those of the E of the mover at each step (gpuAdvanceE)
+    setProbeArrays(*EMf, ns, probes->arrays());
+    probes->sample(cycle, cycle * col->getDt(), solverDoneEvent);
+  }
 }
 
 void c_Solver::SyncProbes(int cycle) {
-  if (probes_ && probes_->due(cycle))
-    probes_->sync();
+  for (const std::unique_ptr<Probes>& probes : probes_)
+    if (probes && probes->due(cycle))
+      probes->sync();
 }
 
 void c_Solver::CollectProbes(int cycle) {
-  if (probes_ && probes_->due(cycle) && probes_->exchanges())
-    probes_->collect();
+  for (const std::unique_ptr<Probes>& probes : probes_)
+    if (probes && probes->due(cycle) && probes->exchanges())
+      probes->collect();
 }
 
 /**
@@ -2935,8 +2943,9 @@ void c_Solver::WriteOutput(int cycle) {
     awaitOutputCopy();
     prepareActiveRestartParticleCellMetadata();
     // a restart from this checkpoint goes on after the samples before it
-    if (probes_)
-      probes_->flush();
+    for (const std::unique_ptr<Probes>& probes : probes_)
+      if (probes)
+        probes->flush();
     // SoA data is already in host vectors after outputCopyAsync — no conversion
     // needed
     ioManager->writeRestart(cycle);
@@ -3591,10 +3600,11 @@ void c_Solver::Finalize() {
 
   // The last samples of the probes, in their files before the last
   // checkpoint is; the probes end before MPI, the GPU streams and the events
-  if (probes_) {
-    probes_->flush();
-    probes_.reset();
-  }
+  for (std::unique_ptr<Probes>& probes : probes_)
+    if (probes) {
+      probes->flush();
+      probes.reset();
+    }
 
   if (ioManager &&
       ioManager->getRestartBackend() != IOManager::RestartBackend::NONE &&

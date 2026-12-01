@@ -16,6 +16,7 @@ set(OUTPUT_DIR ${PROJECT_ROOT}/src/ipic3d/inputoutput)
 add_executable(probesHostTest
                ${CMAKE_CURRENT_SOURCE_DIR}/probesHostTest.cpp
                ${OUTPUT_DIR}/ProbePlan.cpp
+               ${OUTPUT_DIR}/ProbeTrajectory.cpp
                ${OUTPUT_DIR}/ProbeWriter.cpp
                ${OUTPUT_DIR}/AsyncOutput.cpp
                ${OUTPUT_DIR}/outputPrepare.cpp)

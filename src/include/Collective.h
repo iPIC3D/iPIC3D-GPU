@@ -75,12 +75,22 @@ private:
   /** Reads and checks the data-analysis options (after ns, qom, the cells
    *  and XLEN, YLEN, ZLEN). */
   void readDataAnalysisInput(const ConfigFile& config);
-  /** Reads and checks the probe options (after Lx, Ly, Lz, the cells and
-   *  XLEN, YLEN, ZLEN; before dx, dy, dz are set). */
+  /** Reads and checks the options of the two sets of probes (after Lx, Ly,
+   *  Lz, the cells and XLEN, YLEN, ZLEN; before dx, dy, dz are set). */
   void readProbesInput(const ConfigFile& config);
-  /** The probes of the run (Print): what they sample, and a warning of those
-   *  that give the same values. */
-  void printProbes() const;
+  /** The trajectory of a moving probe from a file of
+   *  MovingProbeTrajectories: lines of "t x y z" in increasing time, '#'
+   *  starts a comment. */
+  ProbeTrajectory readProbeTrajectory(const std::string& file) const;
+  /** The `count` orbits of moving probes, of the MovingProbeOrbit options:
+   *  Mu and Center of the body (the centre of the planet by default), then
+   *  for each orbit, or one for all, Periapsis, Apoapsis, Inclination, Node,
+   *  PeriapsisArgument, PeriapsisTime and Speedup. */
+  std::vector<ProbeOrbit> readProbeOrbits(const ConfigFile& config,
+                                          size_t count) const;
+  /** A set of probes of the run (Print): what they sample, a warning of the
+   *  stationary ones that give the same values, and the trajectories. */
+  void printProbes(const ProbesInput& probes) const;
 
 public:
   static const char* get_name_of_enum(int in);
@@ -160,11 +170,16 @@ public:
 
   /*! Data-analysis options (histograms, GMM, macrocell spectra) */
   const DataAnalysisInput& getDataAnalysis() const { return dataAnalysis_; }
-  /*! Probe options (Probes.h) */
-  const ProbesInput& getProbes() const { return probes_; }
+  /*! The options of the stationary probes, then of the moving ones
+   *  (Probes.h) */
+  const std::array<ProbesInput, 2>& getProbes() const { return probes_; }
   /*! The grid of the probes on the rank at coords in the decomposition */
   ProbeGrid getProbeGrid(const std::array<int, 3>& coords) const {
-    return {{nxc, nyc, nzc}, {XLEN, YLEN, ZLEN}, coords, {Lx, Ly, Lz}};
+    return {{nxc, nyc, nzc},
+            {XLEN, YLEN, ZLEN},
+            coords,
+            {Lx, Ly, Lz},
+            {PERIODICX, PERIODICY, PERIODICZ}};
   }
   bool getPERIODICX() const { return (PERIODICX); }
   bool getPERIODICY() const { return (PERIODICY); }
@@ -429,8 +444,8 @@ private:
   int ncycles;
   /*! data-analysis options */
   DataAnalysisInput dataAnalysis_;
-  /*! probe options */
-  ProbesInput probes_;
+  /*! probe options: the stationary probes, then the moving ones */
+  std::array<ProbesInput, 2> probes_;
   /*! physical space dimensions */
   int dim;
   /*! simulation box length - X direction */

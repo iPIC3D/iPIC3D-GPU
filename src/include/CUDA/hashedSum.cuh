@@ -3,61 +3,47 @@
 
 #include "cudaTypeDef.cuh"
 
+/** Spread counter contention across ten buckets. A particle keeps its index
+ *  within its bucket until extraction or compaction computes its final slot. */
 class hashedSum {
-
-private:
-  int bucketNum;
-  int bucket[10];
-
-private:
-  __host__ __device__ int hash(int key) { return key % bucketNum; }
-
 public:
-  __host__ hashedSum(int bucketNum) : bucketNum(bucketNum) {
-    // if(bucketNum > bucketSize)throw std::out_of_range("[!]hashedSum out of
-    // range");
-    resetBucket();
+  static constexpr int bucketCount = 10;
+  using Buckets = int[bucketCount];
+
+  __host__ __device__ static unsigned bucketOf(unsigned key) {
+    return key % bucketCount;
   }
 
-  // __device__ hashedSum(int bucketNum):bucketNum(bucketNum){
-  //     bucket = new int[bucketNum];
-  //     resetBucket();
-  // }
-
-  // __host__ hashedSum(int bucketNum, int* bucketCUDAPtr):bucketNum(bucketNum){
-  //     bucket = bucketCUDAPtr;
-  //     resetBucket();
-  // }
-
 #if defined(__CUDACC__) || defined(__HIPCC__)
-  __device__ __forceinline__ int add(int key) {
-    return atomicAdd(&(bucket[hash(key)]), 1);
+  __device__ int add(unsigned key) {
+    return atomicAdd(&counts_[bucketOf(key)], 1);
   }
 #endif
 
-  __host__ __device__ int getIndex(int key, int id) {
-    int index = 0;
-    for (int i = 0; i < hash(key); i++)
-      index += bucket[i];
-    index += id;
-
-    return index;
+  __host__ __device__ int getIndex(unsigned key, int slot) const {
+    for (unsigned i = 0; i < bucketOf(key); ++i)
+      slot += counts_[i];
+    return slot;
   }
-  __host__ __device__ int getSum() {
+
+  int getSum() const {
     int sum = 0;
-    for (int i = 0; i < bucketNum; i++)
-      sum += bucket[i];
+    for (int count : counts_)
+      sum += count;
     return sum;
   }
 
-  __host__ void resetBucket() { memset(bucket, 0, bucketNum * sizeof(int)); }
-
-  __host__ void resize(int buckertNum) {
-    this->bucketNum = buckertNum;
-    resetBucket();
+  /** First output slot of each bucket, and the next free slot after them. */
+  int writeOffsets(Buckets& offsets, int next) const {
+    for (int i = 0; i < bucketCount; ++i) {
+      offsets[i] = next;
+      next += counts_[i];
+    }
+    return next;
   }
 
-  __host__ ~hashedSum() {}
+private:
+  Buckets counts_{};
 };
 
 #endif // HASHED_SUM_CUH

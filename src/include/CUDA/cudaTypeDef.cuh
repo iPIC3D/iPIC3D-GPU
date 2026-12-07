@@ -18,8 +18,10 @@ using warp_mask_t = uint64_t;
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <sstream>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 /** Threads per block of most of the solver's kernels. */
@@ -44,6 +46,36 @@ __device__ __forceinline__ T warp_reduce(T val, Op op) {
 // Portable warp-wide sum reduction (works for any WARP_SIZE)
 template <typename T> __device__ __forceinline__ T warp_reduce_sum(T val) {
   return warp_reduce(val, [](T a, T b) { return a + b; });
+}
+
+// Add one count per active lane, with one atomic per distinct key.
+// Reflection also needs each lane's slot in the reserved range.
+template <bool ReturnSlot>
+__device__ __forceinline__ auto warpGroupIncrement(int* counters, int key) {
+  const warp_mask_t active = __activemask();
+#if !defined(HIPIFLY)
+  const warp_mask_t peers = __match_any_sync(active, key);
+#else
+  // Older HIP versions expose ballot and shuffle without a match intrinsic.
+  warp_mask_t remaining = active;
+  warp_mask_t peers;
+  for (;;) {
+    const int first = __ffs(remaining) - 1;
+    const int firstKey = __shfl_sync(remaining, key, first);
+    peers = __ballot_sync(remaining, key == firstKey);
+    if (key == firstKey)
+      break;
+    remaining &= ~peers;
+  }
+#endif
+  const int lane = threadIdx.x & (WARP_SIZE - 1);
+  const int leader = __ffs(peers) - 1;
+  int base = 0;
+  if (lane == leader)
+    base = atomicAdd(counters + key, __popc(peers));
+  if constexpr (ReturnSlot)
+    return __shfl_sync(peers, base, leader) +
+           __popc(peers & ((warp_mask_t{1} << lane) - 1));
 }
 
 // isfinite of a double from its high word (the exponent is not all ones):
@@ -183,14 +215,11 @@ __host__ inline cudaStream_t createPriorityStream(StreamPriority priority) {
 
 /////////////////////////////////// Kernel parameters by value
 
-// KERNEL_CONSTANT marks a read-only struct that a kernel takes by value,
-// `const KERNEL_CONSTANT T` with T trivially copyable: a warp reads it once
-// from the constant bank, not each thread through the L1.  Without
-// __grid_constant__, passing its address to a function that is not inlined,
-// or indexing one of its arrays at run time, can make every thread copy it to
-// local memory.  With nvcc >= 11.7 KERNEL_CONSTANT is __grid_constant__ and
-// KERNEL_CONSTANT_BY_ADDRESS is 1; elsewhere (HIP, older nvcc) they are empty
-// and 0.
+// A warp can broadcast a kernel parameter load when its lanes read the same
+// address. On NVCC >= 11.7, __grid_constant__ also preserves the grid-wide
+// address of a const by-value parameter when a kernel takes its address.
+// KERNEL_CONSTANT_BY_ADDRESS selects that path. HIP and older NVCC use
+// ordinary by-value parameters.
 #if !defined(HIPIFLY) && defined(__NVCC__) &&                                  \
     (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1107)
 #define KERNEL_CONSTANT __grid_constant__
@@ -199,25 +228,6 @@ __host__ inline cudaStream_t createPriorityStream(StreamPriority priority) {
 #define KERNEL_CONSTANT
 #define KERNEL_CONSTANT_BY_ADDRESS 0
 #endif
-
-/////////////////////////////////// CUDA type copy to device
-
-/** A device copy of the numberOfElement objects on the host, which are in
- *  page-locked memory (newHostPinnedObject, newHostPinnedObjectArray). */
-template <typename T>
-__host__ inline T* copyArrayToDevice(T* objectOnHost, int numberOfElement,
-                                     cudaStream_t stream = 0) {
-  if (objectOnHost == nullptr)
-    throw std::runtime_error(
-        "copyArrayToDevice: can not copy a nullptr to device.");
-  T* ptr = nullptr;
-  cudaErrChk(cudaMalloc(&ptr, numberOfElement * sizeof(T)));
-  cudaErrChk(cudaMemcpyAsync(ptr, objectOnHost, numberOfElement * sizeof(T),
-                             cudaMemcpyDefault, stream));
-
-  cudaErrChk(cudaStreamSynchronize(stream));
-  return ptr;
-}
 
 ////////////////////////////////// One dimenstion to high dim index
 
@@ -261,33 +271,24 @@ toOneDimIndex(uint32_t dim1, uint32_t dim2, uint32_t dim3, uint32_t dim4,
 
 __host__ inline void* allocateHostPinnedMem(size_t typeSize, size_t num) {
   void* ptr = nullptr;
+  if (typeSize && num > std::numeric_limits<size_t>::max() / typeSize)
+    throw std::bad_array_new_length();
   cudaErrChk(cudaHostAlloc(&ptr, typeSize * num, cudaHostAllocDefault));
   return ptr;
 }
 
-template <typename T, typename... Args> T* newHostPinnedObject(Args... args) {
-  T* ptr = (T*)allocateHostPinnedMem(sizeof(T), 1);
-  return new (ptr) T(std::forward<Args>(args)...);
-}
-
-template <typename T, typename... Args>
-T* newHostPinnedObjectArray(size_t num, Args... args) {
-  T* ptr = (T*)allocateHostPinnedMem(sizeof(T), num);
-  for (size_t i = 0; i < num; i++) {
-    new (ptr + i) T(std::forward<Args>(args)...);
+template <typename T, typename... Args> T* newHostPinnedObject(Args&&... args) {
+  void* storage = allocateHostPinnedMem(sizeof(T), 1);
+  try {
+    return ::new (storage) T(std::forward<Args>(args)...);
+  } catch (...) {
+    (void)cudaFreeHost(storage);
+    throw;
   }
-  return ptr;
 }
 
 template <typename T> void deleteHostPinnedObject(T* ptr) {
   ptr->~T();
-  cudaErrChk(cudaFreeHost(ptr));
-}
-
-template <typename T> void deleteHostPinnedObjectArray(T* ptr, size_t num) {
-  for (size_t i = 0; i < num; i++) {
-    (ptr + i)->~T();
-  }
   cudaErrChk(cudaFreeHost(ptr));
 }
 
@@ -322,7 +323,7 @@ template <typename T> using PinnedVector = std::vector<T, PinnedAllocator<T>>;
 ////////////////////////////////// Round up to
 template <typename T>
 __host__ __device__ inline T getGridSize(T threadNum, T blockSize) {
-  return ((threadNum + blockSize - 1) / blockSize);
+  return threadNum / blockSize + (threadNum % blockSize != 0);
 }
 
 #endif // CUDA_TYPE_DEF_CUH

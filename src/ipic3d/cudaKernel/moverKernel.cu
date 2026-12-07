@@ -34,9 +34,8 @@ constexpr int kMaxSubcycles = 1024;
  */
 __device__ __forceinline__ void
 markForDeletion(const moverParameter* moverParam, uint32_t pidx) {
-  moverParam->departureArray->getArray()[pidx].dest =
-      departureArrayElementType::DELETE;
-  moverParam->departureArray->getArray()[pidx].hashedId =
+  moverParam->departureArray[pidx].dest = departureArrayElementType::DELETE;
+  moverParam->departureArray[pidx].hashedId =
       moverParam
           ->hashedSumArray[departureArrayElementType::DELETE_HASHEDSUM_INDEX]
           .add(pidx);
@@ -346,17 +345,16 @@ moveParticle(const moverParameter* moverParam,
     // the thread's entry of the wall list
     const auto wallList = moverParam->wallList;
     if (thread >= moverParam->counters->wallCount ||
-        thread >= wallList->getSize())
+        thread >= moverParam->wallCapacity)
       return;
-    pidx = wallList->getArray()[thread];
+    pidx = wallList[thread];
   } else {
     if (pidx >= pclsArray->getNOP())
       return;
 
     // Particles already deleted (e.g. during merging) are not moved, only
     // counted in the hashed sum of their departure
-    departureArrayElementType& departure =
-        moverParam->departureArray->getArray()[pidx];
+    departureArrayElementType& departure = moverParam->departureArray[pidx];
     if (departure.dest != 0) {
       departure.hashedId =
           moverParam->hashedSumArray[departure.dest - 1].add(pidx);
@@ -375,8 +373,8 @@ moveParticle(const moverParameter* moverParam,
     if (how == PushEnd::Wall) {
       const auto wallList = moverParam->wallList;
       const uint32_t slot = atomicAdd(&moverParam->counters->wallCount, 1u);
-      if (slot < wallList->getSize()) {
-        wallList->getArray()[slot] = pidx;
+      if (slot < moverParam->wallCapacity) {
+        wallList[slot] = pidx;
         return;
       }
       const WallPush w =
@@ -495,7 +493,7 @@ static __device__ bool appendOpenBCCopy(const commonType pos[3],
                                         commonType charge,
                                         const moverParameter* moverParam,
                                         const grid3DCUDA* grid) {
-  particleArrayCUDA* const pclsArray = moverParam->pclsArray;
+  ParticleSoADevice* const pclsArray = moverParam->pclsArray;
   const uint32_t appendBase = pclsArray->getNOP();
   const uint32_t capacity = pclsArray->getCapacity();
   const uint32_t appendCapacity =
@@ -546,7 +544,7 @@ static __device__ bool appendOpenBCCopy(const commonType pos[3],
     element.hashedId = 0;
   }
 
-  moverParam->departureArray->getArray()[index] = element;
+  moverParam->departureArray[index] = element;
   return true;
 }
 
@@ -625,7 +623,7 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
     return 0;
 
   // Velocity (already the new one) and charge from SoA for the copies
-  particleArrayCUDA* const pclsArray = moverParam->pclsArray;
+  ParticleSoADevice* const pclsArray = moverParam->pclsArray;
   const commonType vel[3] = {pclsArray->getU()[pidx], pclsArray->getV()[pidx],
                              pclsArray->getW()[pidx]};
   const commonType charge = pclsArray->getQ()[pidx];
@@ -650,46 +648,6 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
   return 0;
 }
 
-/**
- * @brief Tag particles that crossed into the absorbing planet region.
- *
- * Supports both the full 3D sphere and the 2D XZ-plane circle used by the
- * dipole-2D configuration.
- *
- * @param xpcl Particle x position after the mover.
- * @param ypcl Particle y position after the mover.
- * @param zpcl Particle z position after the mover.
- * @param moverParam The mover parameters of the species.
- * @return `PLANET` when the particle is inside the body, otherwise 0.
- */
-static __device__ uint32_t
-deleteInsideSphere(commonType xpcl, commonType ypcl, commonType zpcl,
-                   const moverParameter* moverParam) {
-
-  if (moverParam->doSphere == 0)
-    return 0;
-
-  const auto& sphereOrigin = moverParam->sphereOrigin;
-  const auto& sphereRadius = moverParam->sphereRadius;
-  if (moverParam->doSphere == 1) { // 3D sphere
-    const auto dx = xpcl - sphereOrigin[0];
-    const auto dy = ypcl - sphereOrigin[1];
-    const auto dz = zpcl - sphereOrigin[2];
-
-    if (dx * dx + dy * dy + dz * dz < sphereRadius * sphereRadius) {
-      return departureArrayElementType::PLANET;
-    }
-  } else if (moverParam->doSphere == 2) { // 2D sphere
-    const auto dx = xpcl - sphereOrigin[0];
-    const auto dz = zpcl - sphereOrigin[2];
-
-    if (dx * dx + dz * dz < sphereRadius * sphereRadius) {
-      return departureArrayElementType::PLANET;
-    }
-  }
-
-  return 0;
-}
 // ======= Departure classification =======
 
 /**
@@ -715,7 +673,7 @@ static __device__ void prepareDepartureArray(commonType xpcl, commonType ypcl,
                                              commonType zstart, uint32_t pidx,
                                              const moverParameter* moverParam,
                                              const grid3DCUDA* grid) {
-  departureArrayType* const departureArray = moverParam->departureArray;
+  departureArrayElementType* const departureArray = moverParam->departureArray;
   hashedSum* const hashedSumArray = moverParam->hashedSumArray;
 
   // Safety: NaN positions bypass all comparison-based boundary checks
@@ -741,10 +699,10 @@ static __device__ void prepareDepartureArray(commonType xpcl, commonType ypcl,
     if (element.dest != 0)
       break;
 
-    // sphere
-    element.dest = deleteInsideSphere(xpcl, ypcl, zpcl, moverParam);
-    if (element.dest != 0)
+    if (moverParam->insidePlanet(xpcl, ypcl, zpcl)) {
+      element.dest = departureArrayElementType::PLANET;
       break;
+    }
 
     // Exiting
 
@@ -777,5 +735,5 @@ static __device__ void prepareDepartureArray(commonType xpcl, commonType ypcl,
     element.hashedId = 0;
   }
 
-  departureArray->getArray()[pidx] = element;
+  departureArray[pidx] = element;
 }

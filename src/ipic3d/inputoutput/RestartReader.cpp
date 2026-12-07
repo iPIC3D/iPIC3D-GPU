@@ -10,6 +10,7 @@
 #include "BuildInfo.h"
 
 #include "CUDA/cudaTypeDef.cuh" // cudaCommonType, cudaPclType_ID
+#include "CUDA/planetKernel.cuh" // PlanetCharge
 #include "Grid3DCU.h"
 #include "MPIdata.h"
 #include "RestartRemapPlan.h"
@@ -21,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -1054,6 +1056,61 @@ void readHdf5ParticlesRemapped(RestartReadContext& context, int species,
 
 #endif
 
+// A missing scalar identifies an older checkpoint. Type, shape and read
+// errors in a present scalar are checkpoint errors.
+#ifdef USE_ADIOS2
+bool readAdiosPlanetCharge(const std::string& file, int cycle, double& value) {
+  adios2::ADIOS adios;
+  auto io = adios.DeclareIO("PlanetRestart");
+  io.SetEngine("BP5");
+  auto engine = io.Open(file, adios2::Mode::Read);
+  if (!beginLastAdiosStep(engine, cycle)) {
+    eprintf("No readable ADIOS2 restart step in %s", file.c_str());
+  }
+  const char* name = RestartCheckpoint::planetChargeName;
+  const bool found = !io.VariableType(name).empty();
+  if (found) {
+    auto var = io.InquireVariable<double>(name);
+    if (!var || var.ShapeID() != adios2::ShapeID::GlobalValue) {
+      eprintf("Expected a scalar double for %s in %s", name, file.c_str());
+    }
+    engine.Get(var, value, adios2::Mode::Sync);
+  }
+  engine.EndStep();
+  engine.Close();
+  return found;
+}
+#endif
+
+#ifndef NO_HDF5
+bool readHdf5PlanetCharge(const std::string& path, double& value) {
+  const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+  const char* name = RestartCheckpoint::planetChargeName;
+  const htri_t found = H5Lexists(file, name, H5P_DEFAULT);
+  if (found < 0) {
+    eprintf("Could not look up %s in %s", name, path.c_str());
+  }
+  if (found) {
+    const hid_t dataset = H5Dopen2(file, name, H5P_DEFAULT);
+    const hid_t space = H5Dget_space(dataset);
+    const hid_t type = H5Dget_type(dataset);
+    if (space < 0 || type < 0 || H5Tget_class(type) != H5T_FLOAT ||
+        H5Tget_size(type) != sizeof(double) ||
+        H5Sget_simple_extent_ndims(space) > 1 ||
+        H5Sget_simple_extent_npoints(space) != 1 ||
+        H5Dread(dataset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+                &value) < 0) {
+      eprintf("Expected a scalar double for %s in %s", name, path.c_str());
+    }
+    H5Tclose(type);
+    H5Sclose(space);
+    H5Dclose(dataset);
+  }
+  H5Fclose(file);
+  return found > 0;
+}
+#endif
+
 } // namespace
 
 namespace {
@@ -1194,6 +1251,51 @@ void RestartReader::readFields(const VCtopology3D* vct, const Grid* grid,
 #endif
   eprintf("ERROR: no reader of %s restarts in this build",
           context.checkpoint.backend.c_str());
+}
+
+double RestartReader::readPlanetCharge(const VCtopology3D* vct,
+                                       const std::string& restartDir,
+                                       int last_cycle) {
+  const auto& context =
+      contextForRestartRead(restartDir, last_cycle, vct, nullptr);
+  PlanetCharge share{};
+  int missing = 0;
+  for (const RestartCellCopy& copy : context.plan.cellCopies()) {
+    const std::string file = restartRankFilePath(
+        restartDir, context.checkpoint.backend, copy.sourceRank);
+    double value = 0.0;
+    bool found = false;
+#ifdef USE_ADIOS2
+    if (context.checkpoint.backend == "adios2")
+      found = readAdiosPlanetCharge(file, last_cycle, value);
+#endif
+#ifndef NO_HDF5
+    if (context.checkpoint.backend == "hdf5")
+      found = readHdf5PlanetCharge(file, value);
+#endif
+    if (!found) {
+      missing = 1;
+      continue;
+    }
+    if (!std::isfinite(value)) {
+      eprintf("Non-finite %s in %s", RestartCheckpoint::planetChargeName,
+              file.c_str());
+    }
+    const auto source =
+        restartRankBoxFor(context.plan.sourceMesh(), copy.sourceRank);
+    const double fraction = static_cast<double>(boxValueCount(copy.global)) /
+                            boxValueCount(source.activeCells);
+    share.add(value * fraction);
+  }
+#ifndef NO_MPI
+  MPI_Allreduce(MPI_IN_PLACE, &missing, 1, MPI_INT, MPI_MAX,
+                MPIdata::get_PicGlobalComm());
+#endif
+  if (missing && vct->getCartesian_rank() == 0)
+    std::cerr << "WARNING: missing " << RestartCheckpoint::planetChargeName
+              << " in " << restartDir
+              << ". Source ranks without it contribute zero.\n";
+  return share.value();
 }
 
 // ===========================================================================

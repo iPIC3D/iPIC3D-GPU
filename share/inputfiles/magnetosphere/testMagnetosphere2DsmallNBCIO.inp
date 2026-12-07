@@ -50,6 +50,7 @@ SmoothNiter = 6                         # Smoothing passes [default: 6]
 
 PoissonCorrection      = no             # Exact "yes" enables div(E) cleaning [default: no]
 PoissonCorrectionCycle = 10             # div(E) cleaning interval [default: 10]
+PoissonCorrectionPlanetCells = -1       # Zero the div(E) source within Planet_radius + p*dx for p >= 0 [default: -1, disabled]
 divBCorrection         = no             # Exact "yes" enables div(B) cleaning [default: no]
 divBCorrectionCycle    = 10             # div(B) cleaning interval [default: 10]
 
@@ -186,6 +187,7 @@ bcPfaceZleft  = 3                       # [default: 1]
 
 ApplyInflowBcsEImage = 1                # Include inflow E terms [default: 1]
 planetReflectionType = 0                # 0=specular, 1=diffuse [default: 1]
+PlanetReflectMinRadius = 1.05           # A reflected particle is placed at least this many planet radii from the centre (>= 1) [default: 1.05]
 
 # %%%%%%%%%%%%%%%%%%%% NUMERICAL SOLVERS %%%%%%%%%%%%%%%%%%%%
 CGtol      = 1E-3                       # CG tolerance; current call disabled [default: 1e-3]

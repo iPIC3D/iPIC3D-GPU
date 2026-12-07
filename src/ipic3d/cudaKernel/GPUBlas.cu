@@ -5,7 +5,6 @@
  */
 
 #include "GPUBlas.cuh"
-#include "GPUFieldArray.cuh" // for fillKernelLaunch
 #include <algorithm>
 #include <climits>
 #include <cstdio>
@@ -22,6 +21,13 @@ static inline size_t divCeil(size_t n, size_t d) { return (n + d - 1) / d; }
 // =========================================================================
 //  Element-wise CUDA kernels
 // =========================================================================
+
+template <class T>
+__global__ void k_fill(T* __restrict__ d, T value, size_t n) {
+  const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+  if (i < n)
+    d[i] = value;
+}
 
 template <typename T>
 __global__ void k_scale(T* __restrict__ d, T alfa, size_t n) {
@@ -115,16 +121,18 @@ template <typename T> __global__ void k_neg(T* __restrict__ d, size_t n) {
 //  Element-wise host wrappers
 // =========================================================================
 
-void gpuEqValue(cudaSolverType* d, cudaSolverType val, size_t n,
-                cudaStream_t stream) {
+template <class T> void gpuEqValue(T* d, T val, size_t n, cudaStream_t stream) {
   if (n == 0)
     return;
-  if (val == cudaSolverType{}) {
-    cudaErrChk(cudaMemsetAsync(d, 0, n * sizeof(cudaSolverType), stream));
+  if (val == T{}) {
+    cudaErrChk(cudaMemsetAsync(d, 0, n * sizeof(T), stream));
   } else {
-    GPUFieldArray3::fillKernelLaunch(d, val, n, stream);
+    k_fill<<<divCeil(n, BLAS_BLOCK), BLAS_BLOCK, 0, stream>>>(d, val, n);
+    cudaErrChk(cudaGetLastError());
   }
 }
+template void gpuEqValue(double*, double, size_t, cudaStream_t);
+template void gpuEqValue(float*, float, size_t, cudaStream_t);
 
 void gpuScale(cudaSolverType* d, cudaSolverType alfa, size_t n,
               cudaStream_t stream) {

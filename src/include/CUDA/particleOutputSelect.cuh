@@ -63,27 +63,6 @@ inline std::uint64_t selectLimit(double fraction) {
              : (std::uint64_t)std::ceil(std::ldexp(fraction, 64)) - 1;
 }
 
-/** A device array of a selection that only grows, to a quarter more than
- *  asked; its content is lost when it does (cudaFree waits for the kernels
- *  that use it). */
-template <typename T> struct GrowingDeviceArray {
-  T* ptr = nullptr;
-  std::size_t capacity = 0;
-
-  void reserve(std::size_t n) {
-    if (n <= capacity)
-      return;
-    cudaErrChk(cudaFree(ptr));
-    capacity = n + n / 4;
-    cudaErrChk(cudaMalloc(&ptr, capacity * sizeof(T)));
-  }
-  void release() {
-    cudaErrChk(cudaFree(ptr));
-    ptr = nullptr;
-    capacity = 0;
-  }
-};
-
 // ---- the fraction: a compaction of the nop particles, no sort
 
 /**

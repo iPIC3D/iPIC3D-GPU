@@ -1,117 +1,22 @@
-/**
- * @file planetTest.cu
- * @brief Unit test for the planet boundary-condition kernels defined in
- *        planetKernel.cu.
- *
- * What is tested
- * ──────────────
- *  1. Ion charge reduction (planetChargeReductionKernel)
- *     → per-cycle ion charge and diagnostic accumulator
- *  2. Energy computation  (planetEnergyKernel)
- *     → energy of ONE physical electron, (gamma-1) c^2 / |qom|, independent of
- *       the macroparticle weight |q|; diagnostic hit-charge accumulation
- *       (including a multi-block launch)
- *  3. Bitonic sort         (bitonicPadKernel + bitonicSortStepKernel)
- *     → descending energy order; a light fast electron outranks a heavy slow
- *       one
- *  4. Charge cutoff        (planetWarpChargeKernel + chargeCutoffKernel) over
- *     four cycles
- *     → nearest-match cutoff, charge carried across cycles (both signs),
- *       ions-only cycle, conservation ∑|q_ion| - ∑|q_absorbed| == residual,
- *       diagnostics; then 5077 electrons of two species against the rule
- *       applied one electron at a time on the host
- *  5. Reflect + compact    (planetReflectCompactKernel, specular)
- *     → the survivors, compacted per species, are moved out to 2R - r and
- *       keep their outward velocity
- *  6. Diffuse reflection   (planetReflectCompactKernel, diffuse), 3D sphere
- *     and 2D circle
- *     → speed (all three components) kept, placed at max(1.05 R, 2R - r),
- *       outward, Lambert law: <cos θ> = 2/3, cos²θ uniform
- *       (Kolmogorov-Smirnov), isotropic tangential directions
- *  7. Specular geometry    (planetReflectCompactKernel, specular), 3D sphere
- *     and 2D circle
- *     → placement at max(1.05 R, 2R - r), only an inward normal velocity
- *       component reversed; an electron at the exact centre leaves along +x
- *       with a finite velocity (specular and diffuse)
- *
- * Test data (c = 1)
- * ─────────────────
- *  • ion species (global 0, qom = +1): 5 particles, q = +2.0 → |Q_ion| = 10
- *  • electron species A (global 1, qom = -1): 4 particles
- *  • electron species B (global 2, qom = -2): 3 particles
- *
- *    pcl   gidx   q      u      per-electron energy
- *    A0     0   -0.25   0.40   0.0910895   (light and fast)
- *    A1     1   -4.00   0.30   0.0482848   (heavy and slower)
- *    A2     2   -1.00   0.20   0.0206207
- *    A3     3   -0.50   0.10   0.0050378
- *    B0     4   -2.50   0.50   0.0773503
- *    B1     5   -1.50   0.35   0.0337606
- *    B2     6   -1.00   0.05   0.0006262
- *
- *  Sorted (descending energy): A0 B0 A1 B1 A2 A3 B2
- *  |q| in that order:          0.25 2.5 4 1.5 1 0.5 1   (prefix 0.25 2.75 6.75
- *                                                         8.25 9.25 9.75 10.75)
- *  Weighting the energy by |q| would rank A1 above A0.
- *
- *  Cycles (an electron is absorbed while it brings the absorbed charge closer
- *  to target = residual + ion charge):
- *    1: ions 10, target 10    → absorb 6 (9.75),  residual +0.25
- *       (a ">= target" rule would absorb all 7: 10.75)
- *    2: ions 3, no electrons  → absorb 0,         residual +3.25 (limited)
- *    3: no ions, target 3.25  → absorb 2 (2.75),  residual +0.50
- *    4: ions 2,  target 2.5   → absorb 2 (2.75),  residual -0.25
- */
+/** GPU regressions for energy ordering, rank-local charge conservation,
+ *  diagnostics and reflection on spherical and cylindrical planets. */
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
-#include <memory>
-#include <numeric>
+#include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
-// planetKernel.cuh pulls in cudaTypeDef, particleArrayCUDA, particleExchange,
-// hashedSum, arrayCUDA — in the correct order.
+#include "arrayCUDA.cuh"
 #include "planetKernel.cuh"
 
 // ─── helpers ───────────────────────────────────────────────────
-
-static constexpr int BLOCK = 256;
-
-/** Next power of two >= n */
-static int nextPow2(int n) {
-  int p = 1;
-  while (p < n)
-    p <<= 1;
-  return p;
-}
-
-/** Device buffer of n values, not initialised; release with cudaFree. */
-template <typename T> static T* deviceBuffer(size_t n) {
-  T* device;
-  cudaErrChk(cudaMalloc(&device, n * sizeof(T)));
-  return device;
-}
-
-// The host buffers of the test that are copied to or from the device are
-// page-locked: PinnedVector for the values, PinnedObject for the objects.
-
-/** Device copy of the host values; release with cudaFree. */
-template <typename T> static T* toDevice(const PinnedVector<T>& host) {
-  T* device = deviceBuffer<T>(host.size());
-  cudaErrChk(cudaMemcpy(device, host.data(), host.size() * sizeof(T),
-                        cudaMemcpyHostToDevice));
-  return device;
-}
-template <typename T> static T* toDevice(std::initializer_list<T> values) {
-  return toDevice(PinnedVector<T>(values));
-}
 
 /** One value to the device. */
 template <typename T> static void setDevice(T* device, const T& value) {
@@ -124,55 +29,194 @@ template <typename T> static void setDevice(T* device, const T& value) {
 template <typename T>
 static PinnedVector<T> fromDevice(const T* device, size_t n) {
   PinnedVector<T> host(n);
-  cudaErrChk(
-      cudaMemcpy(host.data(), device, n * sizeof(T), cudaMemcpyDeviceToHost));
+  if (n)
+    cudaErrChk(
+        cudaMemcpy(host.data(), device, n * sizeof(T), cudaMemcpyDeviceToHost));
   return host;
 }
 
-/** An object in page-locked host memory (copyToDevice copies it). */
-struct PinnedDelete {
-  template <typename T> void operator()(T* object) const {
-    deleteHostPinnedObject(object);
+/** The bitonic network of planetSortByEnergy on the host, over a power of
+ *  two of entries: the pairs (i, i + j) of the stages k = 2 .. size and the
+ *  steps j = k / 2 .. 1, ascending where (i & k) != 0, descending
+ *  elsewhere. */
+static void hostBitonicSort(std::vector<cudaParticleType>& keys,
+                            std::vector<uint32_t>& values) {
+  const int size = (int)keys.size();
+  for (int k = 2; k <= size; k <<= 1)
+    for (int j = k >> 1; j > 0; j >>= 1)
+      for (int i = 0; i < size; i++) {
+        if (i & j)
+          continue;
+        const bool ascending = (i & k) != 0;
+        if (ascending ? keys[i] > keys[i + j] : keys[i] < keys[i + j]) {
+          std::swap(keys[i], keys[i + j]);
+          std::swap(values[i], values[i + j]);
+        }
+      }
+}
+
+/** planetSortByEnergy for n pairs whose keys take few values, so that many
+ *  are tied: the sorted keys are descending, every pair is there once with
+ *  its key, and the order is that of the network on the host, bit for bit.
+ *  The host network gets its padding below any key; the device buffers hold
+ *  keys above any pair past the pairs, which the sort must not read. */
+static bool sortMatchesReference(int n) {
+  const int capacity = planetSortCapacity(n);
+  std::mt19937 gen(n);
+  std::vector<cudaParticleType> refKeys(capacity, -1e30);
+  std::vector<uint32_t> refValues(capacity, 0xFFFFFFFFu);
+  for (int i = 0; i < n; i++) {
+    refKeys[i] = 0.125 * (gen() % (n / 3 + 2));
+    refValues[i] = (uint32_t)i;
+  }
+  PinnedVector<cudaParticleType> keys(refKeys.begin(), refKeys.end());
+  std::fill(keys.begin() + n, keys.end(), 1e30);
+  auto d_keys = DeviceArray<cudaParticleType>::fromHost(keys);
+  auto d_values = DeviceArray<uint32_t>::fromHost(
+      PinnedVector<uint32_t>(refValues.begin(), refValues.end()));
+  planetSortByEnergy(d_keys.devPtr(), d_values.devPtr(), n, 0);
+  cudaErrChk(cudaDeviceSynchronize());
+  const PinnedVector<cudaParticleType> sortedKeys =
+      fromDevice(d_keys.devPtr(), n);
+  const PinnedVector<uint32_t> sortedValues = fromDevice(d_values.devPtr(), n);
+
+  hostBitonicSort(refKeys, refValues);
+  bool ok = true;
+  std::vector<bool> seen(n, false);
+  for (int i = 0; i < n; i++) {
+    const uint32_t value = sortedValues[i];
+    ok &= value < (uint32_t)n && !seen[value] && sortedKeys[i] == keys[value] &&
+          (i == 0 || sortedKeys[i] <= sortedKeys[i - 1]) &&
+          sortedKeys[i] == refKeys[i] && value == refValues[i];
+    if (value < (uint32_t)n)
+      seen[value] = true;
+  }
+  return ok;
+}
+
+/** The particles of one charge sign that hit the planet, on the device and
+ *  ranked as the solver ranks them: planetEnergyKernel per species, the
+ *  sort, then the block sums (planetBlockChargeKernel). Its diagnostics, if
+ *  any, start from 0 and its survivor counters from -1. */
+struct DeviceSet {
+  std::vector<PinnedVector<SpeciesParticle>> pcls;
+  std::vector<DeviceArray<SpeciesParticle>> arrays;
+  PinnedVector<PlanetSpeciesHits> ranges;
+  DeviceArray<PlanetSpeciesHits> d_preceding;
+  DeviceArray<cudaParticleType> d_energy;
+  DeviceArray<uint32_t> d_idx;
+  DeviceArray<PlanetCharge> d_blockCharge;
+  DeviceArray<cudaParticleType> d_diag; // hit, then absorbed |q| per species
+  DeviceArray<int> d_survivors;
+  PlanetHits hits{};
+
+  DeviceSet(std::vector<PinnedVector<SpeciesParticle>> species,
+            const std::vector<cudaParticleType>& qom, bool diagnostics = true)
+      : pcls(std::move(species)) {
+    const int nSpecies = (int)pcls.size();
+    if (nSpecies == 0)
+      return;
+    arrays.resize(nSpecies);
+    ranges.resize(nSpecies);
+    int total = 0;
+    for (int s = 0; s < nSpecies; s++) {
+      const int n = (int)pcls[s].size();
+      arrays[s].reserveDiscard(n);
+      arrays[s].copyFromHost(pcls[s].data());
+      ranges[s] = {arrays[s].devPtr(), total};
+      total += n;
+    }
+    d_preceding.reserveDiscard(nSpecies - 1);
+    d_preceding.copyFromHost(ranges.data());
+    d_energy.reserveDiscard(planetSortCapacity(total));
+    d_idx.reserveDiscard(planetSortCapacity(total));
+    d_blockCharge.reserveDiscard(
+        std::max(planetBlockChargeCount(total, nSpecies), (size_t)1));
+    if (diagnostics)
+      d_diag = DeviceArray<cudaParticleType>::zeroed(2 * size_t(nSpecies));
+    d_survivors.reserveDiscard(nSpecies);
+    setSurvivors(-1);
+    hits = {ranges.back(),
+            d_preceding.devPtr(),
+            d_idx.devPtr(),
+            d_energy.devPtr(),
+            d_blockCharge.devPtr(),
+            d_diag.devPtr(),
+            d_survivors.devPtr(),
+            nSpecies,
+            total};
+    for (int s = 0; s < nSpecies; s++) {
+      const int n = (int)pcls[s].size();
+      if (n > 0)
+        planetEnergyKernel<<<getGridSize(n, DEFAULT_BLOCK_SIZE),
+                             DEFAULT_BLOCK_SIZE>>>(
+            arrays[s].devPtr(), n, qom[s], 1.0, d_energy.devPtr(),
+            d_idx.devPtr(), ranges[s].offset);
+    }
+    if (total > 0) {
+      planetSortByEnergy(d_energy.devPtr(), d_idx.devPtr(), total, 0);
+      planetBlockChargeKernel<<<getGridSize(total, DEFAULT_BLOCK_SIZE),
+                                DEFAULT_BLOCK_SIZE>>>(hits);
+    }
+    cudaErrChk(cudaDeviceSynchronize());
+  }
+  /** The sorted energies and merged indices, on the host. */
+  PinnedVector<cudaParticleType> sortedEnergy() const {
+    return fromDevice(d_energy.devPtr(), hits.total);
+  }
+  PinnedVector<uint32_t> sortedIdx() const {
+    return fromDevice(d_idx.devPtr(), hits.total);
+  }
+  /** The diagnostics: hit |q| per species, then absorbed |q|. */
+  PinnedVector<cudaParticleType> diag() const {
+    return fromDevice(d_diag.devPtr(), 2 * hits.nSpecies);
+  }
+  /** The survivor counters, on the host; all of them set to a value. */
+  PinnedVector<int> survivors() const {
+    return fromDevice(d_survivors.devPtr(), hits.nSpecies);
+  }
+  void setSurvivors(int count) {
+    const PinnedVector<int> host(ranges.size(), count);
+    d_survivors.copyFromHost(host.data());
+  }
+  /** The particle of merged index gidx, and its species. */
+  const SpeciesParticle& at(uint32_t gidx, int& species) const {
+    species = (int)ranges.size() - 1;
+    while (species > 0 && (uint32_t)ranges[species].offset > gidx)
+      species--;
+    return pcls[species][gidx - ranges[species].offset];
+  }
+  /** The particles the reflection kernel reflects past the cutoff on the
+   *  device, per species, in the kernel's order. The survivor counters must
+   *  be zero (chargeCutoffKernel, or setSurvivors). */
+  std::vector<PinnedVector<SpeciesParticle>>
+  reflect(const int* d_cutoff, const PlanetReflection& reflection) const {
+    std::vector<PinnedVector<SpeciesParticle>> reflected(hits.nSpecies);
+    if (hits.total == 0)
+      return reflected;
+    DeviceArray<SpeciesParticle> d_out(hits.total);
+    planetReflectCompactKernel<<<getGridSize(hits.total, DEFAULT_BLOCK_SIZE),
+                                 DEFAULT_BLOCK_SIZE>>>(
+        hits, d_cutoff, reflection, d_out.devPtr());
+    cudaErrChk(cudaDeviceSynchronize());
+    const PinnedVector<int> counts = survivors();
+    for (int s = 0; s < hits.nSpecies; s++)
+      reflected[s] = fromDevice(d_out.devPtr() + ranges[s].offset, counts[s]);
+
+    return reflected;
   }
 };
-template <typename T> using PinnedObject = std::unique_ptr<T, PinnedDelete>;
-template <typename T, typename... Args>
-static PinnedObject<T> pinnedObject(Args... args) {
-  return PinnedObject<T>(newHostPinnedObject<T>(args...));
-}
 
-/** Sort the n staged (energy, merged index) pairs by descending energy; the
- *  buffers hold nextPow2(n) entries. */
-static void sortByEnergy(cudaParticleType* d_energy, uint32_t* d_idx, int n) {
-  const int paddedN = nextPow2(n);
-  if (paddedN > n)
-    bitonicPadKernel<<<(paddedN - n + BLOCK - 1) / BLOCK, BLOCK>>>(
-        d_energy, d_idx, n, paddedN);
-  // one thread per compare-and-swap pair
-  for (int k = 2; k <= paddedN; k <<= 1)
-    for (int j = k >> 1; j > 0; j >>= 1)
-      bitonicSortStepKernel<<<(paddedN / 2 + BLOCK - 1) / BLOCK, BLOCK>>>(
-          d_energy, d_idx, j, k, paddedN);
+/** The cutoffs of one cycle (chargeCutoffKernel) for the electron and ion
+ *  sets; d_cutoff holds 2 values. */
+static void runCutoff(const DeviceSet& e, const DeviceSet& i,
+                      PlanetBCState* d_state, int* d_cutoff) {
+  chargeCutoffKernel<<<1, 1>>>(e.hits, i.hits, d_state, d_cutoff);
   cudaErrChk(cudaDeviceSynchronize());
 }
 
-/** The cutoff of one cycle: the warp sums of the sorted electrons, then
- *  chargeCutoffKernel.  d_warpCharge holds
- *  planetWarpChargeCount(e.total, e.nSpecies) values. */
-static void runCutoff(const PlanetElectrons& e,
-                      const cudaParticleType* d_energy,
-                      cudaParticleType* d_warpCharge, PlanetBCState* d_state,
-                      cudaParticleType* d_absorbedCharge, int* d_cutoff) {
-  if (e.total > 0)
-    planetWarpChargeKernel<<<(e.total + BLOCK - 1) / BLOCK, BLOCK>>>(
-        e, d_warpCharge);
-  chargeCutoffKernel<<<1, 1>>>(e, d_energy, d_warpCharge, d_state,
-                               d_absorbedCharge, d_cutoff);
-  cudaErrChk(cudaDeviceSynchronize());
-}
-
-/** Reference per-electron kinetic energy (gamma - 1) c^2 / |qom|, computed
- *  directly in long double. */
+/** Reference kinetic energy per unit charge, (gamma - 1) c^2 / |qom|,
+ *  computed directly in long double. */
 static cudaParticleType hostEnergy(const SpeciesParticle& p,
                                    cudaParticleType qom, cudaParticleType c) {
   const long double v2 = (long double)p.get_u() * p.get_u() +
@@ -183,25 +227,55 @@ static cudaParticleType hostEnergy(const SpeciesParticle& p,
   return (cudaParticleType)((gamma - 1.0L) * c2 / fabsl((long double)qom));
 }
 
-static bool closeRel(cudaParticleType a, cudaParticleType b,
-                     cudaParticleType tol = 1e-12) {
-  return fabs(a - b) <= tol * std::max((cudaParticleType)1.0, fabs(b));
+/** The energy a equals b to a relative 1e-12, down to small energies. */
+static bool sameEnergy(cudaParticleType a, cudaParticleType b) {
+  return fabs(a - b) <= 1e-12 * fabs(b);
+}
+
+/** The charge a equals b, of order one or 0, to 1e-12 of max(1, |b|). */
+static bool sameCharge(cudaParticleType a, cudaParticleType b) {
+  return fabs(a - b) <= 1e-12 * std::max((cudaParticleType)1.0, fabs(b));
+}
+
+/** The IDs of particles, sorted. */
+static std::vector<cudaPclType_ID>
+sortedIds(const PinnedVector<SpeciesParticle>& particles) {
+  std::vector<cudaPclType_ID> ids;
+  for (const SpeciesParticle& p : particles)
+    ids.push_back(p.get_id());
+  std::sort(ids.begin(), ids.end());
+  return ids;
+}
+
+/** Warp reservations can reorder survivors within a species. */
+static bool
+reflectedIdsMatch(const DeviceSet& set, const PinnedVector<uint32_t>& sorted,
+                  int cutoff,
+                  const std::vector<PinnedVector<SpeciesParticle>>& reflected) {
+  std::vector<std::vector<cudaPclType_ID>> expected(set.hits.nSpecies);
+  for (int i = cutoff; i < set.hits.total; ++i) {
+    int species;
+    const auto& p = set.at(sorted[i], species);
+    expected[species].push_back(p.get_id());
+  }
+  for (int s = 0; s < set.hits.nSpecies; ++s) {
+    std::sort(expected[s].begin(), expected[s].end());
+    if (expected[s] != sortedIds(reflected[s]))
+      return false;
+  }
+  return true;
 }
 
 // ─── printing helpers ──────────────────────────────────────────
 
-static void printParticle(const char* tag, int idx, const SpeciesParticle& p,
-                          cudaParticleType energy = -1.0) {
+static void printParticle(const char* tag, int idx, const SpeciesParticle& p) {
   std::cout << "  " << std::left << std::setw(12) << tag << " [" << std::setw(2)
             << idx << "]"
             << "  pos=(" << std::setw(8) << p.get_x() << ", " << std::setw(8)
             << p.get_y() << ", " << std::setw(8) << p.get_z() << ")"
             << "  vel=(" << std::setw(8) << p.get_u() << ", " << std::setw(8)
             << p.get_v() << ", " << std::setw(8) << p.get_w() << ")"
-            << "  q=" << std::setw(8) << p.get_q();
-  if (energy >= 0.0)
-    std::cout << "  E=" << energy;
-  std::cout << "\n";
+            << "  q=" << std::setw(8) << p.get_q() << "\n";
 }
 
 static void printSeparator(const char* title) {
@@ -223,14 +297,10 @@ static PlanetBCState readState(const PlanetBCState* d_state) {
   return fromDevice(d_state, 1)[0];
 }
 
-static void setIonChargeCycle(PlanetBCState* d_state, cudaParticleType q) {
-  setDevice(&d_state->ionChargeCycle, q);
-}
-
 /** Radius at which a reflected particle that ended its push at distance r from
- *  the centre is placed: max(1.05 R, 2R - r). */
-static double expectedReflectedRadius(double r, double R) {
-  return std::max(1.05 * R, 2.0 * R - r);
+ *  the centre is placed: max(m R, 2R - r), m = PlanetReflectMinRadius. */
+static double expectedReflectedRadius(double r, double R, double m = 1.05) {
+  return std::max(m * R, 2.0 * R - r);
 }
 
 /** Distance from the planet centre and outward unit normal at a position; for
@@ -260,39 +330,21 @@ static void tangentBasis(const double nv[3], double t1[3], double t2[3]) {
   t2[2] = nv[0] * t1[1] - nv[1] * t1[0];
 }
 
-/** Run the reflection kernel, specular or diffuse, on one electron species
- *  with every particle surviving (cutoff 0).  Returns the compacted output,
- *  in the kernel's order. */
+/** Run the reflection kernel, specular or diffuse, on one species with every
+ *  particle surviving (cutoff 0), placed at max(m R, 2R - r).  Returns the
+ *  compacted output, in the kernel's order. */
 static PinnedVector<SpeciesParticle>
 reflectAll(const PinnedVector<SpeciesParticle>& in, bool diffuse, int doSphere,
            cudaCommonType ox, cudaCommonType oy, cudaCommonType oz,
-           cudaCommonType R) {
-  const int n = (int)in.size();
-  const auto pa = pinnedObject<planetArray>(in.data(), n);
-  planetArray* d_pa = pa->copyToDevice();
-  PinnedVector<uint32_t> idx(n);
-  std::iota(idx.begin(), idx.end(), 0u);
-  planetArray** d_ptrs = toDevice({d_pa});
-  int* d_offsets = toDevice({0});
-  int* d_cutoff = toDevice({0});
-  int* d_count = toDevice({0});
-  uint32_t* d_idx = toDevice(idx);
-  SpeciesParticle* d_out = deviceBuffer<SpeciesParticle>(n);
-  const PlanetElectrons electrons = {d_ptrs, d_offsets, d_idx, 1, n};
-  const PlanetReflection reflection = {ox,       oy,      oz,    R,
-                                       doSphere, diffuse, 12345u};
-  planetReflectCompactKernel<<<(n + BLOCK - 1) / BLOCK, BLOCK>>>(
-      electrons, d_cutoff, reflection, d_out, d_count);
-  cudaErrChk(cudaDeviceSynchronize());
-  PinnedVector<SpeciesParticle> out = fromDevice(d_out, n);
-  out.resize(fromDevice(d_count, 1)[0]);
-  cudaFree(d_ptrs);
-  cudaFree(d_offsets);
-  cudaFree(d_cutoff);
-  cudaFree(d_count);
-  cudaFree(d_idx);
-  cudaFree(d_out);
-  cudaFree(d_pa);
+           cudaCommonType R, cudaCommonType m = 1.05, uint32_t seed = 12345u) {
+  DeviceSet set({in}, {-1.0});
+  set.setSurvivors(0);
+  auto d_cutoff = DeviceArray<int>::fromHost({0});
+  const PlanetReflection reflection = {ox, oy,       oz,      R,
+                                       m,  doSphere, diffuse, seed};
+  PinnedVector<SpeciesParticle> out =
+      set.reflect(d_cutoff.devPtr(), reflection)[0];
+
   return out;
 }
 
@@ -384,16 +436,17 @@ static bool diffuseReflectionCase(int doSphere, cudaCommonType ox,
   return ok;
 }
 
-/** Specular reflection geometry for one geometry.  Electrons end their push
- *  on five rays (in 2D in the x-z plane, y offsets kept) at r = 0.999, 0.97 R
- *  (placed at 1.05 R) and 0.9, 0.5, 0.05 R (placed at 2R - r), each with an
- *  inward, an outward and a tangential velocity.  Checks: the particle is on
- *  the ray of its end point at max(1.05 R, 2R - r), 2D keeps y, |v| and the
- *  tangential component are kept, v'·n = |v·n|, and an outward velocity is
- *  unchanged bit for bit. */
+/** Specular reflection geometry for one geometry and PlanetReflectMinRadius
+ *  m.  Particles end their push on five rays (in 2D in the x-z plane, y
+ *  offsets kept) at r = 0.999, 0.97, 0.9, 0.5, 0.05 R (with m = 1.05 the
+ *  first two are placed at m R, the others at 2R - r), each with an inward,
+ *  an outward and a tangential velocity.  Checks: the particle is on the ray
+ *  of its end point at max(m R, 2R - r), 2D keeps y, |v| and the tangential
+ *  component are kept, v'·n = |v·n|, and an outward velocity is unchanged bit
+ *  for bit. */
 static bool specularGeometryCase(int doSphere, cudaCommonType ox,
                                  cudaCommonType oy, cudaCommonType oz,
-                                 cudaCommonType R) {
+                                 cudaCommonType R, cudaCommonType m) {
   const double rays3D[][3] = {
       {1, 0, 0}, {0, 0, -1}, {0.6, -0.8, 0}, {1, 2, -2}, {-2, 3, 6}};
   const double rays2D[][3] = {
@@ -431,7 +484,7 @@ static bool specularGeometryCase(int doSphere, cudaCommonType ox,
     }
   }
   const PinnedVector<SpeciesParticle> out =
-      reflectAll(in, false, doSphere, ox, oy, oz, R);
+      reflectAll(in, false, doSphere, ox, oy, oz, R, m);
 
   int nOutwardChanged = 0;
   double errRadius = 0, errRay = 0, errY = 0, errSpeed = 0;
@@ -441,8 +494,8 @@ static bool specularGeometryCase(int doSphere, cudaCommonType ox,
     double nv[3], nq[3];
     const double r = planetNormalAt(p, doSphere, ox, oy, oz, nv);
     const double rq = planetNormalAt(q, doSphere, ox, oy, oz, nq);
-    errRadius =
-        std::max(errRadius, std::fabs(r - expectedReflectedRadius(rq, R)) / R);
+    errRadius = std::max(errRadius,
+                         std::fabs(r - expectedReflectedRadius(rq, R, m)) / R);
     for (int c = 0; c < 3; c++)
       errRay = std::max(errRay, std::fabs(nv[c] - nq[c]));
     if (doSphere == 2)
@@ -464,11 +517,11 @@ static bool specularGeometryCase(int doSphere, cudaCommonType ox,
       nOutwardChanged++;
   }
 
-  std::cout << "  " << (doSphere == 1 ? "3D sphere" : "2D circle") << ": "
-            << out.size() << " of " << in.size() << " reflected, radius error "
-            << errRadius << ", ray error " << errRay << ", speed error "
-            << errSpeed << ", normal error " << errNormal
-            << ", tangential error " << errTangential
+  std::cout << "  " << (doSphere == 1 ? "3D sphere" : "2D circle")
+            << ", m = " << m << ": " << out.size() << " of " << in.size()
+            << " reflected, radius error " << errRadius << ", ray error "
+            << errRay << ", speed error " << errSpeed << ", normal error "
+            << errNormal << ", tangential error " << errTangential
             << ", outward velocities changed " << nOutwardChanged << "\n";
   return out.size() == in.size() && errRadius < 1e-12 && errRay < 1e-12 &&
          errY == 0.0 && errSpeed < 1e-12 && errNormal < 1e-12 &&
@@ -493,123 +546,161 @@ static bool centreCase(bool diffuse, int doSphere, cudaCommonType ox,
          std::isfinite(s) && std::fabs(s - std::sqrt(0.14)) < 1e-12;
 }
 
-/** The sort and the cutoff over many electrons: 5077 electrons of two
+/** The diffuse directions are a function of the seed and the particle: the
+ *  same seed gives the same velocities bit for bit, another seed others. */
+static bool diffuseSeedCase(cudaCommonType ox, cudaCommonType oy,
+                            cudaCommonType oz, cudaCommonType R) {
+  const int n = 2000;
+  PinnedVector<SpeciesParticle> in(n);
+  for (int i = 0; i < n; i++)
+    in[i].set(0.01 * (1 + i % 17), 0.02, -0.03, -1.0, ox + 0.3 * R, oy, oz,
+              (cudaPclType_ID)i);
+  auto byId = [&](uint32_t seed) {
+    PinnedVector<SpeciesParticle> out =
+        reflectAll(in, true, 1, ox, oy, oz, R, 1.05, seed);
+    std::sort(out.begin(), out.end(),
+              [](const SpeciesParticle& a, const SpeciesParticle& b) {
+                return a.get_id() < b.get_id();
+              });
+    return out;
+  };
+  const PinnedVector<SpeciesParticle> first = byId(1u), again = byId(1u),
+                                      other = byId(2u);
+  if (first.size() != (size_t)n || again.size() != (size_t)n ||
+      other.size() != (size_t)n)
+    return false;
+  int same = 0, different = 0;
+  for (int i = 0; i < n; i++) {
+    same += first[i].get_u() == again[i].get_u() &&
+            first[i].get_v() == again[i].get_v() &&
+            first[i].get_w() == again[i].get_w();
+    different += first[i].get_u() != other[i].get_u();
+  }
+  return same == n && different == n;
+}
+
+/** The sort and the cutoff over many particles of one sign: 5077 of two
  *  species behind an empty leading one, with random energies and weights, so
- *  the sort spans several blocks and the cutoff steps over many warps and
+ *  the sort spans several blocks and the cutoff steps over many blocks and
  *  ends in a partial one.  The sorted energies must be descending and hold
- *  every electron once.  For targets from below the first electron to beyond
- *  all of them, and a negative one, the cutoff index must equal that of the
- *  rule applied one electron at a time on the host, and the carried charge
- *  and the absorbed charge per species must match it to round-off. */
-static bool manyElectronCutoffCase() {
+ *  every particle once.
+ *   - Electrons (no ion hit): for targets from below the first electron to
+ *     above all of them, a negative one and an exact tie (half the first
+ *     electron, which is reflected), set as the carried charge.
+ *   - Ions (no electron hit): for the same targets, set as minus the carried
+ *     charge; the ion charge is that of the ions that hit.
+ *  The cutoff index must equal that of the rule applied one particle at a
+ *  time on the host, and the carried charge and the hit and absorbed charge
+ *  per species, accumulated over the targets, must match it to round-off;
+ *  the set without particles has no charge, and the survivor counters of
+ *  both are zeroed. The reflection must pack the exact sorted suffix in its
+ *  species segments across block and warp boundaries. */
+static bool manyCutoffCase(bool ions) {
   const int nSpecies = 3; // species 0 has no hits
   const int counts[nSpecies] = {0, 3000, 2077};
-  const PinnedVector<int> offsets = {0, 0, 3000};
-  const int n = counts[1] + counts[2];
+  const double sign = ions ? 1.0 : -1.0;
   std::mt19937_64 gen(41);
   std::uniform_real_distribution<double> uniform;
   std::normal_distribution<double> normal;
-
-  PinnedVector<SpeciesParticle> pcls[nSpecies];
-  PinnedVector<planetArray*> h_ptrs(nSpecies);
-  std::vector<PinnedObject<planetArray>> arrays;
+  std::vector<PinnedVector<SpeciesParticle>> pcls(nSpecies);
   for (int s = 0; s < nSpecies; s++) {
-    pcls[s].resize(std::max(counts[s], 1));
+    pcls[s].resize(counts[s]);
     for (int i = 0; i < counts[s]; i++)
       pcls[s][i].set(0.1 * normal(gen), 0.1 * normal(gen), 0.1 * normal(gen),
-                     -s * (0.5 + uniform(gen)), 5.3, 5.0, 5.0,
+                     sign * s * (0.5 + uniform(gen)), 5.3, 5.0, 5.0,
                      (cudaPclType_ID)i);
-    arrays.push_back(pinnedObject<planetArray>(pcls[s].data(), counts[s]));
-    h_ptrs[s] = arrays.back()->copyToDevice();
   }
-  planetArray** d_ptrs = toDevice(h_ptrs);
-  int* d_offsets = toDevice(offsets);
-  int* d_cutoff = deviceBuffer<int>(1);
-  cudaParticleType* d_energy = deviceBuffer<cudaParticleType>(nextPow2(n));
-  uint32_t* d_idx = deviceBuffer<uint32_t>(nextPow2(n));
-  cudaParticleType* d_absorbed = deviceBuffer<cudaParticleType>(nSpecies);
-  PlanetBCState* d_state = deviceBuffer<PlanetBCState>(1);
-  const PlanetElectrons electrons = {d_ptrs, d_offsets, d_idx, nSpecies, n};
-  cudaParticleType* d_warpCharge = deviceBuffer<cudaParticleType>(
-      planetWarpChargeCount(electrons.total, electrons.nSpecies));
+  const std::vector<cudaParticleType> qom(nSpecies, sign);
+  DeviceSet cut(pcls, qom);
+  DeviceSet none(std::vector<PinnedVector<SpeciesParticle>>(1), {-sign});
+  const DeviceSet& electrons = ions ? none : cut;
+  const DeviceSet& ionSet = ions ? cut : none;
+  const int n = cut.hits.total;
+  const char* what = ions ? "ions" : "electrons";
 
-  for (int s = 1; s < nSpecies; s++)
-    planetEnergyKernel<<<(counts[s] + BLOCK - 1) / BLOCK, BLOCK>>>(
-        h_ptrs[s], counts[s], -1.0, 1.0, d_energy, d_idx, offsets[s], nullptr);
-  sortByEnergy(d_energy, d_idx, n);
-  const PinnedVector<uint32_t> sorted = fromDevice(d_idx, n);
-  const PinnedVector<cudaParticleType> sortedEnergy = fromDevice(d_energy, n);
-  // the sort over several blocks: descending energies, every electron once
+  const PinnedVector<uint32_t> sorted = cut.sortedIdx();
+  const PinnedVector<cudaParticleType> sortedEnergy = cut.sortedEnergy();
+  // the sort over several blocks: descending energies, every particle once
   PinnedVector<uint32_t> seen(sorted);
   std::sort(seen.begin(), seen.end());
   bool ok = true;
   for (int i = 0; i < n; i++)
     ok &= seen[i] == (uint32_t)i &&
           (i == 0 || sortedEnergy[i] <= sortedEnergy[i - 1]);
-  std::cout << "  sorted order of " << n << " electrons "
-            << (ok ? "is" : "is NOT")
-            << " descending and holds every electron once\n";
-  auto chargeOf = [&](uint32_t gidx, int& species) {
-    species = gidx < (uint32_t)offsets[2] ? 1 : 2;
-    return std::fabs(pcls[species][gidx - offsets[species]].get_q());
-  };
-  double total = 0;
+  std::cout << "  sorted order of " << n << " " << what << " "
+            << (ok ? "is" : "is NOT") << " descending and holds every one\n";
   int species;
-  for (int i = 0; i < n; i++)
-    total += chargeOf(sorted[i], species);
+  double total = 0, speciesTotal[nSpecies] = {0, 0, 0};
+  for (int i = 0; i < n; i++) {
+    const double absq = std::fabs(cut.at(sorted[i], species).get_q());
+    total += absq;
+    speciesTotal[species] += absq;
+  }
 
-  const double first = chargeOf(sorted[0], species);
-  const double targets[] = {-1.0,        0.0,           0.4 * first,
-                            0.6 * first, 0.01 * total,  0.37 * total,
-                            0.5 * total, 0.999 * total, 2.0 * total};
+  DeviceArray<int> d_cutoff(2);
+  DeviceArray<PlanetBCState> d_state(1);
+  const double first = std::fabs(cut.at(sorted[0], species).get_q());
+  const double targets[] = {
+      -1.0,         0.0,          0.4 * first, 0.5 * first,   0.6 * first,
+      0.01 * total, 0.37 * total, 0.5 * total, 0.999 * total, 1.5 * total};
+  // the diagnostics accumulate over the targets
+  double hitSum[nSpecies] = {0, 0, 0}, absorbedSum[nSpecies] = {0, 0, 0};
   for (const double target : targets) {
     PlanetBCState st = {};
-    st.ionChargeCycle = target;
-    setDevice(d_state, st);
-    cudaErrChk(cudaMemset(d_absorbed, 0, nSpecies * sizeof(cudaParticleType)));
-    runCutoff(electrons, d_energy, d_warpCharge, d_state, d_absorbed, d_cutoff);
+    st.residualCharge = ions ? -target : target;
+    setDevice(d_state.devPtr(), st);
+    cut.setSurvivors(-1);
+    none.setSurvivors(-1);
+    runCutoff(electrons, ionSet, d_state.devPtr(), d_cutoff.devPtr());
 
-    // the rule, one electron at a time
+    // the rule, one particle at a time
     int expectedCutoff = 0;
-    double absorbed = 0, absorbedSpecies[nSpecies] = {0, 0, 0};
+    double absorbed = 0;
     for (; expectedCutoff < n; expectedCutoff++) {
-      const double absq = chargeOf(sorted[expectedCutoff], species);
+      const double absq =
+          std::fabs(cut.at(sorted[expectedCutoff], species).get_q());
       if (absorbed + 0.5 * absq >= target)
         break;
       absorbed += absq;
-      absorbedSpecies[species] += absq;
+      absorbedSum[species] += absq;
     }
+    for (int s = 0; s < nSpecies; s++)
+      hitSum[s] += speciesTotal[s];
+    // The ions are cut when charge is left after the electrons, of which
+    // there are none: the ion charge above the target. The electrons leave
+    // charge only when all of them are absorbed below the target.
+    const bool limited = ions ? target < total : target > total;
 
-    const int cutoff = fromDevice(d_cutoff, 1)[0];
-    const PinnedVector<cudaParticleType> h_absorbed =
-        fromDevice(d_absorbed, nSpecies);
-    st = readState(d_state);
+    const PinnedVector<int> cutoffs = fromDevice(d_cutoff.devPtr(), 2);
+    const PinnedVector<cudaParticleType> diag = cut.diag();
+    const PinnedVector<cudaParticleType> noneDiag = none.diag();
+    st = readState(d_state.devPtr());
     // the sums differ from the host's by their order: round-off of the total
-    const double tol = 1e-12 * total;
-    const bool pass =
-        cutoff == expectedCutoff &&
-        std::fabs(st.residualCharge - (target - absorbed)) <= tol &&
-        h_absorbed[0] == 0 &&
-        std::fabs(h_absorbed[1] - absorbedSpecies[1]) <= tol &&
-        std::fabs(h_absorbed[2] - absorbedSpecies[2]) <= tol &&
-        st.electronLimitedCycles == (target > total ? 1u : 0u);
-    std::cout << "  target " << std::setw(12) << target << " → cutoff "
-              << std::setw(4) << cutoff << " (expected " << expectedCutoff
-              << "), residual " << st.residualCharge << (pass ? "" : "  ***")
-              << "\n";
+    const double tol = 1e-12 * total * (sizeof(targets) / sizeof(targets[0]));
+    bool pass =
+        cutoffs[ions ? 1 : 0] == expectedCutoff && cutoffs[ions ? 0 : 1] == 0 &&
+        std::fabs(st.residualCharge -
+                  (ions ? absorbed - target : target - absorbed)) <= tol &&
+        st.interval.electronLimitedCycles == (limited ? 1u : 0u) &&
+        st.interval.ionsOnlyCycles == (ions ? 1u : 0u);
+    for (int s = 0; s < nSpecies; s++)
+      pass &= std::fabs(diag[s] - hitSum[s]) <= tol &&
+              std::fabs(diag[nSpecies + s] - absorbedSum[s]) <= tol;
+    pass &= noneDiag[0] == 0 && noneDiag[1] == 0;
+    for (const int count : cut.survivors())
+      pass &= count == 0;
+    pass &= none.survivors()[0] == 0;
+    const PlanetReflection specular{5, 5, 5, 1, 1, 1, false, 0};
+    const auto reflected =
+        cut.reflect(d_cutoff.devPtr() + (ions ? 1 : 0), specular);
+    pass &= reflectedIdsMatch(cut, sorted, expectedCutoff, reflected);
+    std::cout << "  " << what << ", target " << std::setw(12) << target
+              << " → cutoff " << std::setw(4) << cutoffs[ions ? 1 : 0]
+              << " (expected " << expectedCutoff << "), residual "
+              << st.residualCharge << (pass ? "" : "  ***") << "\n";
     ok &= pass;
   }
 
-  cudaFree(d_ptrs);
-  cudaFree(d_offsets);
-  cudaFree(d_cutoff);
-  cudaFree(d_energy);
-  cudaFree(d_idx);
-  cudaFree(d_warpCharge);
-  cudaFree(d_absorbed);
-  cudaFree(d_state);
-  for (int s = 0; s < nSpecies; s++)
-    cudaFree(h_ptrs[s]);
   return ok;
 }
 
@@ -626,370 +717,402 @@ static int runTest() {
   const cudaCommonType originZ = 5.0;
   const cudaCommonType sphereRadius = 1.0;
   const int doSphere = 1; // 3-D
+  const PlanetReflection specular = {originX, originY,  originZ, sphereRadius,
+                                     1.05,    doSphere, false,   0u};
 
   // ─── Species parameters ────────────────────────────────────
   const cudaParticleType c = 1.0;
-  const cudaParticleType qomElec[2] = {-1.0, -2.0};
-  const int ns = 3; // ion, electron A, electron B
-  const int elecGlobal[2] = {1, 2};
+  const std::vector<cudaParticleType> qomElec = {-1.0, -2.0};
+  const std::vector<cudaParticleType> qomIon = {1.0};
   const int nElecSpecies = 2;
 
   // ────────────────────────────────────────────────────────────
   //  Particles (all inside the sphere at (5.3, 5, 5), moving along +x)
   // ────────────────────────────────────────────────────────────
-  const int nIonPlanet = 5;
-  PinnedVector<SpeciesParticle> ionPcls(nIonPlanet);
-  for (int i = 0; i < nIonPlanet; i++)
-    ionPcls[i].set(/*u*/ 0.01, /*v*/ 0.0, /*w*/ 0.0, /*q*/ 2.0,
-                   /*x*/ 5.3, /*y*/ 5.0, /*z*/ 5.0, (cudaParticleType)i);
-
-  const int nElec0 = 4;
-  PinnedVector<SpeciesParticle> elec0Pcls(nElec0);
-  {
-    const cudaParticleType qs[] = {-0.25, -4.0, -1.0, -0.5};
-    const cudaParticleType us[] = {0.40, 0.30, 0.20, 0.10};
-    for (int i = 0; i < nElec0; i++)
-      elec0Pcls[i].set(us[i], 0.0, 0.0, qs[i], 5.3, 5.0, 5.0,
-                       (cudaParticleType)i);
-  }
-  const int nElec1 = 3;
-  PinnedVector<SpeciesParticle> elec1Pcls(nElec1);
-  {
-    const cudaParticleType qs[] = {-2.5, -1.5, -1.0};
-    const cudaParticleType us[] = {0.50, 0.35, 0.05};
-    for (int i = 0; i < nElec1; i++)
-      elec1Pcls[i].set(us[i], 0.0, 0.0, qs[i], 5.3, 5.0, 5.0,
-                       (cudaParticleType)i);
-  }
-  const int totalElecPlanet = nElec0 + nElec1; // 7
-
-  auto pclOf = [&](int gidx) -> const SpeciesParticle& {
-    return gidx < nElec0 ? elec0Pcls[gidx] : elec1Pcls[gidx - nElec0];
+  using Species = std::vector<PinnedVector<SpeciesParticle>>;
+  auto speciesOf = [](std::initializer_list<double> qs,
+                      std::initializer_list<double> us) {
+    PinnedVector<SpeciesParticle> p(qs.size());
+    auto u = us.begin();
+    int id = 0;
+    for (double q : qs) {
+      p[id].set(*u++, 0.0, 0.0, q, 5.3, 5.0, 5.0, (cudaPclType_ID)id);
+      id++;
+    }
+    return p;
   };
+  const Species sevenElectrons = {
+      speciesOf({-0.25, -4.0, -1.0, -0.5}, {0.40, 0.30, 0.20, 0.10}),
+      speciesOf({-2.5, -1.5, -1.0}, {0.50, 0.35, 0.05})};
+  const int nElec0 = (int)sevenElectrons[0].size();
+  const int totalElecPlanet = nElec0 + (int)sevenElectrons[1].size(); // 7
+  DeviceSet seven(sevenElectrons, qomElec);
 
   // ─── Expected values ───────────────────────────────────────
-  const cudaParticleType expectedIonCharge = 10.0;
   const uint32_t expectedSortedGidx[] = {0, 4, 1, 5, 2, 3, 6};
   PinnedVector<cudaParticleType> expectedEnergy(totalElecPlanet);
-  for (int g = 0; g < totalElecPlanet; g++)
-    expectedEnergy[g] = hostEnergy(pclOf(g), qomElec[g < nElec0 ? 0 : 1], c);
-
-  // ════════════════════════════════════════════════════════════
-  //  Device buffers
-  // ════════════════════════════════════════════════════════════
-  const auto ionPA = pinnedObject<planetArray>(ionPcls.data(), nIonPlanet);
-  planetArray* d_ionPA = ionPA->copyToDevice();
-  const auto elec0PA = pinnedObject<planetArray>(elec0Pcls.data(), nElec0);
-  planetArray* d_elec0PA = elec0PA->copyToDevice();
-  const auto elec1PA = pinnedObject<planetArray>(elec1Pcls.data(), nElec1);
-  planetArray* d_elec1PA = elec1PA->copyToDevice();
-
-  planetArray** d_elecPtrs = toDevice({d_elec0PA, d_elec1PA});
-
-  const PinnedVector<int> h_speciesOffsets = {0, nElec0};
-  int* d_speciesOffsets = toDevice(h_speciesOffsets);
-
-  PlanetBCState* d_state;
-  cudaErrChk(cudaMalloc(&d_state, sizeof(PlanetBCState)));
-  cudaErrChk(cudaMemset(d_state, 0, sizeof(PlanetBCState)));
-
-  // Diagnostics layout as in the solver: hit |Q| per global species, then
-  // absorbed |Q| per electron species.
-  cudaParticleType* d_diag;
-  cudaErrChk(
-      cudaMalloc(&d_diag, (ns + nElecSpecies) * sizeof(cudaParticleType)));
-  cudaErrChk(
-      cudaMemset(d_diag, 0, (ns + nElecSpecies) * sizeof(cudaParticleType)));
-
-  // ════════════════════════════════════════════════════════════
-  //  TEST 1: Ion charge reduction
-  // ════════════════════════════════════════════════════════════
-  printSeparator("TEST 1 — Ion charge reduction");
-  planetChargeReductionKernel<<<(nIonPlanet + BLOCK - 1) / BLOCK, BLOCK,
-                                BLOCK * sizeof(cudaParticleType)>>>(
-      d_ionPA, nIonPlanet, &d_state->ionChargeCycle, d_diag + 0);
-  cudaErrChk(cudaDeviceSynchronize());
-  {
-    const PlanetBCState st = readState(d_state);
-    const cudaParticleType diagIon = fromDevice(d_diag, 1)[0];
-    std::cout << "  ion |Q| this cycle = " << st.ionChargeCycle
-              << "  diagnostic = " << diagIon << "  (expected "
-              << expectedIonCharge << ")\n";
-    check(closeRel(st.ionChargeCycle, expectedIonCharge),
-          "ion charge reduced into state", allPassed);
-    check(closeRel(diagIon, expectedIonCharge),
-          "ion charge reduced into diagnostic accumulator", allPassed);
+  for (int g = 0; g < totalElecPlanet; g++) {
+    int species;
+    const SpeciesParticle& p = seven.at(g, species);
+    expectedEnergy[g] = hostEnergy(p, qomElec[species], c);
   }
 
+  auto d_state = DeviceArray<PlanetBCState>::fromHost({PlanetBCState{}});
+  DeviceArray<int> d_cutoff(2);
+
   // ════════════════════════════════════════════════════════════
-  //  TEST 2: Per-electron energies + hit-charge accumulation
+  //  TEST 1: Energies per unit charge
   // ════════════════════════════════════════════════════════════
-  printSeparator("TEST 2 — Per-electron energy (weight independent)");
-
-  const int paddedN = nextPow2(totalElecPlanet);
-  cudaParticleType* d_energyBuf;
-  uint32_t* d_globalIdxBuf;
-  cudaErrChk(cudaMalloc(&d_energyBuf, paddedN * sizeof(cudaParticleType)));
-  cudaErrChk(cudaMalloc(&d_globalIdxBuf, paddedN * sizeof(uint32_t)));
-
-  planetEnergyKernel<<<(nElec0 + BLOCK - 1) / BLOCK, BLOCK>>>(
-      d_elec0PA, nElec0, qomElec[0], c, d_energyBuf, d_globalIdxBuf,
-      /*speciesOffset=*/0, d_diag + elecGlobal[0]);
-  planetEnergyKernel<<<(nElec1 + BLOCK - 1) / BLOCK, BLOCK>>>(
-      d_elec1PA, nElec1, qomElec[1], c, d_energyBuf, d_globalIdxBuf,
-      /*speciesOffset=*/nElec0, d_diag + elecGlobal[1]);
-  cudaErrChk(cudaDeviceSynchronize());
-
-  PinnedVector<cudaParticleType> h_energy =
-      fromDevice(d_energyBuf, totalElecPlanet);
-  PinnedVector<uint32_t> h_gidx = fromDevice(d_globalIdxBuf, totalElecPlanet);
+  printSeparator("TEST 1 — Energy per unit charge (weight independent)");
+  const PinnedVector<cudaParticleType> sevenEnergy = seven.sortedEnergy();
+  const PinnedVector<uint32_t> sevenIdx = seven.sortedIdx();
   {
     bool energyPass = true;
     for (int i = 0; i < totalElecPlanet; i++) {
-      std::cout << "    gidx=" << h_gidx[i] << "  q=" << std::setw(6)
-                << pclOf(i).get_q() << "  E=" << std::setw(12) << h_energy[i]
-                << "  (expected " << expectedEnergy[i] << ")\n";
-      energyPass &=
-          closeRel(h_energy[i], expectedEnergy[i]) && h_gidx[i] == (uint32_t)i;
+      int species;
+      const uint32_t g = sevenIdx[i];
+      std::cout << "    rank " << i << "  gidx=" << g
+                << "  |q|=" << std::setw(5)
+                << fabs(seven.at(g, species).get_q()) << "  E=" << std::setw(12)
+                << sevenEnergy[i] << "  (expected " << expectedEnergy[g]
+                << ")\n";
+      energyPass &= sameEnergy(sevenEnergy[i], expectedEnergy[g]);
     }
     check(energyPass, "energies match (gamma-1) c^2 / |qom|", allPassed);
 
-    const PinnedVector<cudaParticleType> diagElec =
-        fromDevice(d_diag + elecGlobal[0], 2);
-    std::cout << "  hit |Q|: A = " << diagElec[0]
-              << " (expected 5.75), B = " << diagElec[1] << " (expected 5)\n";
-    check(closeRel(diagElec[0], 5.75) && closeRel(diagElec[1], 5.0),
-          "electron hit charge accumulated per species", allPassed);
-  }
-
-  // Same velocity, weights 40x apart → identical energy keys.
-  {
-    PinnedVector<SpeciesParticle> twin(2);
-    twin[0].set(0.3, 0.1, -0.2, -0.1, 5.3, 5.0, 5.0, 0.0);
-    twin[1].set(0.3, 0.1, -0.2, -4.0, 5.3, 5.0, 5.0, 1.0);
-    const auto twinPA = pinnedObject<planetArray>(twin.data(), 2);
-    planetArray* d_twinPA = twinPA->copyToDevice();
-    cudaParticleType* d_twinE;
-    uint32_t* d_twinIdx;
-    cudaErrChk(cudaMalloc(&d_twinE, 2 * sizeof(cudaParticleType)));
-    cudaErrChk(cudaMalloc(&d_twinIdx, 2 * sizeof(uint32_t)));
-    planetEnergyKernel<<<1, BLOCK>>>(d_twinPA, 2, -1.0, c, d_twinE, d_twinIdx,
-                                     0, nullptr);
-    cudaErrChk(cudaDeviceSynchronize());
-    const PinnedVector<cudaParticleType> twinE = fromDevice(d_twinE, 2);
-    check(twinE[0] == twinE[1],
+    // Two particles of the same velocity with weights 40x apart, a slow one
+    // and one with a NaN velocity, all of |q| summing to 6.1.
+    PinnedVector<SpeciesParticle> special(4);
+    special[0].set(0.3, 0.1, -0.2, -0.1, 5.3, 5.0, 5.0, 0);
+    special[1].set(0.3, 0.1, -0.2, -4.0, 5.3, 5.0, 5.0, 1);
+    special[2].set(1e-3, 0.0, 0.0, -1.0, 5.3, 5.0, 5.0, 2);
+    special[3].set(std::numeric_limits<cudaParticleType>::quiet_NaN(), 0.0, 0.0,
+                   -1.0, 5.3, 5.0, 5.0, 3);
+    const DeviceSet set({special}, {-1.0});
+    const DeviceSet noIons({}, {});
+    const PinnedVector<cudaParticleType> energy = set.sortedEnergy();
+    const PinnedVector<uint32_t> idx = set.sortedIdx();
+    check(energy[1] == energy[2] && idx[1] + idx[2] == 1,
           "energy independent of macroparticle weight (|q| 0.1 vs 4)",
           allPassed);
-    cudaFree(d_twinE);
-    cudaFree(d_twinIdx);
-    cudaFree(d_twinPA);
-  }
-
-  // Multi-block launch: hit charge summed over several blocks and warps.
-  {
-    const int nBig = 2000; // 8 blocks of 256, last one partial
-    PinnedVector<SpeciesParticle> big(nBig);
-    for (int i = 0; i < nBig; i++)
-      big[i].set(0.01 * (i % 7), 0.0, 0.0, -0.5, 5.3, 5.0, 5.0,
-                 (cudaParticleType)i);
-    const auto bigPA = pinnedObject<planetArray>(big.data(), nBig);
-    planetArray* d_bigPA = bigPA->copyToDevice();
-    cudaParticleType *d_bigE, *d_bigQ;
-    uint32_t* d_bigIdx;
-    cudaErrChk(cudaMalloc(&d_bigE, nBig * sizeof(cudaParticleType)));
-    cudaErrChk(cudaMalloc(&d_bigIdx, nBig * sizeof(uint32_t)));
-    cudaErrChk(cudaMalloc(&d_bigQ, sizeof(cudaParticleType)));
-    cudaErrChk(cudaMemset(d_bigQ, 0, sizeof(cudaParticleType)));
-    planetEnergyKernel<<<(nBig + BLOCK - 1) / BLOCK, BLOCK>>>(
-        d_bigPA, nBig, -1.0, c, d_bigE, d_bigIdx, 0, d_bigQ);
-    cudaErrChk(cudaDeviceSynchronize());
-    const cudaParticleType bigQ = fromDevice(d_bigQ, 1)[0];
-    std::cout << "  multi-block hit |Q| = " << bigQ << "  (expected 1000)\n";
-    check(bigQ == 1000.0, "multi-block hit-charge accumulation", allPassed);
-    cudaFree(d_bigE);
-    cudaFree(d_bigIdx);
-    cudaFree(d_bigQ);
-    cudaFree(d_bigPA);
+    check(idx[3] == 2 && sameEnergy(energy[3], hostEnergy(special[2], -1, c)),
+          "energy to a relative 1e-12 at v = 1e-3 c", allPassed);
+    // nothing to absorb (target 0): every particle is counted as hit
+    runCutoff(set, noIons, d_state.devPtr(), d_cutoff.devPtr());
+    check(idx[0] == 3 && energy[0] > energy[1] &&
+              fromDevice(d_cutoff.devPtr(), 1)[0] == 0 &&
+              sameCharge(set.diag()[0], 6.1),
+          "a non-finite velocity gets the largest key; the other particles "
+          "keep their place and every charge is counted",
+          allPassed);
   }
 
   // ════════════════════════════════════════════════════════════
-  //  TEST 3: Bitonic sort (descending by energy)
+  //  TEST 2: Sort (descending by energy)
   // ════════════════════════════════════════════════════════════
-  printSeparator("TEST 3 — Bitonic sort (descending energy)");
-  sortByEnergy(d_energyBuf, d_globalIdxBuf, totalElecPlanet);
-
-  h_energy = fromDevice(d_energyBuf, totalElecPlanet);
-  h_gidx = fromDevice(d_globalIdxBuf, totalElecPlanet);
+  printSeparator("TEST 2 — Sort (descending energy)");
   {
     bool sortPass = true;
     for (int i = 0; i < totalElecPlanet; i++) {
-      std::cout << "    rank " << i << "  gidx=" << h_gidx[i]
-                << "  |q|=" << std::setw(5) << fabs(pclOf(h_gidx[i]).get_q())
-                << "  E=" << h_energy[i] << "\n";
-      sortPass &= h_gidx[i] == expectedSortedGidx[i];
+      sortPass &= sevenIdx[i] == expectedSortedGidx[i];
       if (i > 0)
-        sortPass &= h_energy[i] <= h_energy[i - 1];
+        sortPass &= sevenEnergy[i] <= sevenEnergy[i - 1];
     }
-    check(sortPass, "descending order A0 B0 A1 B1 A2 A3 B2", allPassed);
-    check(h_gidx[0] == 0 && h_gidx[2] == 1,
-          "light fast electron (A0) outranks heavy slow one (A1)", allPassed);
+    check(sortPass,
+          "descending order A0 B0 A1 B1 A2 A3 B2: the light fast electron A0 "
+          "outranks the heavy slow A1",
+          allPassed);
+
+    // One block (up to 2048 pairs), several blocks with steps across them,
+    // sizes that are and are not powers of two.
+    bool samePass = true;
+    for (const int n : {1, 2, 3, 7, 100, 1000, 2048, 2049, 5077, 70001}) {
+      const bool same = sortMatchesReference(n);
+      std::cout << "    " << std::setw(5) << n
+                << " pairs: " << (same ? "same order" : "*** differs ***")
+                << "\n";
+      samePass &= same;
+    }
+    check(samePass,
+          "descending, every pair once, in the order of the network on the "
+          "host",
+          allPassed);
   }
 
   // ════════════════════════════════════════════════════════════
-  //  TEST 4: Charge cutoff with carry-over across cycles
+  //  TEST 3: Charge cutoff with carry-over across cycles, and reflection
   // ════════════════════════════════════════════════════════════
-  printSeparator("TEST 4 — Charge cutoff & carry-over");
+  printSeparator("TEST 3 — Charge cutoff, carry-over & reflection");
 
-  int* d_cutoff;
-  cudaErrChk(cudaMalloc(&d_cutoff, sizeof(int)));
-  PlanetElectrons electrons = {d_elecPtrs, d_speciesOffsets, d_globalIdxBuf,
-                               nElecSpecies, totalElecPlanet};
-  cudaParticleType* d_warpCharge;
-  cudaErrChk(
-      cudaMalloc(&d_warpCharge,
-                 planetWarpChargeCount(electrons.total, electrons.nSpecies) *
-                     sizeof(cudaParticleType)));
-
+  // The sets that hit in the cycles: the 7 electrons, or none; ions of one
+  // species (qom = +1) with charges q and speeds u (descending energy in the
+  // given order).
   struct CycleCase {
     const char* label;
-    cudaParticleType ionCharge; // set before the cycle (cycle 1: from TEST 1)
-    int nElec;                  // electrons that hit this cycle
-    int expectedCutoff;
+    Species electrons;
+    Species ions;
+    int expectedCutoff;    // electrons
+    int expectedIonCutoff; // ions
     cudaParticleType expectedResidual;
   };
   const CycleCase cycles[] = {
-      {"cycle 1: ions 10, 7 electrons", -1.0, totalElecPlanet, 6, 0.25},
-      {"cycle 2: ions 3, no electrons", 3.0, 0, 0, 3.25},
-      {"cycle 3: no ions, 7 electrons", 0.0, totalElecPlanet, 2, 0.5},
-      {"cycle 4: ions 2, 7 electrons", 2.0, totalElecPlanet, 2, -0.25},
+      {"cycle 1: ions 10, 7 electrons", sevenElectrons,
+       Species{speciesOf({2.0, 2.0, 2.0, 2.0, 2.0},
+                         {0.01, 0.01, 0.01, 0.01, 0.01})},
+       6, 5, 0.25},
+      {"cycle 2: ions 3, no electrons", Species(2),
+       Species{speciesOf({1.5, 1.0, 0.5}, {0.03, 0.02, 0.01})}, 0, 0, 0.25},
+      {"cycle 3: no ions, 7 electrons", sevenElectrons, Species(1), 1, 0, 0.0},
+      {"cycle 4: ions 2, 7 electrons", sevenElectrons,
+       Species{speciesOf({2.0}, {0.01})}, 2, 1, -0.75},
+      {"cycle 5: ions 13, 7 electrons", sevenElectrons,
+       Species{speciesOf({4.0, 3.0, 2.5, 2.0, 1.5},
+                         {0.05, 0.04, 0.03, 0.02, 0.01})},
+       7, 4, 0.0},
   };
 
-  cudaParticleType totalIon = 0, totalAbsorbed = 0;
-  int h_cutoff = 0;
+  setDevice(d_state.devPtr(), PlanetBCState{});
+  auto d_stateNoDiag = DeviceArray<PlanetBCState>::fromHost({PlanetBCState{}});
+  DeviceArray<int> d_cutoffNoDiag(2);
+  // the absorbed charge of the electrons, then of the ions
+  cudaParticleType totalAbsorbed[2] = {0, 0};
+  // the diagnostics of the sets, summed over the cycles: hit and absorbed
+  // |q| of the electron species A and B, then of the ions
+  cudaParticleType hitCharge[3] = {0, 0, 0}, absorbedCharge[3] = {0, 0, 0};
   for (const CycleCase& cc : cycles) {
-    if (cc.ionCharge >= 0)
-      setIonChargeCycle(d_state, cc.ionCharge);
-    totalIon += readState(d_state).ionChargeCycle;
+    const DeviceSet e(cc.electrons, qomElec);
+    const DeviceSet ions(cc.ions, qomIon);
 
-    electrons.total = cc.nElec;
-    runCutoff(electrons, d_energyBuf, d_warpCharge, d_state, d_diag + ns,
-              d_cutoff);
-    h_cutoff = fromDevice(d_cutoff, 1)[0];
-    const PlanetBCState st = readState(d_state);
+    runCutoff(e, ions, d_state.devPtr(), d_cutoff.devPtr());
+    const PinnedVector<int> cutoffs = fromDevice(d_cutoff.devPtr(), 2);
+    const PlanetBCState st = readState(d_state.devPtr());
+    const PinnedVector<cudaParticleType> eDiag = e.diag();
+    const PinnedVector<cudaParticleType> iDiag = ions.diag();
+    for (int s = 0; s < nElecSpecies; s++) {
+      hitCharge[s] += eDiag[s];
+      absorbedCharge[s] += eDiag[nElecSpecies + s];
+    }
+    hitCharge[2] += iDiag[0];
+    absorbedCharge[2] += iDiag[1];
+    const PinnedVector<int> eSurvivors = e.survivors();
+    const bool zeroed =
+        eSurvivors[0] == 0 && eSurvivors[1] == 0 && ions.survivors()[0] == 0;
 
-    cudaParticleType absorbed = 0;
-    for (int i = 0; i < h_cutoff; i++)
-      absorbed += fabs(pclOf(h_gidx[i]).get_q());
-    totalAbsorbed += absorbed;
+    // The reflection that follows (it counts from the zeroed counters): the
+    // particles past the cutoff of their set, per species.
+    bool reflectedPass = zeroed;
+    const DeviceSet* sets[2] = {&e, &ions};
+    for (int k = 0; zeroed && k < 2; k++) {
+      const DeviceSet& set = *sets[k];
+      const Species reflected = set.reflect(d_cutoff.devPtr() + k, specular);
+      const PinnedVector<uint32_t> idx = set.sortedIdx();
+      reflectedPass &= reflectedIdsMatch(set, idx, cutoffs[k], reflected);
+      for (int i = 0; i < cutoffs[k]; ++i) {
+        int species;
+        totalAbsorbed[k] += fabs(set.at(idx[i], species).get_q());
+      }
+    }
 
-    std::cout << "  " << cc.label << " → cutoff " << h_cutoff
-              << ", absorbed |q| " << absorbed << ", residual "
+    // The same cycle without diagnostics.
+    const DeviceSet eNoDiag(cc.electrons, qomElec, false);
+    const DeviceSet ionsNoDiag(cc.ions, qomIon, false);
+    runCutoff(eNoDiag, ionsNoDiag, d_stateNoDiag.devPtr(),
+              d_cutoffNoDiag.devPtr());
+    const PinnedVector<int> cutoffsNoDiag =
+        fromDevice(d_cutoffNoDiag.devPtr(), 2);
+    const auto noDiag = readState(d_stateNoDiag.devPtr());
+    const bool sameNoDiag = cutoffsNoDiag[0] == cutoffs[0] &&
+                            cutoffsNoDiag[1] == cutoffs[1] &&
+                            noDiag.residualCharge == st.residualCharge &&
+                            noDiag.interval.cutoffSamples[0] == 0 &&
+                            noDiag.interval.cutoffSamples[1] == 0 &&
+                            noDiag.interval.electronLimitedCycles == 0 &&
+                            noDiag.interval.ionsOnlyCycles == 0;
+
+    std::cout << "  " << cc.label << " → electron cutoff " << cutoffs[0]
+              << ", ion cutoff " << cutoffs[1] << ", residual "
               << st.residualCharge << "\n";
-    check(h_cutoff == cc.expectedCutoff &&
-              closeRel(st.residualCharge, cc.expectedResidual) &&
-              st.ionChargeCycle == 0,
-          std::string(cc.label) + ": cutoff, residual, ion charge cleared",
+    check(cutoffs[0] == cc.expectedCutoff &&
+              cutoffs[1] == cc.expectedIonCutoff &&
+              sameCharge(st.residualCharge, cc.expectedResidual) && zeroed &&
+              reflectedPass && sameNoDiag,
+          std::string(cc.label) +
+              ": cutoffs, residual, survivor counters zeroed, the particles "
+              "past the cutoffs reflected, the same without diagnostics",
           allPassed);
   }
 
   {
-    const PlanetBCState st = readState(d_state);
-    std::cout << "  ∑|q_ion| = " << totalIon
-              << "  ∑|q_absorbed electrons| = " << totalAbsorbed
+    const PlanetBCState st = readState(d_state.devPtr());
+    std::cout << "  ∑|q_ion absorbed| = " << totalAbsorbed[1]
+              << "  ∑|q_electron absorbed| = " << totalAbsorbed[0]
               << "  residual = " << st.residualCharge << "\n";
-    check(closeRel(totalIon - totalAbsorbed, st.residualCharge),
-          "charge conserved: ∑ ion - ∑ absorbed electron == residual",
+    check(sameCharge(totalAbsorbed[1] - totalAbsorbed[0], st.residualCharge),
+          "charge conserved: ∑ ion - ∑ electron absorbed == residual",
           allPassed);
 
-    const PinnedVector<cudaParticleType> absorbedBySpecies =
-        fromDevice(d_diag + ns, 2);
-    std::cout << "  absorbed |Q|: A = " << absorbedBySpecies[0]
-              << " (expected 6.25), B = " << absorbedBySpecies[1]
-              << " (expected 9)\n";
-    check(closeRel(absorbedBySpecies[0], 6.25) &&
-              closeRel(absorbedBySpecies[1], 9.0),
-          "absorbed charge per electron species", allPassed);
+    // Hit: the electrons A 5.75 and B 5 in each of 4 cycles, the ions
+    // 10 + 3 + 2 + 13. Absorbed: the electrons A 12 and B 11.5, the ions
+    // all but 3 (cycle 2) and 1.5 (cycle 5).
+    std::cout << "  hit |Q|: A = " << hitCharge[0]
+              << " (expected 23), B = " << hitCharge[1]
+              << " (expected 20), ions = " << hitCharge[2]
+              << " (expected 28); absorbed |Q|: A = " << absorbedCharge[0]
+              << " (expected 12), B = " << absorbedCharge[1]
+              << " (expected 11.5), ions = " << absorbedCharge[2]
+              << " (expected 23.5)\n";
+    check(sameCharge(hitCharge[0], 23.0) && sameCharge(hitCharge[1], 20.0) &&
+              sameCharge(hitCharge[2], 28.0) &&
+              sameCharge(absorbedCharge[0], 12.0) &&
+              sameCharge(absorbedCharge[1], 11.5) &&
+              sameCharge(absorbedCharge[2], 23.5),
+          "hit and absorbed charge per species", allPassed);
 
-    // Cutoff energies: between A3/B2 (cycle 1) and B0/A1 (cycles 3 and 4).
+    // Electron cutoff energies: between A3/B2 (cycle 1), A0/B0 (cycle 3) and
+    // B0/A1 (cycle 4); ion cutoff energy: between the ions of u = 0.02 and
+    // 0.01 (cycle 5).
+    SpeciesParticle slow, slower;
+    slow.set(0.02, 0, 0, 2.0, 5.3, 5.0, 5.0, 0);
+    slower.set(0.01, 0, 0, 1.5, 5.3, 5.0, 5.0, 0);
     const cudaParticleType expectedCutSum =
         0.5 * (expectedEnergy[3] + expectedEnergy[6]) +
-        2 * 0.5 * (expectedEnergy[4] + expectedEnergy[1]);
-    std::cout << "  cutoff samples = " << st.cutoffSamples
-              << "  energy sum = " << st.cutoffEnergySum << " (expected "
-              << expectedCutSum
-              << ")  electron-limited cycles = " << st.electronLimitedCycles
-              << "\n";
-    check(st.cutoffSamples == 3 &&
-              closeRel(st.cutoffEnergySum, expectedCutSum) &&
-              st.electronLimitedCycles == 1,
-          "cutoff-energy and electron-limited diagnostics", allPassed);
+        0.5 * (expectedEnergy[0] + expectedEnergy[4]) +
+        0.5 * (expectedEnergy[4] + expectedEnergy[1]);
+    const cudaParticleType expectedIonCut =
+        0.5 * (hostEnergy(slow, 1.0, c) + hostEnergy(slower, 1.0, c));
+    std::cout << "  cutoff samples = " << st.interval.cutoffSamples[0]
+              << "  energy sum = " << st.interval.cutoffEnergySum[0]
+              << " (expected " << expectedCutSum
+              << "); ion samples = " << st.interval.cutoffSamples[1]
+              << "  energy sum = " << st.interval.cutoffEnergySum[1]
+              << " (expected " << expectedIonCut
+              << "); electron-limited cycles = "
+              << st.interval.electronLimitedCycles
+              << ", ions-only cycles = " << st.interval.ionsOnlyCycles << "\n";
+    check(st.interval.cutoffSamples[0] == 3 &&
+              sameEnergy(st.interval.cutoffEnergySum[0], expectedCutSum) &&
+              st.interval.cutoffSamples[1] == 1 &&
+              sameEnergy(st.interval.cutoffEnergySum[1], expectedIonCut) &&
+              st.interval.electronLimitedCycles == 2 &&
+              st.interval.ionsOnlyCycles == 1,
+          "cutoff-energy, electron-limited and ions-only diagnostics",
+          allPassed);
   }
 
-  std::cout << "  5077 electrons of two species, " << WARP_SIZE
-            << " per warp:\n";
-  check(manyElectronCutoffCase(),
-        "many electrons: sorted by descending energy; cutoff, carried and "
-        "absorbed charge match the rule applied one electron at a time",
+  // A residual at the round-off of the sums is no shortage of electrons:
+  // the ions 0.1 + 0.2 exceed the one electron of 0.3 by 6e-17.
+  {
+    const DeviceSet e({speciesOf({-0.3}, {0.2}), {}}, qomElec);
+    const DeviceSet ions({speciesOf({0.1, 0.2}, {0.02, 0.01})}, qomIon);
+    setDevice(d_state.devPtr(), PlanetBCState{});
+    runCutoff(e, ions, d_state.devPtr(), d_cutoff.devPtr());
+    const PinnedVector<int> cutoffs = fromDevice(d_cutoff.devPtr(), 2);
+    const PlanetBCState st = readState(d_state.devPtr());
+    std::cout << "  ions 0.1 + 0.2, electron 0.3 → residual "
+              << st.residualCharge << ", electron-limited cycles "
+              << st.interval.electronLimitedCycles << "\n";
+    check(cutoffs[0] == 1 && cutoffs[1] == 2 && st.residualCharge > 0 &&
+              st.residualCharge < 1e-15 &&
+              st.interval.electronLimitedCycles == 0,
+          "a residual at the round-off of the sums is not electron-limited",
+          allPassed);
+  }
+
+  // The carried unit still balances a second electron after a large pair
+  // cancels.
+  {
+    const DeviceSet electrons({speciesOf({-0x1p54, -1.0}, {0.2, 0.1})}, {-1.0});
+    const DeviceSet ions({speciesOf({0x1p54}, {0.1})}, qomIon);
+    PlanetBCState initial{};
+    initial.residualCharge = 1.0;
+    setDevice(d_state.devPtr(), initial);
+    runCutoff(electrons, ions, d_state.devPtr(), d_cutoff.devPtr());
+    const auto cutoffs = fromDevice(d_cutoff.devPtr(), 2);
+    check(cutoffs[0] == 2 && cutoffs[1] == 1 &&
+              readState(d_state.devPtr()).residualCharge == 0,
+          "a matched large pair preserves the carried charge for the next hit",
+          allPassed);
+  }
+
+  // An exact block match still reflects trailing zero-weight hits on a tie.
+  {
+    const DeviceSet electrons({speciesOf({-1.0, 0.0}, {0.2, 0.1})}, {-1.0});
+    const DeviceSet ions({speciesOf({1.0}, {0.1})}, qomIon);
+    setDevice(d_state.devPtr(), PlanetBCState{});
+    runCutoff(electrons, ions, d_state.devPtr(), d_cutoff.devPtr());
+    const auto cut = fromDevice(d_cutoff.devPtr(), 2);
+    check(cut[0] == 1 && cut[1] == 1, "reflect a zero-weight marginal hit",
+          allPassed);
+  }
+
+  // A single double cannot represent the combined charge of these ions.
+  {
+    const DeviceSet e({speciesOf({-0x1p54}, {0.1})}, {-1.0});
+    const DeviceSet ions({speciesOf({0x1p54, 1.0}, {0.2, 0.1})}, qomIon);
+    setDevice(d_state.devPtr(), PlanetBCState{});
+    runCutoff(e, ions, d_state.devPtr(), d_cutoff.devPtr());
+    check(
+        fromDevice(d_cutoff.devPtr(), 2)[1] == 1 &&
+            readState(d_state.devPtr()).residualCharge == 0,
+        "reflect the lighter ion when its charge exceeds the remaining target",
+        allPassed);
+    const DeviceSet matched({speciesOf({-0x1p54, -1.0}, {0.2, 0.1})}, {-1.0});
+    setDevice(d_state.devPtr(), PlanetBCState{});
+    runCutoff(matched, ions, d_state.devPtr(), d_cutoff.devPtr());
+    const auto both = fromDevice(d_cutoff.devPtr(), 2);
+    check(both[0] == 2 && both[1] == 2 &&
+              readState(d_state.devPtr()).residualCharge == 0,
+          "block sums retain the light pair alongside the heavy pair",
+          allPassed);
+  }
+
+  std::cout << "  5077 particles of two species, " << DEFAULT_BLOCK_SIZE
+            << " per block:\n";
+  check(manyCutoffCase(false),
+        "many electrons: sorted by descending energy; cutoff, carried, hit "
+        "and absorbed charge match the rule applied one electron at a time",
+        allPassed);
+  check(manyCutoffCase(true),
+        "many ions, no electron: sorted by descending energy; cutoff, "
+        "carried, hit and absorbed charge match the rule applied one ion at "
+        "a time",
         allPassed);
 
   // ════════════════════════════════════════════════════════════
-  //  TEST 5: Reflect + compact (cutoff from cycle 4: 2)
+  //  TEST 4: Reflect + compact (electron cutoff 2)
   // ════════════════════════════════════════════════════════════
-  printSeparator("TEST 5 — Reflect & compact surviving electrons");
-
-  SpeciesParticle* d_outputBuf;
-  cudaErrChk(
-      cudaMalloc(&d_outputBuf, totalElecPlanet * sizeof(SpeciesParticle)));
-  // Unused tail slots of each species segment are copied back below too.
-  cudaErrChk(
-      cudaMemset(d_outputBuf, 0, totalElecPlanet * sizeof(SpeciesParticle)));
-  int* d_survivorCounters;
-  cudaErrChk(cudaMalloc(&d_survivorCounters, nElecSpecies * sizeof(int)));
-  cudaErrChk(cudaMemset(d_survivorCounters, 0, nElecSpecies * sizeof(int)));
-
-  electrons.total = totalElecPlanet;
-  const PlanetReflection specular = {originX,  originY, originZ, sphereRadius,
-                                     doSphere, false,   0u};
-  planetReflectCompactKernel<<<(totalElecPlanet + BLOCK - 1) / BLOCK, BLOCK>>>(
-      electrons, d_cutoff, specular, d_outputBuf, d_survivorCounters);
-  cudaErrChk(cudaDeviceSynchronize());
-
-  const PinnedVector<int> h_survivorCounters =
-      fromDevice(d_survivorCounters, nElecSpecies);
-  const PinnedVector<SpeciesParticle> h_outputBuf =
-      fromDevice(d_outputBuf, totalElecPlanet);
-
-  std::cout << "  Survivors per species: A=" << h_survivorCounters[0]
-            << "  B=" << h_survivorCounters[1] << "\n";
-  check(h_survivorCounters[0] == 3 && h_survivorCounters[1] == 2,
+  printSeparator("TEST 4 — Reflect & compact surviving electrons");
+  setDevice(d_cutoff.devPtr(), 2);
+  seven.setSurvivors(0);
+  const Species reflected = seven.reflect(d_cutoff.devPtr(), specular);
+  check(sortedIds(reflected[0]) == std::vector<cudaPclType_ID>{1, 2, 3} &&
+            sortedIds(reflected[1]) == std::vector<cudaPclType_ID>{1, 2},
         "survivors A1 A2 A3 and B1 B2", allPassed);
 
   bool reflectPass = true;
   for (int s = 0; s < nElecSpecies; s++) {
-    for (int i = 0; i < h_survivorCounters[s]; i++) {
-      const SpeciesParticle& p = h_outputBuf[h_speciesOffsets[s] + i];
-      const cudaCommonType dx = p.get_x() - originX;
-      const cudaCommonType dy = p.get_y() - originY;
-      const cudaCommonType dz = p.get_z() - originZ;
-      const cudaCommonType r = sqrt(dx * dx + dy * dy + dz * dz);
-      printParticle(s == 0 ? "reflected A" : "reflected B", i, p);
-      // Ended at r = 0.3 R moving along the outward normal (1,0,0): placed at
+    for (size_t i = 0; i < reflected[s].size(); i++) {
+      const SpeciesParticle& p = reflected[s][i];
+      printParticle(s == 0 ? "reflected A" : "reflected B", (int)i, p);
+      // Ended at r = 0.3 R on the ray (1,0,0) moving outward: placed at
       // 2R - r = 1.7 R on that ray, velocity unchanged.
-      const SpeciesParticle& q =
-          s == 0 ? elec0Pcls[p.get_id()] : elec1Pcls[p.get_id()];
-      reflectPass &= std::fabs(r - 1.7 * sphereRadius) < 1e-12 && dx > 0.0 &&
-                     p.get_u() == q.get_u() && p.get_v() == 0.0 &&
-                     p.get_w() == 0.0;
+      const SpeciesParticle& q = sevenElectrons[s][p.get_id()];
+      reflectPass &=
+          std::fabs(p.get_x() - originX - 1.7 * sphereRadius) < 1e-12 &&
+          p.get_y() == originY && p.get_z() == originZ &&
+          p.get_u() == q.get_u() && p.get_v() == 0.0 && p.get_w() == 0.0 &&
+          p.get_q() == q.get_q();
     }
   }
   check(reflectPass,
-        "survivors at 2R - r on their ray, outward velocity unchanged",
+        "survivors at 2R - r on their ray, outward velocity and charge "
+        "unchanged",
         allPassed);
 
   // ════════════════════════════════════════════════════════════
-  //  TEST 6: Diffuse reflection (Lambert law), 3D sphere and 2D circle
+  //  TEST 5: Diffuse reflection (Lambert law), 3D sphere and 2D circle
   // ════════════════════════════════════════════════════════════
-  printSeparator("TEST 6 — Diffuse reflection");
+  printSeparator("TEST 5 — Diffuse reflection");
   check(diffuseReflectionCase(1, originX, originY, originZ, sphereRadius),
         "3D sphere: speed kept, at max(1.05 R, 2R - r), outward, Lambert law",
         allPassed);
@@ -997,24 +1120,48 @@ static int runTest() {
         "2D circle: speed and y kept, at max(1.05 R, 2R - r), outward, "
         "Lambert law",
         allPassed);
+  check(diffuseSeedCase(originX, originY, originZ, sphereRadius),
+        "the same seed gives the same directions, another seed others",
+        allPassed);
 
   // ════════════════════════════════════════════════════════════
-  //  TEST 7: Specular reflection geometry; an electron at the centre
+  //  TEST 6: Specular reflection geometry; an electron at the centre
   // ════════════════════════════════════════════════════════════
-  printSeparator("TEST 7 — Specular geometry, electron at the centre");
+  printSeparator("TEST 6 — Specular geometry, particle at the centre");
   for (int geometry = 1; geometry <= 2; geometry++) {
     const std::string geom = geometry == 1 ? "3D sphere" : "2D circle";
-    check(
-        specularGeometryCase(geometry, originX, originY, originZ, sphereRadius),
-        geom + ": at max(1.05 R, 2R - r), v'.n = |v.n|, |v| and tangential "
-               "kept, outward velocity unchanged",
-        allPassed);
+    for (const cudaCommonType m : {1.0, 1.05, 1.5})
+      check(specularGeometryCase(geometry, originX, originY, originZ,
+                                 sphereRadius, m),
+            geom + ": at max(" + std::to_string(m).substr(0, 4) +
+                " R, 2R - r), v'.n = |v.n|, |v| and tangential kept, outward "
+                "velocity unchanged",
+            allPassed);
     for (const bool diffuse : {false, true})
       check(centreCase(diffuse, geometry, originX, originY, originZ,
                        sphereRadius),
             geom + (diffuse ? ", diffuse" : ", specular") +
-                ": an electron at the centre leaves along +x, finite velocity",
+                ": a particle at the centre leaves along +x, finite velocity",
             allPassed);
+  }
+
+  // ════════════════════════════════════════════════════════════
+  //  TEST 7: Seeds of the diffuse directions
+  // ════════════════════════════════════════════════════════════
+  printSeparator("TEST 7 — Seeds of the diffuse directions");
+  {
+    std::vector<uint32_t> seeds;
+    for (int cycle = 0; cycle < 100; cycle++)
+      for (int rank = 0; rank < 16; rank++)
+        for (int set = 0; set < 2; set++)
+          seeds.push_back(planetReflectionSeed(cycle, rank, set));
+    const size_t n = seeds.size();
+    std::sort(seeds.begin(), seeds.end());
+    const size_t distinct =
+        std::unique(seeds.begin(), seeds.end()) - seeds.begin();
+    std::cout << "  " << distinct << " distinct seeds of " << n
+              << " (100 cycles x 16 ranks x 2 sets)\n";
+    check(distinct == n, "seeds distinct per cycle, rank and set", allPassed);
   }
 
   // ════════════════════════════════════════════════════════════
@@ -1023,23 +1170,6 @@ static int runTest() {
   printSeparator("SUMMARY");
   std::cout << (allPassed ? "  ALL TESTS PASSED\n\n"
                           : "  SOME TESTS FAILED\n\n");
-
-  // ─── Cleanup ───────────────────────────────────────────────
-  cudaFree(d_state);
-  cudaFree(d_diag);
-  cudaFree(d_energyBuf);
-  cudaFree(d_globalIdxBuf);
-  cudaFree(d_cutoff);
-  cudaFree(d_warpCharge);
-  cudaFree(d_outputBuf);
-  cudaFree(d_survivorCounters);
-  cudaFree(d_speciesOffsets);
-  cudaFree(d_elecPtrs);
-  // d_ionPA, d_elec0PA, d_elec1PA freed by cudaFree (raw device structs)
-  cudaFree(d_ionPA);
-  cudaFree(d_elec0PA);
-  cudaFree(d_elec1PA);
-  // Host arrayCUDA destructors free internal device arrays automatically
 
   return allPassed ? 0 : 1;
 }

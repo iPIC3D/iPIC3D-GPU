@@ -40,8 +40,6 @@ constexpr double kChargeTolerance = 1.0e-10;
 /** Moment arrays of a species (charge density, current, pressure), as the
  *  solver's momentsCUDAPtr. */
 constexpr int kMomentCount = 10;
-/** Buckets of each hashed sum, as the solver (initCUDA). */
-constexpr int kHashedSumBuckets = 10;
 /** Device bytes per particle of the particle arrays (no particle IDs). */
 constexpr std::size_t kParticleBytes =
     sizeof(cudaPclType_U) + sizeof(cudaPclType_V) + sizeof(cudaPclType_W) +
@@ -343,16 +341,14 @@ void KernelProfile::buildDevice() {
   const std::size_t n = particlesHost_->getNOP();
   pclsArrayHost_ = newHostPinnedObject<particleArrayCUDA>(
       particlesHost_.get(), kParticleCapacityFactor, stream_);
-  pclsArrayDevice_ = pclsArrayHost_->copyToDevice();
+  pclsArrayDevice_ = pclsArrayHost_->copyToDevice(stream_);
   gridCUDA_ = grid3DCUDA(grid_.get());
 
   if (order_ == Order::CellSorted) {
-    cellSorter_.init(gridCUDA_, pclsArrayHost_->getCapacity(), stream_);
+    cellSorter_.init(gridCUDA_, pclsArrayHost_->getCapacity());
     cellSorter_.sort(pclsArrayHost_, gridCUDA_, n, stream_);
     // the sort swapped the SoA pointers on the host (sortSpeciesByCell)
-    cudaErrChk(cudaMemcpyAsync(pclsArrayDevice_, pclsArrayHost_,
-                               sizeof(particleArrayCUDA), cudaMemcpyDefault,
-                               stream_));
+    pclsArrayHost_->copyToDeviceAsync(pclsArrayDevice_, stream_);
   }
   cudaErrChk(cudaStreamSynchronize(stream_));
 }
@@ -362,15 +358,6 @@ KernelProfile::~KernelProfile() {
     cudaErrChk(cudaStreamSynchronize(stream_));
   cellSorter_.free();
   cudaFree(moments_);
-  if (hashedSumArrayHost_) {
-    deleteHostPinnedObjectArray(hashedSumArrayHost_,
-                                departureArrayElementType::HASHED_SUM_NUM);
-    cudaFree(hashedSumArrayDevice_);
-  }
-  if (departureArrayHost_) {
-    deleteHostPinnedObject(departureArrayHost_);
-    cudaFree(departureArrayDevice_);
-  }
   if (pclsArrayHost_) {
     deleteHostPinnedObject(pclsArrayHost_);
     cudaFree(pclsArrayDevice_);
@@ -407,49 +394,6 @@ std::size_t KernelProfile::nodeCount() const {
 }
 
 // ======= Buffers of the solver's particle step =======
-
-departureArrayType* KernelProfile::departureArrayDevice() {
-  if (departureArrayDevice_ == nullptr) {
-    const std::size_t size = pclsArrayHost_->getSize();
-    departureArrayHost_ = newHostPinnedObject<departureArrayType>(size);
-    departureArrayDevice_ = departureArrayHost_->copyToDevice();
-    cudaErrChk(cudaMemsetAsync(departureArrayHost_->getArray(), 0,
-                               size * sizeof(departureArrayElementType),
-                               stream_));
-  }
-  return departureArrayDevice_;
-}
-
-hashedSum* KernelProfile::hashedSumArrayHost() {
-  if (hashedSumArrayHost_ == nullptr) {
-    hashedSumArrayHost_ = newHostPinnedObjectArray<hashedSum>(
-        departureArrayElementType::HASHED_SUM_NUM, kHashedSumBuckets);
-    hashedSumArrayDevice_ =
-        copyArrayToDevice(hashedSumArrayHost_,
-                          departureArrayElementType::HASHED_SUM_NUM, stream_);
-  }
-  return hashedSumArrayHost_;
-}
-
-hashedSum* KernelProfile::hashedSumArrayDevice() {
-  hashedSumArrayHost();
-  return hashedSumArrayDevice_;
-}
-
-void KernelProfile::resetDepartures() {
-  departureArrayDevice();
-  hashedSum* sums = hashedSumArrayHost();
-  for (int j = 0; j < departureArrayElementType::HASHED_SUM_NUM; j++)
-    sums[j].resetBucket();
-  cudaErrChk(cudaMemcpyAsync(hashedSumArrayDevice_, sums,
-                             departureArrayElementType::HASHED_SUM_NUM *
-                                 sizeof(hashedSum),
-                             cudaMemcpyDefault, stream_));
-  cudaErrChk(cudaMemsetAsync(departureArrayHost_->getArray(), 0,
-                             departureArrayHost_->getSize() *
-                                 sizeof(departureArrayElementType),
-                             stream_));
-}
 
 cudaMomentType* KernelProfile::moments() {
   if (moments_ == nullptr) {

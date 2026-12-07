@@ -8,7 +8,7 @@
  *
  * Holds device pointers for particle fields plus count and capacity.
  * The ID pointer is null when particle tracking is disabled for this species.
- * Trivially copyable to device — pass by pointer to kernels.
+ * Kernels take the descriptor by value or read its device mirror.
  * No ownership semantics: the owning container (particleArrayCUDA) manages
  * allocation.
  */
@@ -24,6 +24,29 @@ struct ParticleSoADevice {
   uint32_t nop;       // current number of particles
   uint32_t capacity;  // allocated capacity (elements per field)
   bool trackParticleID;
+
+  __host__ __device__ __forceinline__ uint32_t getNOP() const { return nop; }
+
+  /** Allocated capacity per SoA field (in elements). */
+  __host__ __device__ __forceinline__ uint32_t getCapacity() const {
+    return capacity;
+  }
+  __host__ __device__ __forceinline__ bool tracksParticleID() const {
+    return trackParticleID;
+  }
+
+  __host__ __device__ __forceinline__ cudaPclType_U* getU() const { return u; }
+  __host__ __device__ __forceinline__ cudaPclType_V* getV() const { return v; }
+  __host__ __device__ __forceinline__ cudaPclType_W* getW() const { return w; }
+  __host__ __device__ __forceinline__ cudaPclType_Q* getQ() const { return q; }
+  __host__ __device__ __forceinline__ cudaPclType_X* getX() const { return x; }
+  __host__ __device__ __forceinline__ cudaPclType_Y* getY() const { return y; }
+  __host__ __device__ __forceinline__ cudaPclType_Z* getZ() const { return z; }
+  __host__ __device__ __forceinline__ cudaPclType_ID* getID() const {
+    return id;
+  }
 };
+
+static_assert(std::is_trivially_copyable_v<ParticleSoADevice>);
 
 #endif // PARTICLE_SOA_DEVICE_CUH

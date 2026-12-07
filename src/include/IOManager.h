@@ -99,8 +99,11 @@ public:
    *
    * @param cycle Restart label stored in the checkpoint. This is the loop
    *              cycle that a restart will execute first.
+   * @param planetCarriedCharge This rank's carried planet charge at the
+   *              start of the cycle, stored in the rank's checkpoint file;
+   *              0 without a planet.
    */
-  void writeRestart(int cycle);
+  void writeRestart(int cycle, double planetCarriedCharge);
 
   /**
    * @brief Wait for the deferred outputs, complete them (the last checkpoint

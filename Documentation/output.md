@@ -146,7 +146,7 @@ With `ParticlesOutputMaxPerCell = K > 0`, a cell holding `n` particles of a spec
 
 ## Files
 
-Fields are written on the global node grid `(nxc+1) × (nyc+1) × (nzc+1)`, except `shdf5`, which holds each rank's local nodes.
+Fields are written on the global node grid `(nxc+1) × (nyc+1) × (nzc+1)`, except `shdf5`, which holds each rank’s physical nodes (local cell count plus one on each axis). Adjacent rank files both contain their shared boundary nodes. Guard nodes are excluded. Earlier versions also wrote the high-side guard plane on each axis. A file continued across this change can contain both shapes, so readers should use each cycle’s dataset dimensions.
 
 | Output | Backend | Files |
 |---|---|---|
@@ -163,6 +163,8 @@ Fields are written on the global node grid `(nxc+1) × (nyc+1) × (nzc+1)`, exce
 | Run record | text | `SimulationData.txt`, `particleNum<rank>.csv` (particles of each species, every cycle) |
 
 A species outside `ParticlesOutputSpecies` has no particle variables or datasets, and `ID` exists only for species with `TrackParticleID`.
+
+For regular serial HDF5 and VTK output, `J_tot` sums the nodal current on the GPU when the host output needs it. Requesting only `J_tot` copies three current components to the host. A simultaneous species-current request, energy diagnostic, or checkpoint can also require the species arrays.
 
 Names of the field datasets:
 

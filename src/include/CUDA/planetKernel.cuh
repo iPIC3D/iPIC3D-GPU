@@ -1,235 +1,147 @@
 #ifndef PLANET_KERNEL_CUH
 #define PLANET_KERNEL_CUH
 
-#include "cudaTypeDef.cuh"
-#include "hashedSum.cuh"
-#include "particleArrayCUDA.cuh"
-#include "particleExchange.cuh"
+#include "Particle.h"
+#include <stdexcept>
 
-/**
- * @brief Persistent device-side state of the planet quasi-neutral boundary
- *        condition (one instance per MPI rank).
- *
- * The surface balances the charge it absorbs over time rather than within a
- * single cycle: `residualCharge` carries the absorbed ion charge that absorbed
- * electrons have not matched yet (negative when more electron charge than ion
- * charge was absorbed). The residual is not written to restart files and
- * restarts from zero.
- *
- * The diagnostic fields only ever grow; the host reads them when it writes the
- * diagnostics and differences successive snapshots, so no device-side reset
- * (a memset kernel competing with the mover) is needed.
- */
+struct PlanetIntervalStats {
+  cudaParticleType cutoffEnergySum[2]; // electrons, ions
+  uint32_t cutoffSamples[2];
+  uint32_t electronLimitedCycles;
+  uint32_t ionsOnlyCycles;
+};
+
+/** Only the rank-local surface charge carries across writes and restarts. */
 struct PlanetBCState {
-  cudaParticleType ionChargeCycle; ///< |Q| of ions absorbed this cycle;
-                                   ///< consumed and zeroed by
-                                   ///< chargeCutoffKernel
-  cudaParticleType residualCharge; ///< absorbed |Q_ion| - |Q_elec| not yet
-                                   ///< balanced, carried across cycles
-
-  // ── Diagnostics, cumulative since the start of the run ──
-  cudaParticleType cutoffEnergySum; ///< sum of per-electron cutoff energies
-  uint32_t cutoffSamples;           ///< cycles contributing to cutoffEnergySum
-  uint32_t electronLimitedCycles;   ///< cycles in which every electron that hit
-                                    ///< was absorbed and positive charge was
-                                    ///< still left
+  cudaParticleType residualCharge;
+  PlanetIntervalStats interval;
 };
 
-/**
- * @brief The electrons that hit the planet in this cycle, of all electron
- *        species, in one merged index space and ranked by energy.
- *
- * An electron has the merged index speciesOffsets[s] + its index in the
- * planet buffer of electron species s. sortedGlobalIdx lists the merged
- * indices from the most to the least energetic electron (planetEnergyKernel,
- * then the bitonic sort).
- */
-struct PlanetElectrons {
-  planetArray** planetArrs;        ///< planet buffer of each electron species
-  const int* speciesOffsets;       ///< merged index of each species' first
-                                   ///< electron
-  const uint32_t* sortedGlobalIdx; ///< merged indices by descending energy
-  int nSpecies;                    ///< electron species
-  int total;                       ///< electrons of all species
+/** The current device buffer of one species and its first merged hit index. */
+struct PlanetSpeciesHits {
+  const SpeciesParticle* particles;
+  int offset;
 };
 
-/**
- * @brief Planet geometry and reflection rule of planetReflectCompactKernel.
+// Compensated sum for the surface charge budget and remapped checkpoint
+// charges. The low part retains contributions lost to rounding in the sum.
+struct PlanetCharge {
+  cudaParticleType sum, correction;
+
+  __host__ __device__ void add(cudaParticleType q) {
+    const auto next = sum + q;
+    correction += fabs(sum) >= fabs(q) ? (sum - next) + q : (q - next) + sum;
+    sum = next;
+  }
+
+  __host__ __device__ void add(PlanetCharge part) {
+    add(part.sum);
+    correction += part.correction;
+  }
+
+  __host__ __device__ cudaParticleType value() const {
+    return sum + correction;
+  }
+};
+
+/** Device view of one sign's hits. A particle's merged index is its local
+ *  index plus its species offset. Sorted positions run from high to low energy.
  */
+struct PlanetHits {
+  PlanetSpeciesHits lastSpecies; // kernel argument, also for a single species
+  const PlanetSpeciesHits* precedingSpecies; // device ranges [0, nSpecies - 1)
+  const uint32_t* sortedGlobalIdx;
+  const cudaParticleType* sortedEnergy;
+  PlanetCharge* blockCharge;    // [sorted block][species], sum of |q|
+  cudaParticleType* diagCharge; // optional interval [hit, absorbed][species]
+  int* survivorCounters;        // one counter per species
+  int nSpecies;
+  int total;
+};
+
 struct PlanetReflection {
-  cudaCommonType originX; ///< planet centre
-  cudaCommonType originY;
-  cudaCommonType originZ;
-  cudaCommonType radius; ///< planet radius R
-  int doSphere;          ///< 1: 3D sphere, 2: circle in the x-z plane
-  bool diffuse;          ///< Lambert (cosine-law) directions, else specular
-  uint32_t rngSeed;      ///< seed of the diffuse directions, new every cycle
+  cudaCommonType originX, originY, originZ;
+  cudaCommonType radius;
+  cudaCommonType minRadius; // minimum placement distance in planet radii
+  int doSphere;             // 1 for a sphere, 2 for an x-z circle
+  bool diffuse;
+  uint32_t rngSeed;
 };
 
-/**
- * @brief Compact particles flagged PLANET into the planetArray (device-only).
- *        Uses hashedSum[PLANET_HASHEDSUM_INDEX] for scatter indices.
- *
- * @param pclsArray Device-side particle SoA container.
- * @param departureArray Device-side departure metadata array.
- * @param planetArr Device-side compact planet buffer.
- * @param hashedSumArray Device-side hashed-sum buckets used for scatter
- * indices.
- */
-__global__ void planetExtractionKernel(particleArrayCUDA* pclsArray,
-                                       departureArrayType* departureArray,
-                                       planetArray* planetArr,
-                                       hashedSum* hashedSumArray);
+/** Diffuse directions depend on the simulation cycle, rank, charge sign,
+ *  and sorted position. A restart at the same cycle reproduces the seed. */
+inline uint32_t planetReflectionSeed(int cycle, int rank, int set) {
+  uint32_t h = (uint32_t)cycle * 2654435761u;
+  h ^= ((uint32_t)rank + 0x9e3779b9u) * 2246822519u;
+  h ^= (uint32_t)set * 3266489917u;
+  h ^= h >> 15;
+  h *= 2246822519u;
+  h ^= h >> 13;
+  return h;
+}
+
+// Largest power-of-two buffer representable by the signed sort indices.
+inline constexpr int kMaxPlanetSortSize = 1 << 30;
 
 /**
- * @brief Reduce the total |q| of all particles in a species' planetArray.
- *        Result is atomicAdd'd into *chargeOut and *chargeAccum.
- *
- * @param planetArr Device-side planet buffer for one species.
- * @param count Number of valid planet particles in the buffer.
- * @param chargeOut Device pointer to the accumulated absolute charge, or
- * nullptr.
- * @param chargeAccum Optional second accumulator (diagnostics), or nullptr.
+ * @brief Entries the key and value buffers given to planetSortByEnergy hold
+ *        for n pairs: the next power of two, the length of its bitonic
+ *        network.
+ * @param n Number of pairs.
  */
-__global__ void planetChargeReductionKernel(planetArray* planetArr, int count,
-                                            cudaParticleType* chargeOut,
-                                            cudaParticleType* chargeAccum);
-
-/**
- * @brief Compute the kinetic energy of ONE physical electron for each electron
- *        planet particle, (gamma - 1) m c^2 with m = 1/|qom|. The macroparticle
- *        weight |q| does not enter, so species with different weights are
- *        ranked consistently. Writes energy and a global index
- *        (speciesOffset + localIndex) into buffers.
- *
- * The block size must be a multiple of WARP_SIZE.
- *
- * @param planetArr Device-side planet buffer for one electron species.
- * @param count Number of valid planet particles in the buffer.
- * @param qom Charge-to-mass ratio of the species (negative for electrons).
- * @param c Speed of light in code units.
- * @param energyBuf Output energy buffer shared across electron species.
- * @param globalIdxBuf Output global-index buffer shared across electron
- * species.
- * @param speciesOffset Offset into the merged energy/index buffers.
- * @param hitChargeAccum Optional accumulator of the species' total |q|
- * (diagnostics), or nullptr.
- */
-__global__ void planetEnergyKernel(planetArray* planetArr, int count,
-                                   cudaParticleType qom, cudaParticleType c,
-                                   cudaParticleType* energyBuf,
-                                   uint32_t* globalIdxBuf, int speciesOffset,
-                                   cudaParticleType* hitChargeAccum);
-
-/**
- * @brief One step of bitonic sort for (key, value) pairs.
- *        Sorts keys in DESCENDING order, permuting values alongside.
- *        One thread per compare-and-swap pair: launch n / 2 threads.
- *
- * @param keys Key buffer to sort in place.
- * @param values Value buffer permuted alongside @p keys.
- * @param j Distance between the two entries of a pair (a power of two).
- * @param k Bitonic stage size.
- * @param n Padded array length; must be a power of two.
- */
-__global__ void bitonicSortStepKernel(cudaParticleType* __restrict__ keys,
-                                      uint32_t* __restrict__ values, int j,
-                                      int k, int n);
-
-/**
- * @brief Pad the tail of the arrays for the bitonic sort: keys of -1e30,
- *        below any energy, and invalid values.
- *
- * @param keys Key buffer to pad.
- * @param values Value buffer to pad with invalid sentinels.
- * @param realN Number of valid entries before padding.
- * @param paddedN Padded power-of-two buffer length.
- */
-__global__ void bitonicPadKernel(cudaParticleType* keys, uint32_t* values,
-                                 int realN, int paddedN);
-
-/**
- * @brief Sum |q| over each warp of the energy-sorted electrons, per electron
- *        species: warp w covers the sorted positions
- *        [w WARP_SIZE, (w + 1) WARP_SIZE) and writes
- *        warpCharge[w * nSpecies + s]. chargeCutoffKernel steps over whole
- *        warps with these sums.
- *
- * The block size must be a multiple of WARP_SIZE; launch one thread per
- * electron.
- *
- * @param electrons Energy-sorted electrons that hit the planet.
- * @param warpCharge Output, planetWarpChargeCount(total, nSpecies) values.
- */
-__global__ void planetWarpChargeKernel(PlanetElectrons electrons,
-                                       cudaParticleType* warpCharge);
-
-/**
- * @brief Number of sums planetWarpChargeKernel writes: one per warp of the
- *        sorted electrons and electron species.
- * @param total Electrons of all species.
- * @param nSpecies Electron species.
- */
-inline size_t planetWarpChargeCount(int total, int nSpecies) {
-  return (size_t)((total + WARP_SIZE - 1) / WARP_SIZE) * nSpecies;
+inline int planetSortCapacity(int n) {
+  if (n > kMaxPlanetSortSize)
+    throw std::length_error("Planet sort capacity exceeds the index range");
+  int capacity = 1;
+  while (capacity < n)
+    capacity <<= 1;
+  return capacity;
 }
 
 /**
- * @brief Find the cutoff index that best matches the charge the surface must
- *        neutralise (state->residualCharge + state->ionChargeCycle), then
- *        carry the leftover to the next cycle.
- *        Electrons at sorted positions [0, cutoff) are deleted (highest
- *        energy); those at [cutoff, total) survive and are reflected.
- *        Must also be launched when no electron hit the planet (total = 0) so
- *        the absorbed ion charge is carried over.
- *
- * Launch with one thread.
- *
- * @param electrons Energy-sorted electrons that hit the planet.
- * @param sortedEnergy Per-electron energies sorted in descending order.
- * @param warpCharge Warp sums of planetWarpChargeKernel (not read when
- * total = 0).
- * @param state Persistent planet boundary state (charge carry-over and scalar
- * diagnostics).
- * @param absorbedChargeAccum Optional per-electron-species accumulator of the
- * absorbed |q| (diagnostics), or nullptr.
- * @param cutoffIndex Output pointer to the first sorted index that survives.
+ * @brief Number of sums planetBlockChargeKernel writes: one per block of the
+ *        sorted particles and species of a set.
+ * @param total Particles of all species of the set.
+ * @param nSpecies Species of the set.
  */
-__global__ void chargeCutoffKernel(PlanetElectrons electrons,
-                                   const cudaParticleType* sortedEnergy,
-                                   const cudaParticleType* warpCharge,
-                                   PlanetBCState* state,
-                                   cudaParticleType* absorbedChargeAccum,
-                                   int* cutoffIndex);
+inline size_t planetBlockChargeCount(int total, int nSpecies) {
+  return size_t(getGridSize(total, DEFAULT_BLOCK_SIZE)) * nSpecies;
+}
 
-/**
- * @brief Reflect the surviving electrons and compact them into a contiguous
- *        output buffer, one segment per electron species.
- *        Reads the cutoff from device memory (no host sync needed). Thread t
- *        takes the survivor at sorted position cutoff + t, reflects a copy of
- *        it, and writes it to outputBuf[speciesOffset + slot], the slot from
- *        the species' atomic counter. Launch one thread per electron.
- *
- *        Placement: on the ray from the planet centre through the end point
- *        of the push, at max(1.05 R, 2R - r), r being the distance of the end
- *        point from the centre (in 2D, in the x-z plane).
- *
- *        Velocity, specular: only an inward normal component is reversed,
- *        v' = v - 2 min(v.n, 0) n. Diffuse: the speed is kept and the
- *        direction drawn by the Lambert cosine law on the outward hemisphere.
- *        Either way the electron never leaves moving inward.
- *
- * @param electrons Energy-sorted electrons that hit the planet.
- * @param cutoffDevice Device pointer written by chargeCutoffKernel.
- * @param reflection Planet geometry and reflection rule.
- * @param outputBuf Compact output buffer laid out by species offset.
- * @param survivorCounters Per-species atomic counters; must be zeroed before
- * launch.
- */
-__global__ void planetReflectCompactKernel(PlanetElectrons electrons,
+/** Write each particle's relativistic kinetic energy per unit charge and
+ *  merged index. The energy is independent of macroparticle weight. */
+__global__ void planetEnergyKernel(const SpeciesParticle* planetArr, int count,
+                                   cudaParticleType qom, cudaParticleType c,
+                                   cudaParticleType* energyBuf,
+                                   uint32_t* globalIdxBuf, int speciesOffset);
+
+/** Sort n pairs by descending energy on stream. Both buffers must hold
+ *  planetSortCapacity(n) entries. Only the first n need initial values. */
+void planetSortByEnergy(cudaParticleType* keys, uint32_t* values, int n,
+                        cudaStream_t stream);
+
+/** Reduce |q| per species in each sorted block. Launch DEFAULT_BLOCK_SIZE
+ * threads per block, covering all particles. */
+__global__ void planetBlockChargeKernel(PlanetHits hits);
+
+/** Choose the electron prefix closest in charge to the incident ion charge
+ *  plus the carry. If electrons run out, trim the ion prefix to balance.
+ *  Ties reflect the marginal particle. Store both prefix lengths and the
+ *  new carry, accumulate diagnostics, and clear the survivor counters.
+ *  Launch one thread after both block reductions. Either set may be empty. */
+__global__ void chargeCutoffKernel(PlanetHits electrons, PlanetHits ions,
+                                   PlanetBCState* state, int* cutoffIndex);
+
+/** Reflect particles at sorted positions >= *cutoffDevice, and pack them
+ *  into their species segment of outputBuf. A single species writes the
+ *  sorted suffix directly. Multiple species reserve adjacent slots per warp
+ *  and species. Launch one thread per hit.
+ *  Radius after reflection is max(minRadius * R, 2R - r). Specular reflection
+ *  reverses inward normal velocity. Diffuse reflection preserves speed and
+ *  samples the outward hemisphere with the Lambert cosine law. */
+__global__ void planetReflectCompactKernel(PlanetHits hits,
                                            const int* cutoffDevice,
                                            PlanetReflection reflection,
-                                           SpeciesParticle* outputBuf,
-                                           int* survivorCounters);
+                                           SpeciesParticle* outputBuf);
 
 #endif // PLANET_KERNEL_CUH

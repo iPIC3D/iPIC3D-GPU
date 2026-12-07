@@ -7,7 +7,7 @@
 #endif
 
 /** The GPU injection (see injectionKernel.cuh). */
-__global__ void injectionKernel(particleArrayCUDA* pclsArray,
+__global__ void injectionKernel(ParticleSoADevice* pclsArray,
                                 const KERNEL_CONSTANT injectionParameter param,
                                 uint32_t soaWriteOffset,
                                 unsigned long long rngSeed) {

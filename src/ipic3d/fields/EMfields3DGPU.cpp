@@ -198,17 +198,9 @@ void EMfields3D::gpuSolverAllocate() {
   cudaErrChk(cudaMemcpy(d_qom, qom, ns * sizeof(cudaSolverType),
                         cudaMemcpyHostToDevice));
 
-  // ---- Planet nodes of the constant-charge model ----
-  if (hasPlanet()) {
-    const PinnedVector<int> nodes = planetNodes();
-    planetNodeCount_ = (int)nodes.size();
-    if (planetNodeCount_ > 0) {
-      cudaErrChk(cudaMalloc(&d_planetNodes_, nodes.size() * sizeof(int)));
-      cudaErrChk(cudaMemcpy(d_planetNodes_, nodes.data(),
-                            nodes.size() * sizeof(int),
-                            cudaMemcpyHostToDevice));
-    }
-  }
+  // Both masks are persistent lists of flat device indices.
+  if (get_col().hasPlanet())
+    d_planetNodes_ = DeviceArray<int>::fromHost(planetNodes());
 
   // ---- BLAS reduction scratch ----
   // k + 2 <= KRYLOV_M_MAX + 1 values for gpuBatchedDotNorm in an Arnoldi
@@ -305,6 +297,8 @@ void EMfields3D::gpuSolverAllocate() {
         s.label = "FGMRES+div(E)";
         s.x = GPUKrylovVector(divEKrylovSize_);
         s.b = GPUKrylovVector(divEKrylovSize_);
+        d_correctionMaskRows_ =
+            DeviceArray<int>::fromHost(correctionMaskRows());
       }
       if (divBCorrection) {
         const int nB[3] = {divBExtent(0), divBExtent(1), divBExtent(2)};
@@ -460,11 +454,8 @@ void EMfields3D::gpuSolverFree() {
     cudaFree(d_qom);
     d_qom = nullptr;
   }
-  if (d_planetNodes_) {
-    cudaFree(d_planetNodes_);
-    d_planetNodes_ = nullptr;
-  }
-  planetNodeCount_ = 0;
+  d_planetNodes_.free();
+  d_correctionMaskRows_.free();
   if (d_blasScratch) {
     cudaFree(d_blasScratch);
     d_blasScratch = nullptr;
@@ -887,14 +878,9 @@ void EMfields3D::gpuSmoothInPlace(GPUFieldArray3* const a[N], GhostSet ghosts) {
     return;
   const int* e = bc_.extents(ghosts);
   const int nx = e[0], ny = e[1], nz = e[2];
-  // the node-sized d_temp2X/Y/Z viewed with the shape of a
-  GPUFieldArray3* const work[3] = {&d_temp2X, &d_temp2Y, &d_temp2Z};
-  GPUFieldArray3 view[N];
-  GPUFieldArray3* scratch[N];
-  for (int c = 0; c < N; c++) {
-    view[c] = GPUFieldArray3::wrapDevice(work[c]->devPtr(), nx, ny, nz);
-    scratch[c] = &view[c];
-  }
+  // The node-sized work arrays also hold the smaller cell grid. The pass
+  // indexes the active region with nx, ny and nz.
+  GPUFieldArray3* const scratch[3] = {&d_temp2X, &d_temp2Y, &d_temp2Z};
   gpuSmoothPasses<M, N>(a, a, scratch, nx, ny, nz, ghosts,
                         [](cudaSolverType* const*) {});
 }
@@ -2751,9 +2737,7 @@ void EMfields3D::gpuCommunicateGhostP2G_AllSpecies(int cycle) {
 // =========================================================================
 
 void EMfields3D::gpuSetZeroDerivedMoments() {
-  // d_Jx/y/z:  gpuSumOverSpeciesJ() self-zeroes before accumulating, and is
-  //            only called when writeJTot=true, the same condition under which
-  //            getJx() is ever read.  No pre-zero needed here.
+  // gpuSumOverSpeciesJ() clears the total current when output requests it.
   // d_Jxh/y/zh: gpuCalculateHatFunctions() calls gpuSetAll0_N() on these
   //             before any accumulation.  No pre-zero needed here.
   // d_rhoc:    gpuSmoothInPlace() exchanges the ghosts before the stencil
@@ -2813,9 +2797,9 @@ void EMfields3D::gpuSumOverSpeciesJ() {
   d_Jz.setAll(0.0, solverStream_);
 
   for (int is = 0; is < ns; is++) {
-    gpuSum(d_Jx.devPtr(), d_Jxs.speciesPtr(is), nodeSize, solverStream_);
-    gpuSum(d_Jy.devPtr(), d_Jys.speciesPtr(is), nodeSize, solverStream_);
-    gpuSum(d_Jz.devPtr(), d_Jzs.speciesPtr(is), nodeSize, solverStream_);
+    gpuSum3(d_Jx.devPtr(), d_Jxs.speciesPtr(is), d_Jy.devPtr(),
+            d_Jys.speciesPtr(is), d_Jz.devPtr(), d_Jzs.speciesPtr(is),
+            nodeSize, solverStream_);
   }
 }
 
@@ -2837,8 +2821,9 @@ void EMfields3D::gpuInterpDensitiesN2C() {
 void EMfields3D::gpuConstantChargePlanet() {
   // the nodes and values of the host ConstantChargePlanet
   for (int is = 0; is < ns; is++)
-    gpuSetNodesKernel(d_rhons.speciesPtr(is), d_planetNodes_, planetNodeCount_,
-                      planetChargeDensity(is), solverStream_);
+    gpuSetNodesKernel(d_rhons.speciesPtr(is), d_planetNodes_.devPtr(),
+                      d_planetNodes_.size(), planetChargeDensity(is),
+                      solverStream_);
 }
 
 // =========================================================================
@@ -3118,6 +3103,9 @@ void EMfields3D::gpuPoissonCorrection(int cycle) {
   gpuDivN2CRhoToKrylov(divE_.b.devPtr(), d_Ex.devPtr(), d_Ey.devPtr(),
                        d_Ez.devPtr(), d_rhoc.devPtr(), -FourPI, nyn, nzn, invd,
                        divE_.op, solverStream_);
+  // Omit these source terms before the null-space projection.
+  gpuSetNodesKernel(divE_.b.devPtr(), d_correctionMaskRows_.devPtr(),
+                    d_correctionMaskRows_.size(), 0.0, solverStream_);
   const size_t nodes = (size_t)nxn * nyn * nzn;
   const double invh2 =
       invd[0] * invd[0] + invd[1] * invd[1] + invd[2] * invd[2];

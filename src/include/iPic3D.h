@@ -41,6 +41,7 @@ using std::string;
 #include "ParticleCommInjection.h"
 #include "ParticleSoAHost.h"
 #include "RestartParticleCellMetadata.h"
+#include "arrayCUDA.cuh"
 #include "cellSortBuffers.cuh"
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
@@ -65,6 +66,7 @@ using std::string;
 class IOManager;     // modular I/O manager (see IOManager.h)
 class Probes;        // samples at points of the domain (see Probes.h)
 struct ParticleSums; // energy-diagnostics sums (particleSums.cuh)
+struct FieldOutputArrays;
 
 namespace iPic3D {
 class c_Solver;
@@ -173,7 +175,7 @@ public:
    * @return Always false.
    */
   bool MoverAwaitAndPclExchange(int cycle);
-  void processPlanetParticles();
+  void processPlanetParticles(int cycle);
   void injectExosphereParticles();
   /** Sort by cell, on the GPU, the species with a nonzero entry in mask
    *  (synchronous). */
@@ -203,15 +205,9 @@ public:
    * @param cycle Current simulation cycle.
    */
   void WriteConserved(int cycle);
-  /**
-   * @brief Write planet boundary-condition diagnostics for one cycle.
-   *
-   * @param cycle Current simulation cycle, or the resume label of the run
-   * (last cycle + 1) at the end of the run.
-   * @param endOfRun Write the hits not yet reported whatever the cadence
-   * (called from Finalize()).
-   */
-  void WritePlanetDiagnostics(int cycle, bool endOfRun = false);
+  /** Report a due planet interval. Closing the interval at a checkpoint or
+   *  run end also returns the surface charge at the start of cycle. */
+  double WritePlanetDiagnostics(int cycle, bool closeInterval = false);
   /**
    * @brief Write the velocity-distribution diagnostic for one cycle.
    *
@@ -268,7 +264,9 @@ public:
   int LastCycle();
 
 private:
+  void copyOutputFields(const FieldOutputArrays& fields);
   void pad_particle_capacities();
+  void reserveParticleCapacity(int species, uint32_t needed);
   void sortParticles(); // host cell sort (not used)
   /**
    * @brief Pack the current fields into the mover's device buffer.
@@ -385,15 +383,16 @@ private:
   // ======= Host-side metadata objects mirrored to the device =======
   particleArrayCUDA**
       pclsArrayHostPtr; // array of pointers to host-resident metadata objects
-  departureArrayType** departureArrayHostPtr; // for every species
-  hashedSum** hashedSumArrayHostPtr;          // [ns][HASHED_SUM_NUM]
-  exitingArray** exitingArrayHostPtr;         // species
-  arrayCUDA<SpeciesParticle>**
-      incomingStagingHostPtr;              // per-species AoS staging for H→D
-                                           // incoming particles
-  fillerBuffer** fillerBufferArrayHostPtr; // species
-  MoverCounters* moverCountersHostPtr;     // [ns] pinned: zero at init,
-                                           // then the OpenBC counts read back
+  PinnedVector<std::array<
+      hashedSum, departureArrayElementType::PLANET_HASHEDSUM_INDEX + 1>>
+      departureCountsHost_;
+  std::vector<DeviceArray<hashedSum>> departureCounts_;
+  // Per-species exchange storage. Kernels receive the current device pointers.
+  std::vector<DeviceArray<departureArrayElementType>> departures_;
+  // Outbound packing completes before incoming records use the same allocation.
+  std::vector<DeviceArray<SpeciesParticle>> exchangeRecords_;
+  std::vector<DeviceArray<int>> fillers_;
+  PinnedVector<OpenBCAppendCounters> openBCCountsHost_;
 
   // ======= Kernel parameters, which the kernels take by value =======
   grid3DCUDA gridCUDA{};                           // all species
@@ -406,18 +405,12 @@ private:
   bool sortThisCycle_; // true when this cycle uses the sorted pipeline
 
   CaseType caseType_; // resolved once in Init() from col->getCase()
-  bool doPlanet_;     // true when caseType_ is Dipole or Dipole2D
+  bool doPlanet_;     // the case has a planet (Collective::hasPlanet)
 
   // ======= Device-side metadata objects =======
-  particleArrayCUDA** pclsArrayCUDAPtr; // array of pointers to device-resident
+  ParticleSoADevice** pclsArrayCUDAPtr; // array of pointers to device-resident
                                         // particle metadata
-  departureArrayType** departureArrayCUDAPtr; // for every species
-  hashedSum** hashedSumArrayCUDAPtr;          // [ns][HASHED_SUM_NUM]
-  exitingArray** exitingArrayCUDAPtr;         // species
-  arrayCUDA<SpeciesParticle>**
-      incomingStagingCUDAPtr; // per-species device copy of staging metadata
-  fillerBuffer** fillerBufferArrayCUDAPtr; // species
-  MoverCounters* moverCountersCUDAPtr;     // [ns], written by the movers
+  DeviceArray<MoverCounters> moverCounters_; // one per species
 
   // ======= Shared device buffers =======
   // [10][nxn][nyn][nzn] packed moment storage per species.
@@ -453,9 +446,9 @@ private:
   // of each species, from its count to its selection; the indices and one
   // array of the particles written, for every species (they run in turn on
   // outputStream). They grow at need.
-  std::vector<GrowingDeviceArray<int>> particleFractionBlockSums; // [ns]
-  GrowingDeviceArray<std::uint32_t> particleFractionIdx;
-  GrowingDeviceArray<double> particleFractionStage;
+  std::vector<DeviceArray<int>> particleFractionBlockSums; // [ns]
+  DeviceArray<std::uint32_t> particleFractionIdx;
+  DeviceArray<double> particleFractionStage;
   cudaEvent_t solverDoneEvent; ///< recorded on solverStream_ after field solve
   cudaEvent_t momentsPipelineDoneEvt; ///< recorded on solverStream_ at end of
                                       ///< the MomentsAwait() pipeline (after
@@ -480,13 +473,8 @@ private:
                                     // mover writes hashedSums
   cudaEvent_t* auxHashedReadyEvt;   // [ns] : recorded on streams[i+ns] after
                                     // exitingKernel completes
-  // Per-species event recorded on streams[i] right AFTER momentKernelStayed
-  // (unsorted pipeline only). Used by the OpenBC append-count handling on
-  // streams[i+ns] to ensure the device-side counter reset and H->D rewrite of
-  // particleArrayCUDA metadata happen-after the kernel that reads them.
-  // Without this edge, momentKernelStayed can observe a reset accepted count
-  // or a torn nop_ value, dropping or double-counting OpenBC-appended particles
-  // in the moment deposition.
+  // On open-boundary cycles, reset the accepted count on the auxiliary
+  // stream only after the unsorted moment deposit has read it.
   cudaEvent_t* stayedMomentsDoneEvt; // [ns]
   cudaEvent_t*
       heatFluxReadDoneEvt; // [ns] : heat kernel has finished reading particles
@@ -527,53 +515,45 @@ private:
   int mergeSpecies_ = -1;
 
   // ======= Planet quasi-neutral boundary-condition state =======
-  planetArray** planetArrayHostPtr; // per species, host-pinned metadata
-  planetArray** planetArrayCUDAPtr; // per species, device metadata
-  int* planetPclCount; // per species, planet particle count this cycle
+  std::vector<DeviceArray<SpeciesParticle>> planetParticles_;
+  std::vector<int>
+      planetPclCount; // per species, planet particle count this cycle
 
-  // Cross-species planet processing buffers (device)
-  cudaParticleType* planetEnergyBuf;     // merged electron energies
-  uint32_t* planetGlobalIdxBuf;          // encodes species + local index
-  cudaParticleType* planetWarpChargeBuf; // |q| sums per warp of the sorted
-                                         // electrons and electron species
-  PlanetBCState* planetBCStateDevice;    // carried charge + scalar diagnostics
-  cudaEvent_t planetDoneEvent; // recorded on planetStream when its work is not
-                               // followed by a host sync
-  int* planetCutoffDevice;     // single-element device buffer for cutoff index
-                               // output
-  planetArray** planetArrayCUDAPtrDevice; // device array of the electron
-                                          // species' device pointers, set once
-  int* planetElecOffsetsDevice; // device array of per-electron-species offsets
-  int planetBufCapacity;        // current allocation size of merged buffers
-  int planetElecSpeciesCount;   // number of electron species
-  int* planetElecSpeciesMap; // maps electron index [0..nElec-1] → species index
+  // One set of species of one charge sign (planetSets_[0] the electrons, [1]
+  // the ions), whose particles that hit the planet are ranked by energy and
+  // cut together (chargeCutoffKernel), with its buffers
+  struct PlanetSetBuffers {
+    // set index -> species index
+    std::vector<int> species;
 
-  // Persistent host buffers for processPlanetParticles (avoid per-call
-  // allocation)
-  int* planetElecOffsets;   // [planetElecSpeciesCount] species offsets into
-                            // merged buffers
-  int* planetSurvivorCount; // [planetElecSpeciesCount] survivor counts per
-                            // electron species (host)
-  int* planetSurvivorCountDevice; // [planetElecSpeciesCount] per-species atomic
-                                  // counters (device)
-  SpeciesParticle*
-      planetReflectedBuf; // device buffer for compact reflected particles
-  int planetReflectedBufCapacity; // capacity (in particles) of
-                                  // planetReflectedBuf
-  uint32_t planetRngCycleCounter; // incremented each cycle for diffuse-scatter
-                                  // RNG seed
+    // Current particle pointers and merged offsets, refreshed together at
+    // ranking.
+    PinnedVector<PlanetSpeciesHits> ranges;
+    DeviceArray<PlanetSpeciesHits> precedingRanges;
+    PinnedVector<int> survivors;
+    DeviceArray<int> survivorsDevice;
+    // the set's section of planetDiagChargeDevice, or nullptr without the
+    // diagnostics: interval hit |Q| per species, then absorbed |Q|
+    cudaParticleType* diagCharge = nullptr;
 
+    // Scratch sized on demand. Only the sort buffers need power-of-two padding.
+    DeviceArray<cudaParticleType> energy;
+    DeviceArray<uint32_t> globalIdx;
+    DeviceArray<PlanetCharge> blockCharge;
+    DeviceArray<SpeciesParticle> reflected;
+  };
+  PlanetSetBuffers planetSets_[2];
+  DeviceArray<PlanetBCState> planetBCStateDevice;
+  PinnedVector<PlanetBCState> planetBCStateHost;
+  DeviceArray<int> planetCutoffDevice; // electrons, then ions
+  /** Build the merged offsets, rank this cycle's hits by energy and sum
+   *  each block's charge on planetStream. */
+  PlanetHits rankPlanetSet(PlanetSetBuffers& set);
   // Planet BC diagnostics, accumulated between writes (WritePlanetDiagnostics)
   int planetDiagCycle; // write cadence in cycles, 0 disables accumulation
-  cudaParticleType* planetDiagChargeDevice; // [ns + planetElecSpeciesCount]:
-                                            // cumulative hit |Q| per species,
-                                            // then absorbed |Q| per electron
-                                            // species
-  cudaParticleType* planetDiagChargeHost;   // pinned mirror of the above
-  PlanetBCState* planetBCStateHost; // pinned mirror of planetBCStateDevice
-  std::vector<double> planetDiagChargePrev; // previous snapshot of the
-                                            // cumulative device charges
-  PlanetBCState planetBCStatePrev; // previous snapshot of the device state
+  // One transfer for both charge signs, in the order of planetSets_.
+  DeviceArray<cudaParticleType> planetDiagChargeDevice;
+  PinnedVector<cudaParticleType> planetDiagChargeHost;
   std::vector<double> planetDiagHitCount;      // [ns] particles that hit
   std::vector<double> planetDiagAbsorbedCount; // [ns] particles absorbed
   double planetDiagRankCycles;     // cycles with planet hits on this rank

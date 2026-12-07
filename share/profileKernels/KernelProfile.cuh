@@ -34,7 +34,6 @@
 #include "cellSortBuffers.cuh"
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
-#include "hashedSum.cuh"
 #include "particleArrayCUDA.cuh"
 #include "particleExchange.cuh"
 
@@ -81,8 +80,7 @@ struct LaunchTimes {
  *
  * The accessors follow the names of the solver (c_Solver): particlesHost is
  * the ParticleSoAHost, pclsArrayHost and pclsArrayDevice the host and device
- * copies of the particleArrayCUDA descriptor, and so on.  The departure
- * array, the hashed sums and the moments are allocated on first use.
+ * copies of the particle descriptor. Moment storage is allocated on first use.
  */
 class KernelProfile {
 public:
@@ -111,15 +109,8 @@ public:
   ParticleSoAHost& particlesHost() { return *particlesHost_; }
 
   particleArrayCUDA* pclsArrayHost() { return pclsArrayHost_; }
-  particleArrayCUDA* pclsArrayDevice() { return pclsArrayDevice_; }
+  ParticleSoADevice* pclsArrayDevice() { return pclsArrayDevice_; }
   const grid3DCUDA& gridCUDA() const { return gridCUDA_; }
-  departureArrayType* departureArrayDevice();
-  hashedSum* hashedSumArrayHost();
-  hashedSum* hashedSumArrayDevice();
-
-  /** Clear the departure flags and the hashed sums, as the solver does at
-   *  the end of each cycle. */
-  void resetDepartures();
 
   /** The sorter of Order::CellSorted, with the cell offsets of the sort. */
   const CellSorter& cellSorter() const { return cellSorter_; }
@@ -200,12 +191,8 @@ private:
   cudaEvent_t start_ = nullptr;
   cudaEvent_t stop_ = nullptr;
   particleArrayCUDA* pclsArrayHost_ = nullptr;
-  particleArrayCUDA* pclsArrayDevice_ = nullptr;
+  ParticleSoADevice* pclsArrayDevice_ = nullptr;
   grid3DCUDA gridCUDA_{};
-  departureArrayType* departureArrayHost_ = nullptr;
-  departureArrayType* departureArrayDevice_ = nullptr;
-  hashedSum* hashedSumArrayHost_ = nullptr;
-  hashedSum* hashedSumArrayDevice_ = nullptr;
   cudaMomentType* moments_ = nullptr;
   CellSorter cellSorter_;
 };

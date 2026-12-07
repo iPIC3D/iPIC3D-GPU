@@ -69,7 +69,7 @@ __device__ __forceinline__ void velocityMoments(commonType one, commonType u,
 
 /** The nodes and weights of particle pidx of an unsorted deposit. */
 __device__ __forceinline__ void
-particleNodeWeights(uint32_t pidx, particleArrayCUDA* pclsArray,
+particleNodeWeights(uint32_t pidx, ParticleSoADevice* pclsArray,
                     const grid3DCUDA& grid, uint32_t posIndex[8],
                     commonType weights[8]) {
   commonType xpcl = pclsArray->getX()[pidx];
@@ -112,7 +112,7 @@ particleNodeWeights(uint32_t pidx, particleArrayCUDA* pclsArray,
 }
 
 __device__ __forceinline__ void
-depositParticleMomentsToNodes(uint32_t pidx, particleArrayCUDA* pclsArray,
+depositParticleMomentsToNodes(uint32_t pidx, ParticleSoADevice* pclsArray,
                               const grid3DCUDA& grid,
                               cudaTypeArray1<cudaMomentType> moments) {
   const commonType ui = pclsArray->getU()[pidx];
@@ -136,8 +136,8 @@ depositParticleMomentsToNodes(uint32_t pidx, particleArrayCUDA* pclsArray,
 }
 
 /** The deposit of the stayed particles (see momentKernel.cuh). */
-__global__ void momentKernelStayed(particleArrayCUDA* pclsArray,
-                                   departureArrayType* departureArray,
+__global__ void momentKernelStayed(ParticleSoADevice* pclsArray,
+                                   departureArrayElementType* departureArray,
                                    const uint32_t* appendCount,
                                    const KERNEL_CONSTANT grid3DCUDA grid,
                                    cudaTypeArray1<cudaMomentType> moments) {
@@ -147,14 +147,14 @@ __global__ void momentKernelStayed(particleArrayCUDA* pclsArray,
   const uint totPcl = pclsArray->getNOP() + *appendCount;
 
   for (uint pidx = tidx; pidx < totPcl; pidx += gridSize) {
-    if (departureArray->getArray()[pidx].dest != 0)
+    if (departureArray[pidx].dest != 0)
       continue; // skip particles already marked for departure
 
     depositParticleMomentsToNodes(pidx, pclsArray, grid, moments);
   }
 }
 /** The deposit of an unsorted tail (see momentKernel.cuh). */
-__global__ void momentKernelNew(particleArrayCUDA* pclsArray,
+__global__ void momentKernelNew(ParticleSoADevice* pclsArray,
                                 const KERNEL_CONSTANT grid3DCUDA grid,
                                 cudaTypeArray1<cudaMomentType> moments,
                                 int stayedParticle) {
@@ -168,7 +168,7 @@ __global__ void momentKernelNew(particleArrayCUDA* pclsArray,
 
 /** The heat flux of an unsorted species (see momentKernel.cuh). */
 __global__ void
-heatFluxKernelUnsorted(particleArrayCUDA* pclsArray,
+heatFluxKernelUnsorted(ParticleSoADevice* pclsArray,
                        const KERNEL_CONSTANT grid3DCUDA grid,
                        const cudaTypeArray1<cudaMomentType> bulkMoments,
                        cudaTypeArray1<cudaMomentType> heatFlux,
@@ -220,7 +220,7 @@ heatFluxKernelUnsorted(particleArrayCUDA* pclsArray,
  *  momentKernel.cuh). */
 __global__ void
 cellAwareMomentKernel(const int* __restrict__ cell_start_offsets, int num_cells,
-                      uint32_t num_to_sort, particleArrayCUDA* pclsArray,
+                      uint32_t num_to_sort, ParticleSoADevice* pclsArray,
                       const KERNEL_CONSTANT grid3DCUDA grid,
                       cudaTypeArray1<cudaMomentType> moments) {
   const int global_tid = blockIdx.x * blockDim.x + threadIdx.x;

@@ -26,6 +26,7 @@
 #include "OutputTagConfig.h"
 #include "ParticleSoAHost.h"
 #include "RestartParticleCellMetadata.h"
+#include "RestartSlotManager.h"
 #include "VCtopology3D.h"
 #include "mpi.h"
 #include "outputPrepare.h" // keepAside
@@ -152,15 +153,11 @@ void OutputWrapperFPP::init_output_files(Collective* col, VCtopology3D* vct,
   // rank's first call may otherwise be a deferred write on a writer thread,
   // which may make no MPI call (AsyncOutput.h).
   H5open();
-  col_ = col;
   cartesian_rank = vct->getCartesian_rank();
-  stringstream num_proc_ss;
-  num_proc_ss << cartesian_rank;
-  string num_proc_str = num_proc_ss.str();
-  SaveDirName = col->getSaveDirName();
-  RestartDirName = col->getRestartDirName();
-  int restart_status = col->getRestart_status();
-  output_file = SaveDirName + "/proc" + num_proc_str + ".hdf";
+  const auto& saveDir = col->getSaveDirName();
+  const auto& restartDir = col->getRestartDirName();
+  const bool restarting = col->getRestart_status() != 0;
+  output_file = saveDir + "/proc" + std::to_string(cartesian_rank) + ".hdf";
 
   // Initialize the output (simulation results and restart file)
   hdf5_agent.set_simulation_pointers(EMf, grid, vct, col);
@@ -172,36 +169,30 @@ void OutputWrapperFPP::init_output_files(Collective* col, VCtopology3D* vct,
     hdf5_agent.set_simulation_pointers_part(testpart[i]);
   }
 
-  // Add the HDF5 output agent to the Output Manager's list
-  output_mgr.push_back(&hdf5_agent);
-
   if (outputFiles) {
-    // before rank 0 writes settings.hdf again: it tells the decomposition
-    if (restart_status != 0)
-      prepareRestartOutputs(SaveDirName, output_file, vct, firstCycle);
-    if (cartesian_rank == 0) {
-      hdf5_agent.open(SaveDirName + "/settings.hdf");
-      output_mgr.output("collective + total_topology + proc_topology", 0);
-      hdf5_agent.close();
-    }
-
-    if (restart_status == 0) {
-      hdf5_agent.open(output_file);
-    } else {
+    if (restarting) {
+      // Read the old decomposition before replacing settings.hdf.
+      prepareRestartOutputs(saveDir, output_file, vct, firstCycle);
       hdf5_agent.open_append(output_file);
+    } else {
+      hdf5_agent.open(output_file);
     }
-    output_mgr.output("proc_topology ", 0);
+    hdf5_agent.output("proc_topology", 0);
     hdf5_agent.close();
   }
 
-  if (restartFiles &&
-      (col->getCallFinalize() || col->getRestartOutputCycle() > 0)) {
-
-    if (cartesian_rank == 0) {
-      hdf5_agent.open(RestartDirName + "/settings.hdf");
-      output_mgr.output("collective + total_topology + proc_topology", 0);
+  if (cartesian_rank == 0) {
+    auto writeSettings = [&](const string& dir) {
+      hdf5_agent.open(dir + "/settings.hdf");
+      hdf5_agent.output("collective + total_topology + proc_topology", 0);
       hdf5_agent.close();
-    }
+    };
+    if (outputFiles)
+      writeSettings(saveDir);
+    if (restartFiles &&
+        (col->getCallFinalize() || col->getRestartOutputCycle() > 0) &&
+        (!outputFiles || !std::filesystem::equivalent(saveDir, restartDir)))
+      writeSettings(restartDir);
   }
 
 #endif
@@ -242,18 +233,17 @@ void OutputWrapperFPP::setRestartParticleCellMetadata(
 #endif
 }
 
-void OutputWrapperFPP::append_restart(int cycle, const string& restartDir) {
+void OutputWrapperFPP::append_restart(int cycle, const string& restartDir,
+                                      double planetCarriedCharge) {
 #ifndef NO_HDF5
-  stringstream num_proc_ss;
-  num_proc_ss << cartesian_rank;
-  restart_file = restartDir + "/restart" + num_proc_ss.str() + ".hdf";
-
-  hdf5_agent.open(restart_file);
-  output_mgr.output("proc_topology ", cycle);
-  output_mgr.output("Eall + Ball + rhos + Jsall + pressure", cycle);
+  hdf5_agent.open(restartDir + "/restart" + std::to_string(cartesian_rank) +
+                  ".hdf");
+  hdf5_agent.output("proc_topology", cycle);
+  hdf5_agent.output("Eall + Ball + rhos + Jsall + pressure", cycle);
   hdf5_agent.writeAllParticles(cycle); // the IDs of the species with IDs
-  output_mgr.output("particle_cell_metadata", cycle);
-  output_mgr.output("last_cycle", cycle);
+  hdf5_agent.output("particle_cell_metadata", cycle);
+  hdf5_agent.output("last_cycle", cycle);
+  hdf5_agent.write(RestartCheckpoint::planetChargeName, planetCarriedCharge);
   hdf5_agent.close();
 #endif
 }

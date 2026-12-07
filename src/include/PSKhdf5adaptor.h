@@ -27,25 +27,20 @@
 #include "arraysfwd.h"
 #include "hdf5.h"
 #include "hdf5_hl.h"
-#include <algorithm>
 
 namespace PSK {
 
 class HDF5OutputAdaptor : public OutputAdaptor {
 
-  std::string _hdf5_file_name;
-  hid_t _hdf5_file_id;
+  hid_t _hdf5_file_id = -1;
 
-  static std::string purify_object_name(const std::string& objname);
-  static void split_name(const std::string& name,
-                         std::vector<std::string>& elements);
-
-  void get_dataset_context(const std::string& name,
-                           std::vector<hid_t>& hid_array,
-                           std::string& dataset_name);
+  /** Create the dataset and its parent groups. Overwritable datasets must
+   *  retain their shape when written again. */
+  void write_dataset(const std::string& tag, hid_t type,
+                     const std::vector<hsize_t>& dims, const void* data,
+                     bool overwrite);
 
 public:
-  HDF5OutputAdaptor(void) {}
   void open(const std::string& name);
   void open_append(const std::string& name);
   void close(void);

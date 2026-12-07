@@ -178,7 +178,7 @@ velocityHistogram3D::~velocityHistogram3D() {
   freeScratch();
 }
 
-__host__ void velocityHistogram3D::init(velocitySoA* pclArray,
+__host__ void velocityHistogram3D::init(const ParticleSoADevice& particles,
                                         histogramTypeIn vmin,
                                         histogramTypeIn vmax,
                                         cudaStream_t stream) {
@@ -187,9 +187,8 @@ __host__ void velocityHistogram3D::init(velocitySoA* pclArray,
   // binning, the files, the GMM): one pass over the particles, then the
   // blocks merged
   rankRangeKernel<<<kHistogramBlocks, kHistogramThreads, 0, stream>>>(
-      pclArray->getElement(0), pclArray->getElement(1), pclArray->getElement(2),
-      pclArray->getElement(3), pclArray->getNOP(), fixedRange,
-      rangePartialCUDA);
+      particles.u, particles.v, particles.w, particles.q, particles.nop,
+      fixedRange, rangePartialCUDA);
   regionGridKernel<<<1, kGridThreads, 0, stream>>>(
       rangePartialCUDA, kHistogramBlocks, kRankBins[0], kRankBins[1],
       kRankBins[2], vmin, vmax, fixedRange, gridCUDA, weightScaleCUDA);
@@ -197,7 +196,7 @@ __host__ void velocityHistogram3D::init(velocitySoA* pclArray,
   cudaErrChk(cudaMemcpyAsync(gridHost.data(), gridCUDA, sizeof(BinGrid),
                              cudaMemcpyDeviceToHost, stream));
   cudaErrChk(cudaStreamSynchronize(stream));
-  accumulate(pclArray, stream);
+  accumulate(particles, stream);
 }
 
 __host__ void velocityHistogram3D::freeScratch() {
@@ -229,13 +228,14 @@ __host__ void velocityHistogram3D::reserveScratch(int particles) {
   scratchParticles = size;
 }
 
-__host__ void velocityHistogram3D::accumulate(velocitySoA* pclArray,
-                                              cudaStream_t stream) {
-  const int n = pclArray->getNOP();
-  const histogramTypeIn* u = pclArray->getElement(0);
-  const histogramTypeIn* v = pclArray->getElement(1);
-  const histogramTypeIn* w = pclArray->getElement(2);
-  const histogramTypeIn* q = pclArray->getElement(3);
+__host__ void
+velocityHistogram3D::accumulate(const ParticleSoADevice& particles,
+                                cudaStream_t stream) {
+  const int n = particles.nop;
+  const histogramTypeIn* u = particles.u;
+  const histogramTypeIn* v = particles.v;
+  const histogramTypeIn* w = particles.w;
+  const histogramTypeIn* q = particles.q;
   const int batch = std::min(n, kBatchParticles);
   reserveScratch(batch);
 
@@ -292,15 +292,16 @@ macrocellHistogram3D::~macrocellHistogram3D() {
   cudaErrChk(cudaFree(binSumCUDA));       // null with one slice
 }
 
-void macrocellHistogram3D::init(velocitySoA* pclArray, const int* cellStart,
-                                const int* cellCount, histogramTypeIn vmin,
-                                histogramTypeIn vmax, cudaStream_t stream) {
+void macrocellHistogram3D::init(const ParticleSoADevice& particles,
+                                const int* cellStart, const int* cellCount,
+                                histogramTypeIn vmin, histogramTypeIn vmax,
+                                cudaStream_t stream) {
   binsChanged();
-  const int n = pclArray->getNOP();
-  const histogramTypeIn* u = pclArray->getElement(0);
-  const histogramTypeIn* v = pclArray->getElement(1);
-  const histogramTypeIn* w = pclArray->getElement(2);
-  const histogramTypeIn* q = pclArray->getElement(3);
+  const int n = particles.nop;
+  const histogramTypeIn* u = particles.u;
+  const histogramTypeIn* v = particles.v;
+  const histogramTypeIn* w = particles.w;
+  const histogramTypeIn* q = particles.q;
 
   // the grid and the weight scale of every macrocell, from the ranges of its
   // slices with several, the grids on the host too (the files, the GMM); the

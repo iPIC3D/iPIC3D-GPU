@@ -15,7 +15,8 @@
  *   decomposition   the same run on 1 and on 4 ranks, in a closed box, which
  *                   keeps every particle, and with injection on open faces.
  *   magnetosphere   a planet, open faces, injection and the exosphere, on the
- *                   other particle and restart backend; a restart in place.
+ *                   other particle and restart backend; a restart in place,
+ *                   which reads the planet's carried charge.
  *   field writers   each field backend of the build writes its files.
  *   cases           every initial condition runs and stays finite, and a
  *                   probe has the values of the field output, all of them, at
@@ -33,6 +34,11 @@
  */
 
 #include "probeReference.h"
+
+#ifdef TEST_SHDF5
+#include <hdf5.h>
+#include <hdf5_hl.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -116,7 +122,6 @@ constexpr int kProbePlaceColumns = 7;
 constexpr double kMaxPlaceDifference = 1e-12;
 /** Lines of a failed run's log that are printed. */
 constexpr size_t kLogTail = 25;
-
 using Keys = std::vector<std::pair<std::string, std::string>>;
 
 struct Build {
@@ -827,6 +832,10 @@ void testMagnetosphere(const Build& build) {
                          {"npcely", "2 2 0 0 0 0"},
                          {"npcelz", "2 2 0 0 0 0"},
                          {"TrackParticleID", "1 1 1 1 1 1"},
+                         {"rhoINIT", "1.03 1 0 0 0 0"},
+                         {"PoissonCorrection", "yes"},
+                         {"PoissonCorrectionCycle", "2"},
+                         {"PoissonCorrectionPlanetCells", "1"},
                          {"FieldWriteMethod", build.hdf5 ? "shdf5" : "pvtk"},
                          {"FieldOutputCycle", "2"},
                          {"DiagnosticsOutputCycle", "2"},
@@ -843,6 +852,24 @@ void testMagnetosphere(const Build& build) {
                                           {"RestartWriteMethod", store}});
   if (!runSolver(build, dir, kExosphere, keys, kRanks))
     return;
+#ifdef TEST_SHDF5
+  const hid_t fields =
+      H5Fopen((dir / "data/proc0.hdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+  for (const char* path :
+       {"/fields/Bx/cycle_2", "/moments/species_0/rho/cycle_2"}) {
+    int rank = 0;
+    std::array<hsize_t, 3> shape{};
+    check(fields >= 0 && H5LTget_dataset_ndims(fields, path, &rank) >= 0 &&
+              rank == 3 &&
+              H5LTget_dataset_info(fields, path, shape.data(), nullptr,
+                                   nullptr) >= 0 &&
+              shape == std::array<hsize_t, 3>{25, 13, 13},
+          std::string(path) +
+              " contains the 24 x 12 x 12 local cells' physical nodes");
+  }
+  if (fields >= 0)
+    H5Fclose(fields);
+#endif
   const Table table = readConserved(dir);
   check(table.finite() && table.lastCycle() == 4,
         "diagnostics finite up to cycle 4, last " +
@@ -854,15 +881,62 @@ void testMagnetosphere(const Build& build) {
       if (planet.names[c].rfind("Nhit", 0) == 0)
         hits += row[c];
   check(hits > 0, "particles reach the planet: " + sci(hits));
+  // Species alternate electrons and ions in this six-species deck. Charge
+  // columns report one interval, while Qres_sum carries to the next row.
+  auto checkBalances = [](const Table& table, double previous) {
+    for (const auto& row : table.rows) {
+      double expected = previous, scale = std::abs(previous);
+      for (int s = 0; s < 6; ++s) {
+        const double absorbed =
+            row[table.column("Qabs[" + std::to_string(s) + "]")];
+        expected += s % 2 ? absorbed : -absorbed;
+        scale += absorbed;
+      }
+      previous = row[table.column("Qres_sum")];
+      check(std::abs(previous - expected) <= 2e-6 * scale + 1e-14,
+            "carried charge plus interval absorption at cycle " +
+                std::to_string(int(row[table.column("Cycle")])));
+    }
+  };
+  checkBalances(planet, 0.0);
   if (store.empty())
     return;
+  const auto* partial = planet.rowAt(3);
+  const auto* following = planet.rowAt(4);
+  check(partial && following && (*partial)[planet.column("NCycles")] == 1 &&
+            (*following)[planet.column("NCycles")] == 1,
+        "an off-cadence checkpoint closes the interval before the next row");
+  // Continue a legacy diagnostics file at the checkpoint boundary.
+  const fs::path balance = dir / "data" / "PlanetBC.txt";
+  std::ofstream(balance) << "Cycle NCycles Ecut_mean\n";
   if (!runSolver(build, dir, kExosphere, keys + Keys{{"ncycles", "3"}}, kRanks,
                  true))
     return;
+  check(fs::exists(balance.parent_path() / "PlanetBC_before_cycle6.txt"),
+        "restart preserves the previous diagnostics format");
+  const Table resumed = readTable(balance);
+  const auto* before = planet.rowAt(6);
+  const auto* after = resumed.rowAt(8);
+  check(before && after, "planet charge reported on both sides of the restart");
+  if (before && after)
+    checkBalances(resumed, (*before)[planet.column("Qres_sum")]);
   const Table next = readConserved(dir);
   check(next.finite() && next.lastCycle() == 8,
         "the restart in place continues to cycle 8, last " +
             std::to_string(next.lastCycle()));
+  // Simulate diagnostic output produced after the checkpoint being resumed.
+  std::ofstream(balance, std::ios::app) << "8 1\n999999 1\n";
+  if (runSolver(build, dir, kExosphere, keys + Keys{{"ncycles", "1"}}, kRanks,
+                true)) {
+    std::ifstream in(balance);
+    bool partialRow = false;
+    for (std::string line; std::getline(in, line);)
+      partialRow |= line == "8 1" || line == "999999 1";
+    const Table rolledBack = readTable(balance);
+    check(
+        rolledBack.rowAt(8) && !partialRow && rolledBack.lastCycle() == 10,
+        "restart retains completed diagnostic intervals and drops later rows");
+  }
 }
 
 void testFieldWriters(const Build& build) {

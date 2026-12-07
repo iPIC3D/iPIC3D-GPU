@@ -45,6 +45,9 @@ using std::endl;
 using namespace iPic3D;
 
 namespace {
+/** Relative round-off margin on the squared radius of the field masks. */
+constexpr double kPlanetRadiusMargin = 1e-12;
+
 /** Mean square thermal speed (uth^2 + vth^2 + wth^2) / 3 of species s. */
 double thermalSpeed2(const Collective* col, int s) {
   return (col->getUth(s) * col->getUth(s) + col->getVth(s) * col->getVth(s) +
@@ -487,17 +490,19 @@ void EMfields3D::ConstantChargeOpenBC() {
   }
 }
 
-bool EMfields3D::hasPlanet() const {
-  const std::string simCase = get_col().getCase();
-  return simCase == "Dipole" || simCase == "Dipole2D";
+bool EMfields3D::withinPlanetRadius(double x, double y, double z, double radius,
+                                    bool planeXZ) const {
+  const double xd = x - x_center_planet;
+  const double yd = planeXZ ? 0.0 : y - y_center_planet;
+  const double zd = z - z_center_planet;
+  return xd * xd + yd * yd + zd * zd <=
+         radius * radius * (1.0 + kPlanetRadiusMargin);
 }
 
 bool EMfields3D::isPlanetNode(int i, int j, int k, bool planeXZ) const {
-  const Grid* grid = &get_grid();
-  const double xd = grid->getGlobalXN(i) - x_center_planet;
-  const double yd = planeXZ ? 0.0 : grid->getGlobalYN(j) - y_center_planet;
-  const double zd = grid->getGlobalZN(k) - z_center_planet;
-  return xd * xd + yd * yd + zd * zd <= Planet_radius * Planet_radius;
+  const Grid& grid = get_grid();
+  return withinPlanetRadius(grid.getGlobalXN(i), grid.getGlobalYN(j),
+                            grid.getGlobalZN(k), Planet_radius, planeXZ);
 }
 
 PinnedVector<int> EMfields3D::planetNodes() const {
@@ -517,6 +522,25 @@ PinnedVector<int> EMfields3D::planetNodes() const {
 
 double EMfields3D::planetChargeDensity(int is) const {
   return qom[is] / fabs(qom[is]) * rhoINIT[is] / FourPI;
+}
+
+PinnedVector<int> EMfields3D::correctionMaskRows() const {
+  PinnedVector<int> rows;
+  const double planetCells = get_col().getPoissonCorrectionPlanetCells();
+  if (!get_col().hasPlanet() || planetCells < 0.0)
+    return rows;
+  const Grid& grid = get_grid();
+  const bool planeXZ = get_col().getCase() == "Dipole2D";
+  const double rMax = Planet_radius + planetCells * grid.getDX();
+  const int n[3] = {nxc - 2, nyc - 2, nzc - 2};
+  for (int i = 0; i < n[0]; i++)
+    for (int j = 0; j < n[1]; j++)
+      for (int k = 0; k < n[2]; k++)
+        // row (i, j, k) is the interior cell (i + 1, j + 1, k + 1)
+        if (withinPlanetRadius(grid.getGlobalXC(i + 1), grid.getGlobalYC(j + 1),
+                               grid.getGlobalZC(k + 1), rMax, planeXZ))
+          rows.push_back((i * n[1] + j) * n[2] + k);
+  return rows;
 }
 
 void EMfields3D::ConstantChargePlanet() {
@@ -808,7 +832,7 @@ void EMfields3D::init() {
       communicateNode_P(nxn, nyn, nzn, moment0, vct, this);
     }
 
-    if (hasPlanet()) {
+    if (get_col().hasPlanet()) {
       ConstantChargePlanet();
     }
     // TaylorGreen: reset the species densities on the node planes of each

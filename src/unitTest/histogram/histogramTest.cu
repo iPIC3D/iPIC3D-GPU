@@ -61,10 +61,10 @@
 
 #include <unistd.h>
 
+#include "arrayCUDA.cuh"
 #include "cudaTypeDef.cuh"
 #include "dataAnalysisConfig.cuh"
 #include "macrocellPartition.cuh"
-#include "particleArraySoAView.cuh"
 #include "velocityHistogram.cuh"
 
 using namespace velocityHistogram;
@@ -255,17 +255,25 @@ PinnedVector<histogramTypeOut> cpuFixedPointHistogram(const Particles& p,
   return hist;
 }
 
-/** The particles into soa, on the stream of the histograms, which does not
- *  wait for the legacy stream. */
-void upload(velocitySoA& soa, const Particles& p) {
-  const PinnedVector<cudaCommonType>* fields[4] = {&p.u, &p.v, &p.w, &p.q};
-  for (int f = 0; f < 4; f++)
-    if (p.size() > 0)
-      cudaErrChk(cudaMemcpyAsync(soa.getElement(f), fields[f]->data(),
-                                 p.size() * sizeof(cudaCommonType),
-                                 cudaMemcpyHostToDevice, stream));
-  cudaErrChk(cudaStreamSynchronize(stream)); // p may go after the call
-}
+/** Upload the four particle fields used by the histograms on their stream. */
+struct HistogramParticles {
+  DeviceArray<cudaCommonType> fields[4];
+  ParticleSoADevice view{};
+
+  explicit HistogramParticles(const Particles& p) {
+    const PinnedVector<cudaCommonType>* host[] = {&p.u, &p.v, &p.w, &p.q};
+    for (int f = 0; f < 4; ++f) {
+      fields[f].reserveDiscard(p.size());
+      fields[f].copyFromHostAsync(host[f]->data(), stream);
+    }
+    view.u = fields[0].devPtr();
+    view.v = fields[1].devPtr();
+    view.w = fields[2].devPtr();
+    view.q = fields[3].devPtr();
+    view.nop = view.capacity = p.size();
+    cudaErrChk(cudaStreamSynchronize(stream));
+  }
+};
 
 /** The first bins of the last init() of h, on the host. */
 PinnedVector<histogramTypeOut> hostBins(histogramRegions& h, size_t bins) {
@@ -280,9 +288,8 @@ PinnedVector<histogramTypeOut> hostBins(histogramRegions& h, size_t bins) {
 /** The GPU histogram of the particles (kVmin, kVmax: the fixed range). */
 PinnedVector<histogramTypeOut> gpuHistogram(velocityHistogram3D& histogram,
                                             const Particles& p) {
-  velocitySoA soa(p.size(), 0);
-  upload(soa, p);
-  histogram.init(&soa, kVmin, kVmax, stream);
+  HistogramParticles particles(p);
+  histogram.init(particles.view, kVmin, kVmax, stream);
   return hostBins(histogram, VELOCITY_HISTOGRAM3D_SIZE);
 }
 
@@ -942,24 +949,14 @@ double macrocellDoubleError(const SortedRank& rank,
 /** The GPU macrocell histograms of the rank (kVmin, kVmax: the fixed range). */
 PinnedVector<histogramTypeOut> gpuMacrocellHistograms(macrocellHistogram3D& h,
                                                       const SortedRank& rank) {
-  velocitySoA soa(rank.particles.size(), 0);
-  upload(soa, rank.particles);
-  int *cellStart, *cellCount;
-  const size_t cells = rank.cellStart.size();
-  cudaErrChk(cudaMalloc(&cellStart, cells * sizeof(int)));
-  cudaErrChk(cudaMalloc(&cellCount, cells * sizeof(int)));
-  cudaErrChk(cudaMemcpyAsync(cellStart, rank.cellStart.data(),
-                             cells * sizeof(int), cudaMemcpyHostToDevice,
-                             stream));
-  cudaErrChk(cudaMemcpyAsync(cellCount, rank.cellCount.data(),
-                             cells * sizeof(int), cudaMemcpyHostToDevice,
-                             stream));
-  h.init(&soa, cellStart, cellCount, kVmin, kVmax, stream);
-  PinnedVector<histogramTypeOut> bins =
-      hostBins(h, (size_t)rank.part.M * kMacrocellBins);
-  cudaErrChk(cudaFree(cellStart));
-  cudaErrChk(cudaFree(cellCount));
-  return bins;
+  HistogramParticles particles(rank.particles);
+  DeviceArray<int> cellStart(rank.cellStart.size()),
+      cellCount(rank.cellCount.size());
+  cellStart.copyFromHostAsync(rank.cellStart.data(), stream);
+  cellCount.copyFromHostAsync(rank.cellCount.data(), stream);
+  h.init(particles.view, cellStart.devPtr(), cellCount.devPtr(), kVmin, kVmax,
+         stream);
+  return hostBins(h, (size_t)rank.part.M * kMacrocellBins);
 }
 
 /** The grid of every macrocell of the last init(): the range of the

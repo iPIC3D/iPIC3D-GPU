@@ -1,210 +1,122 @@
-
-#include "arrayCUDA.cuh"
-#include "cudaTypeDef.cuh"
-#include "hashedSum.cuh"
-#include "particleArrayCUDA.cuh"
-#include "particleExchange.cuh"
 #include "planetKernel.cuh"
+
+#include <algorithm>
 
 // ======= Constants =======
 
 constexpr cudaCommonType TWO_PI = (cudaCommonType)6.28318530717958647692;
 
 // Relative tolerance below which a positive residual counts as balanced when
-// flagging electron-limited cycles (absorbs summation round-off).
+// counting electron-limited cycles when every ion is absorbed.
 constexpr cudaParticleType PLANET_RESIDUAL_REL_TOL = (cudaParticleType)1e-12;
 
-// Smallest distance from the planet centre, in planet radii, at which a
-// reflected electron is placed: an electron that barely entered starts its
-// next push clear of the surface rather than on it.
-constexpr cudaCommonType PLANET_REFLECT_MIN_RADIUS = (cudaCommonType)1.05;
+// Sort key of a particle whose energy is not finite (a NaN or infinite
+// velocity): above any energy, so that the keys are totally ordered and the
+// particle ranks ahead of finite energies.
+constexpr cudaParticleType PLANET_NONFINITE_ENERGY =
+    std::numeric_limits<cudaParticleType>::infinity();
 
-// ======= Planet extraction =======
+// Padding of the bitonic sort past the last particle: a key below any
+// energy, so it stays at the end of the descending order, and a value that
+// is no merged index.
+constexpr cudaParticleType BITONIC_PAD_KEY = (cudaParticleType)(-1e30);
+constexpr uint32_t BITONIC_PAD_VALUE = 0xFFFFFFFFu;
 
-/**
- * @brief Compact all particles flagged PLANET into the planet buffer, an AoS
- * array that stays on the device. Analogous to exitingKernel. Uses
- * hashedSum[PLANET_HASHEDSUM_INDEX] for scatter indices.
- * @param pclsArray Source particle SoA buffer.
- * @param departureArray Per-particle destination metadata.
- * @param planetArr Destination device-side planet particle buffer.
- * @param hashedSumArray Prefix-sum helpers for destination indexing.
- */
-__global__ void planetExtractionKernel(particleArrayCUDA* pclsArray,
-                                       departureArrayType* departureArray,
-                                       planetArray* planetArr,
-                                       hashedSum* hashedSumArray) {
-  uint pidx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (pidx >= pclsArray->getNOP())
-    return;
+// Threads of a block of bitonicSortBlockKernel, one per pair of its chunk of
+// twice as many entries: the largest block, so that the whole sort of up to
+// 2048 entries is one launch.
+constexpr int BITONIC_BLOCK_THREADS = 1024;
 
-  auto dep = departureArray->getArray()[pidx];
-  if (dep.dest != departureArrayElementType::PLANET)
-    return;
-
-  int index = hashedSumArray[departureArrayElementType::PLANET_HASHEDSUM_INDEX]
-                  .getIndex(pidx, dep.hashedId);
-
-  // Gather SoA fields into AoS SpeciesParticle for planet buffer
-  SpeciesParticle pcl;
-  pcl.set_u(pclsArray->getU()[pidx]);
-  pcl.set_v(pclsArray->getV()[pidx]);
-  pcl.set_w(pclsArray->getW()[pidx]);
-  pcl.set_q(pclsArray->getQ()[pidx]);
-  pcl.set_x(pclsArray->getX()[pidx]);
-  pcl.set_y(pclsArray->getY()[pidx]);
-  pcl.set_z(pclsArray->getZ()[pidx]);
-  if (pclsArray->tracksParticleID())
-    pcl.set_id(pclsArray->getID()[pidx]);
-  else
-    pcl.set_id(PARTICLE_ID_INVALID);
-  planetArr->getArray()[index] = pcl;
-}
-
-// ======= Ion charge reduction =======
+// ======= Energy staging =======
 
 /**
- * @brief Sum |q| of all particles in one species' planet buffer.
- *        Block-level reduction then atomicAdd into *chargeOut and
- *        *chargeAccum (each skipped when nullptr).
- * @param planetArr Device buffer holding the extracted planet particles.
- * @param count Number of valid entries in `planetArr`.
- * @param chargeOut Device scalar accumulating the total absolute charge.
- * @param chargeAccum Optional second device scalar (diagnostics).
- */
-__global__ void planetChargeReductionKernel(planetArray* planetArr, int count,
-                                            cudaParticleType* chargeOut,
-                                            cudaParticleType* chargeAccum) {
-  extern __shared__ cudaParticleType sdata[];
-
-  uint tid = threadIdx.x;
-  uint gid = blockIdx.x * blockDim.x + threadIdx.x;
-
-  // load
-  cudaParticleType val = 0;
-  if (gid < (uint)count) {
-    val = fabs(planetArr->getArray()[gid].get_q());
-  }
-  sdata[tid] = val;
-  __syncthreads();
-
-  // tree reduction in shared mem
-  for (uint s = blockDim.x / 2; s > 0; s >>= 1) {
-    if (tid < s)
-      sdata[tid] += sdata[tid + s];
-    __syncthreads();
-  }
-
-  if (tid == 0) {
-    if (chargeOut != nullptr)
-      atomicAdd(chargeOut, sdata[0]);
-    if (chargeAccum != nullptr)
-      atomicAdd(chargeAccum, sdata[0]);
-  }
-}
-
-// ======= Electron energy staging =======
-
-/**
- * @brief Relativistic kinetic energy of one physical particle of unit charge,
- *        (gamma - 1) m c^2 with m = 1/|qom|. Evaluated as
- *        beta^2 gamma^2 / (gamma + 1) c^2 to avoid cancellation at low speed;
+ * @brief Relativistic kinetic energy per unit species charge magnitude,
+ *        (gamma - 1) c^2 / |qom|, using the full speed. Evaluating
+ *        gamma^2 v^2 / ((gamma + 1) |qom|) avoids low-speed cancellation and
  *        reduces to v^2 / (2 |qom|) for v << c.
  * @param u X velocity.
  * @param v Y velocity.
  * @param w Z velocity.
  * @param qom Charge-to-mass ratio of the species.
  * @param c Speed of light in code units.
- * @return Kinetic energy per physical particle in code units.
+ * @return Kinetic energy per unit charge in code units.
  */
 __device__ inline cudaParticleType
 planetParticleEnergy(cudaParticleType u, cudaParticleType v, cudaParticleType w,
                      cudaParticleType qom, cudaParticleType c) {
-  const cudaParticleType c2 = c * c;
-  const cudaParticleType beta2 = (u * u + v * v + w * w) / c2;
-  // The subcycling mover deletes particles with v >= c; the floor only keeps
-  // gamma finite should one slip through.
-  const cudaParticleType oneMinusBeta2 =
-      fmax((cudaParticleType)1.0 - beta2, (cudaParticleType)1e-12);
-  const cudaParticleType gamma = (cudaParticleType)1.0 / sqrt(oneMinusBeta2);
-  return beta2 / (oneMinusBeta2 * (gamma + (cudaParticleType)1.0)) * c2 /
-         fabs(qom);
+  const cudaParticleType v2 = u * u + v * v + w * w;
+  const cudaParticleType beta2 = v2 / (c * c);
+  if (!(beta2 < 1))
+    return PLANET_NONFINITE_ENERGY;
+  const cudaParticleType gamma = 1 / sqrt(1 - beta2);
+  return gamma * gamma / (gamma + 1) * v2 / fabs(qom);
 }
 
-/**
- * @brief For each electron planet particle compute the kinetic energy of one
- *        physical electron and write it into merged buffers at position
- *        (speciesOffset + localIndex). The macroparticle weight |q| does not
- *        enter the energy, so electron species with different weights (solar
- *        wind vs exosphere, merged particles) are ranked by the energy that
- *        decides whether an electron reaches the surface.
- *        Optionally accumulates the species' total |q| for diagnostics with
- *        one atomic per warp.
- * @param planetArr Device buffer holding one electron species' planet
- * particles.
- * @param count Number of valid entries in `planetArr`.
- * @param qom Charge-to-mass ratio of the species.
- * @param c Speed of light in code units.
- * @param energyBuf Merged output buffer for kinetic-energy keys.
- * @param globalIdxBuf Merged output buffer for global particle indices.
- * @param speciesOffset Prefix offset of this species in the merged buffers.
- * @param hitChargeAccum Optional device scalar accumulating the total |q|.
- */
-__global__ void planetEnergyKernel(planetArray* planetArr, int count,
+__global__ void planetEnergyKernel(const SpeciesParticle* planetArr, int count,
                                    cudaParticleType qom, cudaParticleType c,
                                    cudaParticleType* energyBuf,
-                                   uint32_t* globalIdxBuf, int speciesOffset,
-                                   cudaParticleType* hitChargeAccum) {
+                                   uint32_t* globalIdxBuf, int speciesOffset) {
   const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= (uint)count)
+    return;
 
-  // No early return: every lane must reach the warp reduction below.
-  cudaParticleType absq = 0;
-  if (gid < (uint)count) {
-    const SpeciesParticle& pcl = planetArr->getArray()[gid];
-    absq = fabs(pcl.get_q());
-
-    const int idx = speciesOffset + gid;
-    energyBuf[idx] =
-        planetParticleEnergy(pcl.get_u(), pcl.get_v(), pcl.get_w(), qom, c);
-    globalIdxBuf[idx] = (uint32_t)idx;
-  }
-
-  if (hitChargeAccum != nullptr) {
-    absq = warp_reduce_sum(absq);
-    if ((threadIdx.x & (WARP_SIZE - 1)) == 0 && absq != 0)
-      atomicAdd(hitChargeAccum, absq);
-  }
+  const SpeciesParticle& pcl = planetArr[gid];
+  const cudaParticleType energy =
+      planetParticleEnergy(pcl.get_u(), pcl.get_v(), pcl.get_w(), qom, c);
+  const int idx = speciesOffset + gid;
+  energyBuf[idx] = isfinite_fast(energy) ? energy : PLANET_NONFINITE_ENERGY;
+  globalIdxBuf[idx] = (uint32_t)idx;
 }
 
 // ======= Bitonic energy sort =======
 
 /**
- * @brief Pad tail of arrays beyond realN with keys of -1e30 so they
- *        sink to the end under descending sort.
- * @param keys Sort-key buffer to pad.
- * @param values Payload buffer aligned with `keys`.
- * @param realN Number of valid entries before padding.
- * @param paddedN Power-of-two length used by the bitonic sort.
+ * @brief Lower entry of the pair that thread t handles in a step of the
+ *        bitonic sort with pairs (i, i + j): t with a 0 bit inserted at the
+ *        position of j, so every thread has a pair.
+ * @param t Index of the pair, in [0, n / 2).
+ * @param j Distance between the two entries of a pair (a power of two).
  */
-__global__ void bitonicPadKernel(cudaParticleType* keys, uint32_t* values,
-                                 int realN, int paddedN) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x + realN;
-  if (i >= paddedN)
-    return;
-  keys[i] = (cudaParticleType)(-1e30);
-  values[i] = 0xFFFFFFFFu;
+__device__ inline int bitonicPairLow(int t, int j) {
+  const int low = t & (j - 1);
+  return ((t - low) << 1) | low;
 }
 
 /**
- * @brief One compare-and-swap step of bitonic sort.
- *        Produces a descending sequence when the outer loop completes.
- *        Thread t handles the pair (i, i + j), i being t with a 0 bit
- *        inserted at the position of j, so no thread is idle.
+ * @brief Compare-and-swap of one pair of the bitonic sort: the entries a and
+ *        b > a of the keys, with their values, put in ascending or descending
+ *        order.
+ * @param keys Sort keys.
+ * @param values Payload permuted in lockstep with `keys`.
+ * @param a Lower entry of the pair.
+ * @param b Upper entry of the pair.
+ * @param ascending Order of the pair.
+ */
+__device__ inline void bitonicCompareSwap(cudaParticleType* keys,
+                                          uint32_t* values, int a, int b,
+                                          bool ascending) {
+  const cudaParticleType keyA = keys[a];
+  const cudaParticleType keyB = keys[b];
+  if (ascending ? keyA > keyB : keyA < keyB) {
+    keys[a] = keyB;
+    keys[b] = keyA;
+
+    const uint32_t valueA = values[a];
+    values[a] = values[b];
+    values[b] = valueA;
+  }
+}
+
+/**
+ * @brief One step of the bitonic network over n entries: the compare-and-swap
+ *        of the pairs (i, i + j) of stage k, ascending where (i & k) != 0 and
+ *        descending elsewhere, so that the last stage, k = n, leaves a
+ *        descending sequence. One thread per pair: launch n / 2 threads.
  * @param keys Sort keys updated in place.
  * @param values Payload buffer permuted in lockstep with `keys`.
- * @param j Distance between the two entries of a pair (a power of two)
- * @param k block size for this stage
- * @param n padded array length (power of 2)
+ * @param j Distance between the two entries of a pair (a power of two).
+ * @param k Stage: the length of the sequences it merges (a power of two).
+ * @param n Padded array length (a power of two).
  */
 __global__ void bitonicSortStepKernel(cudaParticleType* __restrict__ keys,
                                       uint32_t* __restrict__ values, int j,
@@ -213,191 +125,308 @@ __global__ void bitonicSortStepKernel(cudaParticleType* __restrict__ keys,
   if (t >= n / 2)
     return;
 
-  const int low = t & (j - 1);
-  const int i = ((t - low) << 1) | low;
-  const int ixj = i + j;
+  // ascending when (i & k) != 0, descending otherwise
+  const int i = bitonicPairLow(t, j);
+  bitonicCompareSwap(keys, values, i, i + j, (i & k) != 0);
+}
 
-  // ascending = true when (i & k) != 0, descending otherwise
-  const bool ascending = (i & k) != 0;
-  const cudaParticleType keyI = keys[i];
-  const cudaParticleType keyJ = keys[ixj];
-  if (ascending ? keyI > keyJ : keyI < keyJ) {
-    keys[i] = keyJ;
-    keys[ixj] = keyI;
+/**
+ * @brief The steps of the bitonic sort within chunks of 2 blockDim.x entries,
+ *        one chunk per block, in shared memory: for the stages
+ *        k = kBegin .. kEnd, the steps j = min(k, chunk) / 2 .. 1 of
+ *        bitonicSortStepKernel. A pair (i, i + j) with j below the chunk
+ *        size lies in one chunk, so these steps need no other block; they are
+ *        the same compare-and-swaps in the same order, in one launch.
+ *
+ *        Each thread handles one pair of its chunk per step, and loads and
+ *        stores two entries. The entries from realN on are the padding: not
+ *        read, they enter the chunk as BITONIC_PAD_KEY and
+ *        BITONIC_PAD_VALUE.
+ * @param keys Sort keys updated in place.
+ * @param values Payload buffer permuted in lockstep with `keys`.
+ * @param realN Entries before the padding.
+ * @param kBegin First stage (a power of two).
+ * @param kEnd Last stage.
+ */
+__global__ void bitonicSortBlockKernel(cudaParticleType* __restrict__ keys,
+                                       uint32_t* __restrict__ values, int realN,
+                                       int kBegin, int kEnd) {
+  extern __shared__ cudaParticleType chunkKeys[];
+  const int pairs = blockDim.x;
+  const int chunk = 2 * pairs;
+  uint32_t* const chunkValues = reinterpret_cast<uint32_t*>(chunkKeys + chunk);
+  const int base = blockIdx.x * chunk;
+  const int t = threadIdx.x;
 
-    const uint32_t tmpV = values[i];
-    values[i] = values[ixj];
-    values[ixj] = tmpV;
+  for (int local = t; local < chunk; local += pairs) {
+    const bool real = base + local < realN;
+    chunkKeys[local] = real ? keys[base + local] : BITONIC_PAD_KEY;
+    chunkValues[local] = real ? values[base + local] : BITONIC_PAD_VALUE;
+  }
+  __syncthreads();
+
+  for (unsigned k = kBegin; k <= (unsigned)kEnd; k <<= 1) {
+    for (int j = min((int)k, chunk) >> 1; j > 0; j >>= 1) {
+      const int i = bitonicPairLow(t, j);
+      bitonicCompareSwap(chunkKeys, chunkValues, i, i + j,
+                         ((base + i) & k) != 0);
+      __syncthreads();
+    }
+  }
+
+  for (int local = t; local < chunk; local += pairs) {
+    keys[base + local] = chunkKeys[local];
+    values[base + local] = chunkValues[local];
   }
 }
 
-// ======= Electron lookup =======
+void planetSortByEnergy(cudaParticleType* keys, uint32_t* values, int n,
+                        cudaStream_t stream) {
+  if (n < 2)
+    return;
+  const int nPad = planetSortCapacity(n);
+  const int chunk = std::min(nPad, 2 * BITONIC_BLOCK_THREADS);
+  const int blocks = nPad / chunk;
+  const int pairs = chunk / 2;
+  const size_t shared = chunk * (sizeof(cudaParticleType) + sizeof(uint32_t));
 
-/**
- * @brief The electron of merged index gidx: its particle in the planet buffer
- *        of its species, and the species (index among the electron species).
- *
- *        The species is the last one whose offset is not above gidx (an empty
- *        species shares the offset of the next one).
- * @param electrons Electrons that hit the planet.
- * @param gidx Merged index, an entry of sortedGlobalIdx.
- * @param species Output: electron species of the particle.
- * @return The particle, or nullptr when gidx is no electron: the padding of
- * the sort, which leaves the tail of the sorted order only if an energy is
- * NaN.
- */
-__device__ inline const SpeciesParticle*
-planetElectronAt(const PlanetElectrons& electrons, uint32_t gidx,
-                 int& species) {
-  if (gidx >= (uint32_t)electrons.total)
-    return nullptr;
-  int s = electrons.nSpecies - 1;
-  while (s > 0 && (uint32_t)electrons.speciesOffsets[s] > gidx)
-    s--;
-  species = s;
-  return electrons.planetArrs[s]->getArray() +
-         (gidx - (uint32_t)electrons.speciesOffsets[s]);
+  // The stages up to the chunk size have every pair within a chunk.
+  bitonicSortBlockKernel<<<blocks, pairs, shared, stream>>>(keys, values, n, 2,
+                                                            chunk);
+  // A larger stage k starts with pairs across chunks, one launch per step,
+  // and ends within the chunks.
+  for (unsigned k = 2 * chunk; k <= (unsigned)nPad; k <<= 1) {
+    for (int j = k >> 1; j >= chunk; j >>= 1) {
+      bitonicSortStepKernel<<<getGridSize(nPad / 2, DEFAULT_BLOCK_SIZE),
+                              DEFAULT_BLOCK_SIZE, 0, stream>>>(keys, values, j,
+                                                               k, nPad);
+    }
+    bitonicSortBlockKernel<<<blocks, pairs, shared, stream>>>(keys, values,
+                                                              nPad, k, k);
+  }
+}
+
+// ======= Particle lookup =======
+
+struct PlanetHit {
+  const SpeciesParticle& particle;
+  int species;
+  int offset;
+};
+
+/** Equal offsets from empty species belong to the last species at that offset.
+ *  The first range starts at zero, including for a single-species set. */
+__device__ inline PlanetHit planetHitAt(const PlanetHits& hits,
+                                        uint32_t position) {
+  const uint32_t index = hits.sortedGlobalIdx[position];
+  int species = hits.nSpecies - 1;
+  PlanetSpeciesHits range = hits.lastSpecies;
+  while (index < (uint32_t)range.offset)
+    range = hits.precedingSpecies[--species];
+  return {range.particles[index - range.offset], species, range.offset};
 }
 
 // ======= Charge cutoff =======
 
-/**
- * @brief Sum |q| over each warp of the energy-sorted electrons, per electron
- *        species: warpCharge[w * nSpecies + s] for the warp of sorted
- *        positions [w WARP_SIZE, (w + 1) WARP_SIZE).
- *
- *        The gather of the particles, random in memory, is done here by all
- *        threads, so that chargeCutoffKernel, a single thread, steps over
- *        whole warps and reads one sum per warp and species.
- * @param electrons Energy-sorted electrons that hit the planet.
- * @param warpCharge Output, planetWarpChargeCount(total, nSpecies) values.
- */
-__global__ void planetWarpChargeKernel(PlanetElectrons electrons,
-                                       cudaParticleType* warpCharge) {
+// A species often has one macro-particle weight throughout a warp. Its
+// charge is then one product, with the rounding error recovered by FMA.
+__device__ inline PlanetCharge planetWarpSum(cudaParticleType q, bool member) {
+  const auto lanes = __ballot_sync(WARP_FULL_MASK, member);
+  if (!lanes)
+    return {};
+  const auto first = __shfl_sync(WARP_FULL_MASK, q, __ffs(lanes) - 1);
+  if (!__ballot_sync(WARP_FULL_MASK, member && q != first)) {
+    const auto count = static_cast<cudaParticleType>(__popc(lanes));
+    const auto sum = first * count;
+    return {sum, fma(first, count, -sum)};
+  }
+  PlanetCharge sum{member ? q : 0, 0};
+  for (int step = WARP_SIZE / 2; step; step /= 2) {
+    const auto high = __shfl_down_sync(WARP_FULL_MASK, sum.sum, step);
+    const auto low = __shfl_down_sync(WARP_FULL_MASK, sum.correction, step);
+    sum.add({high, low});
+  }
+  return sum;
+}
+
+// The gather of the particles, random in memory, is done here by all threads,
+// so that chargeCutoffKernel reads one sum per block and species.
+__global__ void planetBlockChargeKernel(PlanetHits hits) {
   const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
 
   // No early return: every lane must reach the warp reductions below.
   cudaParticleType absq = 0;
   int species = -1;
-  if (gid < (uint)electrons.total) {
-    const SpeciesParticle* pcl =
-        planetElectronAt(electrons, electrons.sortedGlobalIdx[gid], species);
-    if (pcl != nullptr)
-      absq = fabs(pcl->get_q());
+  if (gid < (uint)hits.total) {
+    const auto hit = planetHitAt(hits, gid);
+    absq = fabs(hit.particle.get_q());
+    species = hit.species;
   }
 
-  // The first lane writes the sums of its warp; a warp past the last electron
-  // has no entry in warpCharge.
-  const bool writes =
-      (threadIdx.x & (WARP_SIZE - 1)) == 0 && gid < (uint)electrons.total;
-  cudaParticleType* const sums =
-      warpCharge + (size_t)(gid / WARP_SIZE) * electrons.nSpecies;
-  for (int s = 0; s < electrons.nSpecies; s++) {
-    const cudaParticleType sum =
-        warp_reduce_sum(species == s ? absq : (cudaParticleType)0);
-    if (writes)
-      sums[s] = sum;
+  constexpr int warps = DEFAULT_BLOCK_SIZE / WARP_SIZE;
+  __shared__ PlanetCharge warpSums[warps];
+  for (int s = 0; s < hits.nSpecies; s++) {
+    const PlanetCharge sum = planetWarpSum(absq, species == s);
+    if ((threadIdx.x & (WARP_SIZE - 1)) == 0)
+      warpSums[threadIdx.x / WARP_SIZE] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      PlanetCharge block{};
+      for (int w = 0; w < warps; ++w) {
+        block.add(warpSums[w]);
+      }
+      hits.blockCharge[(size_t)blockIdx.x * hits.nSpecies + s] = block;
+    }
+    __syncthreads();
   }
 }
 
+/** Find the closest charged prefix. Skip whole blocks within the
+ *  budget, then compare individual particles at the crossing. Ties reflect.
+ *  A target outside the available range selects an endpoint. */
+__device__ inline int planetCutoffWalk(const PlanetHits& hits,
+                                       PlanetCharge& budget) {
+  const int n = hits.total;
+  if (budget.value() <= 0)
+    return 0;
+
+  // Whole blocks.
+  int blocksAbsorbed = 0;
+  for (; blocksAbsorbed * DEFAULT_BLOCK_SIZE < n; blocksAbsorbed++) {
+    const PlanetCharge* sums =
+        hits.blockCharge + (size_t)blocksAbsorbed * hits.nSpecies;
+    PlanetCharge after = budget;
+    for (int s = 0; s < hits.nSpecies; s++) {
+      after.add({-sums[s].sum, -sums[s].correction});
+    }
+    if (after.value() < 0)
+      break;
+    if (after.value() == 0) {
+      // If the last hit carries charge, absorbing this entire block is the
+      // exact match. A trailing zero must go through the ordinary tie rule.
+      const int end = min((blocksAbsorbed + 1) * DEFAULT_BLOCK_SIZE, n);
+      if (planetHitAt(hits, end - 1).particle.get_q() == 0)
+        break;
+      budget = after;
+      return end;
+    }
+    budget = after;
+  }
+
+  // One particle at a time.
+  int cutoff = min(blocksAbsorbed * DEFAULT_BLOCK_SIZE, n);
+  for (; cutoff < n; cutoff++) {
+    const cudaParticleType absq =
+        fabs(planetHitAt(hits, cutoff).particle.get_q());
+
+    // Stop once absorbing this particle would move away from the target
+    // (ties are reflected).
+    PlanetCharge margin = budget;
+    margin.add(-0.5 * absq);
+    if (margin.value() <= 0)
+      break;
+    budget.add(-absq);
+  }
+  return cutoff;
+}
+
 /**
- * @brief Find the cutoff index of the electrons sorted by descending energy:
- *        electrons [0..cutoff-1] are deleted, electrons [cutoff..total-1]
- *        survive and will be reflected.
- *
- *        The target is the charge the surface still has to neutralise: the
- *        ions absorbed this cycle plus the residual carried from previous
- *        cycles. The next most energetic electron is absorbed only while it
- *        brings the absorbed charge closer to the target, so the per-cycle
- *        mismatch is at most half an electron macroparticle, whatever the
- *        weights of the species involved. The remaining mismatch, of either
- *        sign, is carried to the next cycle.
- *
- *        Single-thread kernel. It first steps over whole warps of the sorted
- *        order with the sums of planetWarpChargeKernel: while the charge up
- *        to the end of a warp stays below the target, every electron of that
- *        warp is absorbed by the rule above. From the first warp that reaches
- *        the target it applies the rule one electron at a time, which ends
- *        within one electron of the crossing.
- *
- * @param electrons Energy-sorted electrons that hit the planet (total may be
- * 0)
- * @param sortedEnergy  per-electron energies in descending order
- * @param warpCharge  warp sums of |q| per electron species
- * (planetWarpChargeKernel); not read when total = 0
- * @param state  persistent charge carry-over and scalar diagnostics
- * @param absorbedChargeAccum  optional per-electron-species absorbed |q|
- * accumulator (diagnostics)
- * @param cutoffIndex  output: first sorted index that SURVIVES (reflects)
+ * @brief The |q| of the first `count` particles of the sorted order of a
+ *        set: whole blocks with their sums, then the rest one particle at a
+ *        time. With count = hits.total it is the charge that hit (the last
+ *        block, even partial, by its sums); with the cutoff, the charge
+ *        absorbed.
+ * @param hits Energy-sorted particles of the set (total may be 0).
+ * @param count Number of sorted positions, from the most energetic.
+ * @param accum Per-species accumulators the charges are added to, or nullptr.
+ * @return The |q| of all species.
  */
-__global__ void chargeCutoffKernel(PlanetElectrons electrons,
-                                   const cudaParticleType* sortedEnergy,
-                                   const cudaParticleType* warpCharge,
-                                   PlanetBCState* state,
-                                   cudaParticleType* absorbedChargeAccum,
-                                   int* cutoffIndex) {
+__device__ inline PlanetCharge
+planetHeadCharge(const PlanetHits& hits, int count, cudaParticleType* accum) {
+  const int blocks = count == hits.total
+                         ? getGridSize(count, DEFAULT_BLOCK_SIZE)
+                         : count / DEFAULT_BLOCK_SIZE;
+  PlanetCharge charge{};
+  for (int b = 0; b < blocks; b++) {
+    const PlanetCharge* sums = hits.blockCharge + (size_t)b * hits.nSpecies;
+    for (int s = 0; s < hits.nSpecies; s++) {
+      charge.add(sums[s]);
+      if (accum != nullptr)
+        accum[s] += sums[s].value();
+    }
+  }
+  for (int i = blocks * DEFAULT_BLOCK_SIZE; i < count; i++) {
+    const auto hit = planetHitAt(hits, i);
+    const cudaParticleType absq = fabs(hit.particle.get_q());
+    charge.add(absq);
+    if (accum != nullptr)
+      accum[hit.species] += absq;
+  }
+  return charge;
+}
+
+/** Finish one sign's absorption diagnostics and prepare its reflection
+ * counters. */
+__device__ inline void planetCloseSet(const PlanetHits& hits, int cutoff,
+                                      cudaParticleType& energySum,
+                                      uint32_t& samples) {
+  if (hits.diagCharge != nullptr) {
+    planetHeadCharge(hits, cutoff, hits.diagCharge + hits.nSpecies);
+    if (cutoff > 0 && cutoff < hits.total) {
+      const auto high = hits.sortedEnergy[cutoff - 1];
+      if (isfinite_fast(high)) {
+        energySum += 0.5 * high + 0.5 * hits.sortedEnergy[cutoff];
+        ++samples;
+      }
+    }
+  }
+  for (int s = 0; s < hits.nSpecies; s++)
+    hits.survivorCounters[s] = 0;
+}
+
+__global__ void chargeCutoffKernel(PlanetHits electrons, PlanetHits ions,
+                                   PlanetBCState* state, int* cutoffIndex) {
   if (threadIdx.x != 0 || blockIdx.x != 0)
     return;
 
+  // Electrons, against the ions that hit and the carried charge.
   const int n = electrons.total;
-  const int nSpecies = electrons.nSpecies;
-  const cudaParticleType target = state->residualCharge + state->ionChargeCycle;
+  const PlanetCharge ionCharge =
+      planetHeadCharge(ions, ions.total, ions.diagCharge);
+  PlanetCharge budget = ionCharge;
+  budget.add(state->residualCharge);
+  const bool diagnostics = electrons.diagCharge || ions.diagCharge;
+  const cudaParticleType target = budget.value();
+  const int cutoff = planetCutoffWalk(electrons, budget);
+  cudaParticleType residual = budget.value();
 
-  // Whole warps.
-  cudaParticleType absorbed = 0;
-  int warpsAbsorbed = 0;
-  for (; warpsAbsorbed * WARP_SIZE < n; warpsAbsorbed++) {
-    const cudaParticleType* sums =
-        warpCharge + (size_t)warpsAbsorbed * nSpecies;
-    cudaParticleType warpSum = 0;
-    for (int s = 0; s < nSpecies; s++)
-      warpSum += sums[s];
-    if (absorbed + warpSum >= target)
-      break;
-    absorbed += warpSum;
+  // With all electrons absorbed, their charge minus the previous carry is
+  // the ion budget. A positive residual can still reflect a marginal ion.
+  const int nIons = ions.total;
+  int ionCutoff = nIons;
+  if (cutoff == n && residual > 0) {
+    PlanetCharge ionBudget = ionCharge;
+    ionBudget.add(-budget.sum);
+    ionBudget.add(-budget.correction);
+    ionCutoff = planetCutoffWalk(ions, ionBudget);
+    if (diagnostics && (ionCutoff < nIons ||
+                        residual > PLANET_RESIDUAL_REL_TOL * fabs(target)))
+      ++state->interval.electronLimitedCycles;
+    if (ionCutoff < nIons)
+      residual = -ionBudget.value();
   }
-  if (absorbedChargeAccum != nullptr) {
-    for (int s = 0; s < nSpecies; s++) {
-      cudaParticleType speciesSum = 0;
-      for (int w = 0; w < warpsAbsorbed; w++)
-        speciesSum += warpCharge[(size_t)w * nSpecies + s];
-      absorbedChargeAccum[s] += speciesSum;
-    }
-  }
-
-  // One electron at a time.
-  int cutoff = min(warpsAbsorbed * WARP_SIZE, n);
-  for (; cutoff < n; cutoff++) {
-    int species;
-    const SpeciesParticle* pcl =
-        planetElectronAt(electrons, electrons.sortedGlobalIdx[cutoff], species);
-    if (pcl == nullptr)
-      continue;
-    const cudaParticleType absq = fabs(pcl->get_q());
-
-    // Stop once absorbing this electron would move away from the target
-    // (ties are reflected).
-    if (absorbed + (cudaParticleType)0.5 * absq >= target)
-      break;
-    absorbed += absq;
-    if (absorbedChargeAccum != nullptr)
-      absorbedChargeAccum[species] += absq;
-  }
-  *cutoffIndex = cutoff; // delete [0..cutoff-1], reflect [cutoff..n-1]
-
-  const cudaParticleType residual = target - absorbed;
   state->residualCharge = residual;
-  state->ionChargeCycle = 0;
+  cutoffIndex[0] = cutoff;
+  cutoffIndex[1] = ionCutoff;
 
-  // ======= Diagnostics =======
-  if (cutoff == n && residual > PLANET_RESIDUAL_REL_TOL * fabs(target))
-    state->electronLimitedCycles++;
-  if (cutoff > 0 && cutoff < n) {
-    // Energy separating the absorbed from the reflected electrons.
-    state->cutoffEnergySum += (cudaParticleType)0.5 *
-                              (sortedEnergy[cutoff - 1] + sortedEnergy[cutoff]);
-    state->cutoffSamples++;
-  }
+  if (electrons.diagCharge != nullptr)
+    planetHeadCharge(electrons, n, electrons.diagCharge);
+  planetCloseSet(electrons, cutoff, state->interval.cutoffEnergySum[0],
+                 state->interval.cutoffSamples[0]);
+  planetCloseSet(ions, ionCutoff, state->interval.cutoffEnergySum[1],
+                 state->interval.cutoffSamples[1]);
+  if (diagnostics && n == 0 && nIons > 0)
+    ++state->interval.ionsOnlyCycles;
 }
 
 // ======= Reflection =======
@@ -408,19 +437,11 @@ struct PlanetNormal {
 };
 
 /**
- * @brief Move an electron that ended its push inside the planet back out, and
- *        return the outward unit normal n at its end position.
- *
- *        n is radial from the planet centre; for the 2D circle in the x-z
- *        plane (a cylinder along y) it lies in that plane and y is kept. The
- *        electron ended at distance r < R from the centre, a depth R - r below
- *        the surface; it is put on the same ray at
- *        max(PLANET_REFLECT_MIN_RADIUS R, 2R - r): the mirror image of its end
- *        point through the surface, i.e. as far out as the push took it in,
- *        but never closer to the surface than the minimum. The new position
- *        may lie outside the local subdomain; the particle exchange that
- *        follows sends it to the rank that owns it.  An electron exactly at
- *        the centre leaves along +x (in the x-z plane, so valid in 2D too).
+ * @brief Move a particle that ended its push inside the planet back out (the
+ *        placement of planetReflectCompactKernel), and return the outward
+ *        unit normal n at its end position: radial from the planet centre,
+ *        in the x-z plane for the 2D circle (a cylinder along y), and +x for
+ *        a particle exactly at the centre.
  * @param pcl Particle whose position is updated in place.
  * @param planet Planet centre, radius and geometry (doSphere).
  * @return Outward unit normal at the end position of the push.
@@ -439,7 +460,7 @@ planetPlaceReflected(SpeciesParticle& pcl, const PlanetReflection& planet) {
           : PlanetNormal{(cudaCommonType)1.0, (cudaCommonType)0.0,
                          (cudaCommonType)0.0};
 
-  const cudaCommonType rNew = fmax(PLANET_REFLECT_MIN_RADIUS * planet.radius,
+  const cudaCommonType rNew = fmax(planet.minRadius * planet.radius,
                                    (cudaCommonType)2.0 * planet.radius - r);
   pcl.set_x(0, planet.originX + rNew * n.x);
   if (sphere3D)
@@ -452,7 +473,7 @@ planetPlaceReflected(SpeciesParticle& pcl, const PlanetReflection& planet) {
  * @brief Specular reflection of the inward normal velocity component,
  *        v' = v - 2 min(v.n, 0) n.
  *
- *        An electron moving into the planet leaves with the mirrored velocity;
+ *        A particle moving into the planet leaves with the mirrored velocity;
  *        one already moving outward at its end point (its path inside the
  *        planet went past the deepest point, or turned) keeps its velocity,
  *        which a full mirror would point back into the planet. Either way
@@ -569,48 +590,32 @@ __device__ inline void planetDiffuseVelocity(SpeciesParticle& pcl,
   pcl.set_u(2, vl_x * t1z + vl_y * t2z + vl_z * n.z);
 }
 
-/**
- * @brief Reflect the surviving electrons and compact them into a contiguous
- *        output buffer, one segment per electron species.
- *
- *        Reads the cutoff from device memory (written by chargeCutoffKernel
- *        on the same stream, no host sync needed). Thread t takes the
- *        survivor at sorted position cutoff + t; threads past the last
- *        electron return. The particle is moved out of the planet
- *        (planetPlaceReflected), gets its new velocity
- *        (planetSpecularVelocity or planetDiffuseVelocity) and is written to
- *        outputBuf[speciesOffset + slot], the slot from the species' atomic
- *        counter.
- * @param electrons Energy-sorted electrons that hit the planet.
- * @param cutoffDevice Device pointer to the first surviving sorted index.
- * @param reflection Planet geometry and reflection rule.
- * @param outputBuf Output AoS buffer receiving the reflected survivors.
- * @param survivorCounters Per-species device counters of the survivors,
- * zeroed before launch.
- */
-__global__ void planetReflectCompactKernel(PlanetElectrons electrons,
+__global__ void planetReflectCompactKernel(PlanetHits hits,
                                            const int* cutoffDevice,
                                            PlanetReflection reflection,
-                                           SpeciesParticle* outputBuf,
-                                           int* survivorCounters) {
-  const uint sortedIdx =
-      (uint)*cutoffDevice + blockIdx.x * blockDim.x + threadIdx.x;
-  if (sortedIdx >= (uint)electrons.total)
+                                           SpeciesParticle* outputBuf) {
+  const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint cutoff = *cutoffDevice;
+  const uint sortedIdx = cutoff + gid;
+  if (sortedIdx >= (uint)hits.total)
     return;
 
-  int species;
-  const SpeciesParticle* source = planetElectronAt(
-      electrons, electrons.sortedGlobalIdx[sortedIdx], species);
-  if (source == nullptr)
-    return;
-  SpeciesParticle pcl = *source;
+  const auto hit = planetHitAt(hits, sortedIdx);
+  int slot = gid;
+  if (hits.nSpecies == 1) {
+    if (gid == 0)
+      hits.survivorCounters[0] = hits.total - cutoff;
+  } else {
+    slot = hit.offset +
+           warpGroupIncrement<true>(hits.survivorCounters, hit.species);
+  }
 
+  SpeciesParticle pcl = hit.particle;
   const PlanetNormal n = planetPlaceReflected(pcl, reflection);
   if (reflection.diffuse)
     planetDiffuseVelocity(pcl, n, reflection.rngSeed, sortedIdx);
   else
     planetSpecularVelocity(pcl, n);
 
-  const int slot = atomicAdd(&survivorCounters[species], 1);
-  outputBuf[electrons.speciesOffsets[species] + slot] = pcl;
+  outputBuf[slot] = pcl;
 }

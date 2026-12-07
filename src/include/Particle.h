@@ -30,10 +30,9 @@
 #define AoS_PCLS_AT_A_TIME 2
 
 template <class T> class Larray;
-// intended to occupy 64 bytes (8 doubles x 8 bytes = 64 bytes)
-//
-// particle for a specific species in a PIC simulation
-class SpeciesParticle {
+// Keep whole-record GPU transfers naturally aligned. Exchange buffers and
+// MPI use the same seven scalar fields followed by the integer ID.
+class alignas(32) SpeciesParticle {
   cudaParticleType
       u[3]; // velocity components (u, v, w) [normalized to speed of light c]
   cudaParticleType q;    // charge of the macroparticle [simulation units]
@@ -152,5 +151,9 @@ public:
     id = _id;
   }
 };
+
+static_assert(std::is_trivially_copyable_v<SpeciesParticle>);
+static_assert(sizeof(SpeciesParticle) ==
+              7 * sizeof(cudaParticleType) + sizeof(cudaPclType_ID));
 
 #endif // PARTICLE_H

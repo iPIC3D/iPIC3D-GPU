@@ -30,6 +30,7 @@ Boundary rows of the solve are described in [Boundary conditions](boundary-condi
 | `Smooth`, `SmoothNiter` | `1.0`, `6` | [Smoothing](#smoothing) coefficient and passes. `Smooth = 1` or `SmoothNiter = 0` disables it |
 | `HaloOverlap` | `0` | `1`: [overlap the halo exchanges](#overlapped-halo-exchange) with computation |
 | `PoissonCorrection`, `PoissonCorrectionCycle` | `no`, `10` | ∇·E correction (`yes`) and its interval, at least 1 when on |
+| `PoissonCorrectionPlanetCells` | `-1` | For p ≥ 0 in a planet case, zero the div(E) correction source in cells centred within R + p Δx of the planet centre (x-z distance in `Dipole2D`). This excludes their local Gauss error before the solver projects out its null space. The potential and electric-field correction still extend into the masked region. A negative value disables the mask. |
 | `divBCorrection`, `divBCorrectionCycle` | `no`, `10` | ∇·B cleaning (`yes`) and its interval, at least 1 when on. Needs at least 2 cells along every non-periodic direction |
 | `DivCleaningTol` | `1e-6` | Relative tolerance of both corrections, in (0, 1) when one is on |
 | `PoissonChebMaxIter` | `20` | Operator applications of the corrections' Chebyshev preconditioner (residual polynomial of degree `PoissonChebMaxIter` + 1) |

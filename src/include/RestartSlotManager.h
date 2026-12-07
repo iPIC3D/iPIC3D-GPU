@@ -6,6 +6,7 @@
 #include <string>
 
 struct RestartCheckpoint {
+  static constexpr const char* planetChargeName = "planet_carried_charge";
   bool found = false;
   std::string rootDir;
   std::string dataDir;

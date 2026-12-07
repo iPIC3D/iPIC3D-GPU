@@ -7,6 +7,7 @@
 #include "Grid3DCU.h"
 #include "OutputTagConfig.h"
 #include "ParticleSoAHost.h"
+#include "RestartSlotManager.h"
 #include "VCtopology3D.h"
 
 #include "adios2.h"
@@ -149,7 +150,8 @@ void ADIOS2Manager::appendParticleOutput(
   engineParticle.EndStep();
 }
 
-void ADIOS2Manager::writeRestartOutput(int cycle, const string& restartDir) {
+void ADIOS2Manager::writeRestartOutput(int cycle, const string& restartDir,
+                                       double planetCarriedCharge) {
   if (restartOptions.empty())
     return;
 
@@ -171,6 +173,9 @@ void ADIOS2Manager::writeRestartOutput(int cycle, const string& restartDir) {
   for (const auto& option : restartOptions) {
     option(ioRestart, engineRestart, col->getAllSpecies(), views);
   }
+  engineRestart.Put<double>(
+      _variableHelper<double>(ioRestart, RestartCheckpoint::planetChargeName),
+      planetCarriedCharge);
 
   engineRestart.EndStep();
   engineRestart.Close();

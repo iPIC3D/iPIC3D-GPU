@@ -14,6 +14,9 @@ HEAT_FLUX_COMPONENTS = 10
 # device particle arrays, times the particle count); a build with another
 # value needs proportionally more particle memory than estimated here
 PARTICLE_ARRAY_HEADROOM = 1.3
+# Initial scratch fractions from cmake/ParticleArrayConfig.h.in.
+AUX_BUFFER_FRACTION = 0.1
+PLANET_BUFFER_FRACTION = 0.05
 # the numbers that the input lists of Collective::ReadInput read (a C++
 # stream): no nan, inf, hexadecimal or digit separators
 INT_TOKEN = re.compile(r"[+-]?[0-9]+")
@@ -21,6 +24,11 @@ REAL_TOKEN = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?")
 INT_RANGE = (-2**31, 2**31 - 1)
 # the whitespace of a C++ stream in the C locale
 STREAM_SPACE = re.compile(r"[ \t\n\v\f\r]+")
+
+
+def particle_capacity(requested):
+    """Round device particle allocations as in ParticleArrayConfig."""
+    return math.ceil(requested / 64) * 64
 
 
 def cxx(x):
@@ -101,6 +109,12 @@ class Input:
 
     def real(self, key: str, default=None) -> float:
         return float(self.raw(key, default))
+
+    def finite_real(self, key: str, default: float) -> float:
+        raw = str(self.raw(key, default)).strip()
+        if not REAL_TOKEN.fullmatch(raw) or not math.isfinite(float(raw)):
+            raise SystemExit(f"{key} needs one finite number, got '{raw}'")
+        return float(raw)
 
     def boolean(self, key: str, default=None) -> bool:
         raw = self.raw(key, default)
@@ -216,6 +230,7 @@ def print_report(cfg: Input) -> None:
     delta = cfg.real("delta", 0.5)
 
     case = cfg.string("Case")
+    has_planet = case in {"Dipole", "Dipole2D"}
     # the Harris pressure law on the perturbed flux function; the GEM
     # perturbation current, which fills the box, cannot be carried by the
     # sheet electrons
@@ -236,6 +251,7 @@ def print_report(cfg: Input) -> None:
     sim_name = cfg.string("SimulationName")
     poisson = cfg.string("PoissonCorrection", "no")
     poisson_cycle = cfg.integer("PoissonCorrectionCycle", 10)
+    poisson_planet_cells = cfg.finite_real("PoissonCorrectionPlanetCells", -1.0)
     divb = cfg.string("divBCorrection", "no")
     divb_cycle = cfg.integer("divBCorrectionCycle", 10)
     for name, on, every in (("PoissonCorrectionCycle", poisson == "yes", poisson_cycle),
@@ -300,6 +316,10 @@ def print_report(cfg: Input) -> None:
     if planet_reflection not in (0, 1):
         raise SystemExit(f"planetReflectionType must be 0 (specular) or 1 (diffuse), "
                          f"not {planet_reflection}")
+    reflect_min_radius = cfg.finite_real("PlanetReflectMinRadius", 1.05)
+    if reflect_min_radius < 1.0:
+        raise SystemExit(f"PlanetReflectMinRadius must be at least 1, not "
+                         f"{reflect_min_radius:g}")
     ns_solar = cfg.integer("ns_solar_wind", ns)
     ns_planetary = cfg.integer("ns_planetary", 0)
     exosphere_enabled = cfg.integer("AddExosphereInjection", 0)
@@ -378,6 +398,7 @@ def print_report(cfg: Input) -> None:
         raise SystemExit(f"OutflowLayerFields must be copy or solved, not {outflow_layer_fields}")
     apply_inflow = cfg.integer("ApplyInflowBcsEImage", 1)
     sorting_cycle = cfg.integer("SortingCycle", 0)
+    particle_merging = cfg.boolean("ParticleMerging", False)
 
     dx = lx / nxc
     dy = ly / nyc
@@ -470,6 +491,9 @@ def print_report(cfg: Input) -> None:
     if poisson == "yes":
         line += f", every {poisson_cycle} cycles (in gpuCalculateE)"
     print(line)
+    if poisson == "yes" and poisson_planet_cells >= 0.0 and has_planet:
+        print(f"  source left out          : the planet and "
+              f"{cxx(poisson_planet_cells)} cells beyond its surface")
     line = f"div(B) cleaning            : {divb}"
     if divb == "yes":
         line += f", every {divb_cycle} cycles (in gpuCalculateB)"
@@ -501,6 +525,7 @@ def print_report(cfg: Input) -> None:
     print("---------------------")
     refl = " (specular)" if planet_reflection == 0 else " (diffuse, Lambert cosine law)"
     print(f"Reflection type            : {planet_reflection}{refl}")
+    print(f"Reflected placement        : max({cxx(reflect_min_radius)} R, 2R - r)")
     print("---------------------")
     print("Exosphere Ionization")
     print("---------------------")
@@ -610,7 +635,7 @@ def print_report(cfg: Input) -> None:
     # EMfields3D (its constructor), as in Collective::Print: 19 node arrays
     # and 4 cell arrays; per species the 10 node moments and the cell density.
     host_emf = (19.0 * grid_n + 4.0 * grid_c + ns * (10.0 * grid_n + grid_c)) * 8.0
-    # The heat-flux arrays are always allocated but resident only when used
+    # Field output allocates heat-flux arrays only when requested
     host_heat_flux = ns * HEAT_FLUX_COMPONENTS * grid_n * 8.0 if heat_flux else 0.0
     # Restart cell metadata when checkpoints are written: offsets and counts
     # (int) of the guarded and of the active cells, per species
@@ -620,7 +645,7 @@ def print_report(cfg: Input) -> None:
     for i in range(ns):
         nop_i = npcel[i] * nxc_r * nyc_r * nzc_r
         host_pcl += nop_i * soa_arrays[i] * 8.0
-        host_comm += 0.1 * nop_i * 64.0
+        host_comm += AUX_BUFFER_FRACTION * nop_i * 64.0
     host_total = (host_emf + host_heat_flux + host_restart + host_pcl + host_comm) / mb
 
     line = (f"HOST:   EMfields = {cxx(host_emf / mb)} MB, particles = {cxx(host_pcl / mb)} MB, "
@@ -632,10 +657,6 @@ def print_report(cfg: Input) -> None:
     print(line)
     print(f"        TOTAL = {cxx(host_total)} MB ({cxx(host_total / 1024.0)} GB)  (+ ~250 MB runtime and libraries)")
 
-    cap_factor = PARTICLE_ARRAY_HEADROOM
-    aux_frac = 0.1
-    planet_frac = 0.05
-    is_dipole = case in {"Dipole", "Dipole2D"}
     dev_field_buf = field_size * 24.0 * 8.0
     dev_moments = ns * grid_n * 10.0 * 8.0
     dev_pcl = 0.0
@@ -644,13 +665,13 @@ def print_report(cfg: Input) -> None:
     dev_planet = 0.0
     for i in range(ns):
         nop_i = npcel[i] * nxc_r * nyc_r * nzc_r
-        cap_i = int(nop_i * cap_factor)
+        cap_i = particle_capacity(nop_i * PARTICLE_ARRAY_HEADROOM)
         dev_pcl += cap_i * soa_arrays[i] * 8.0
-        dev_buf += cap_i * 8.0 + aux_frac * nop_i * (64.0 + 4.0 + 64.0)
-        if sorting_cycle > 0:
+        dev_buf += cap_i * 8.0 + particle_capacity(AUX_BUFFER_FRACTION * nop_i) * (64.0 + 4.0)
+        if sorting_cycle > 0 or particle_merging:
             dev_sort += 3.0 * grid_c * 4.0 + cap_i * (4.0 + 8.0)
-        if is_dipole:
-            dev_planet += planet_frac * nop_i * 64.0
+        if has_planet:
+            dev_planet += particle_capacity(PLANET_BUFFER_FRACTION * nop_i) * 64.0
     # GPU field solver (EMfields3D::gpuSolverAllocate), as in Collective::Print:
     # 35 node arrays (+1 PSI with the div(B) cleaning, +3 for the smoothed
     # E(n+theta) when E is smoothed), the 10 node moments of each species, 16
@@ -696,7 +717,7 @@ def print_report(cfg: Input) -> None:
     if dev_sort > 0:
         line += f", sort = {cxx(dev_sort / mb)} MB"
     if dev_planet > 0:
-        line += f", planet = {cxx(dev_planet / mb)} MB"
+        line += f", planet hit buffers = {cxx(dev_planet / mb)} MB"
     if dev_heat_flux > 0:
         line += f", heat flux = {cxx(dev_heat_flux / mb)} MB"
     print(line)

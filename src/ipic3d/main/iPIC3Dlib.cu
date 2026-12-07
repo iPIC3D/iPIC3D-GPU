@@ -31,6 +31,7 @@
 #include "ParticleCommInjection.h"
 #include "Probes.h"
 #include "Profiler.h"
+#include "RestartReader.h"
 #include "VCtopology3D.h"
 #include "debug.h"
 #include "iPic3D.h"
@@ -50,6 +51,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -76,15 +78,11 @@
 #endif
 
 // ======= Solver Constants =======
-constexpr double AUX_BUFFER_FRACTION =
-    0.1; // exiting/filler/staging as fraction of NOP
-constexpr double PLANET_BUFFER_FRACTION =
-    0.05; // planet array initial fraction of NOP
+constexpr double SCRATCH_GROWTH_FACTOR =
+    1.25; // particle sampling and planet scratch
 // Shift per cycle of the parents the particle splitting takes: 2^32 over the
 // golden ratio, so that the shifts of successive cycles are far apart.
 constexpr uint32_t SPLIT_PARENT_STRIDE = 2654435761u;
-constexpr int INITIAL_PLANET_BUF_CAP =
-    1024; // initial planet cross-species buffer capacity
 // smallest density of the heat flux (the bulk velocity J / rho)
 constexpr cudaMomentType HEAT_FLUX_RHO_FLOOR = 1.0e-30;
 // Salt of the keys of ParticlesOutputTrackedFraction and
@@ -496,8 +494,7 @@ int c_Solver::Init(int argc, char** argv) {
 
   // Resolve case string once and store as enum + derived flags
   caseType_ = parseCaseType(col->getCase());
-  doPlanet_ =
-      (caseType_ == CaseType::Dipole || caseType_ == CaseType::Dipole2D);
+  doPlanet_ = col->hasPlanet();
 
   switch (caseType_) {
   case CaseType::GEMnoPert:
@@ -615,10 +612,8 @@ int c_Solver::Init(int argc, char** argv) {
   particlesCommInj = new ParticleCommInjection*[ns];
   for (int i = 0; i < ns; i++) {
     particlesCommInj[i] = new ParticleCommInjection(*particlesHost[i]);
-    const auto totalPcl =
-        col->getNpcel(i) * grid->getNXN() * grid->getNYN() * grid->getNZN();
-    particlesCommInj[i]->reserveCommBuffer(
-        static_cast<int>(totalPcl * AUX_BUFFER_FRACTION));
+    particlesCommInj[i]->reserveCommBuffer(static_cast<int>(
+        particlesHost[i]->getNOP() * ParticleArrayConfig::AUX_BUFFER_FRACTION));
   }
 
   if (nstestpart > 0) {
@@ -826,6 +821,49 @@ int c_Solver::selectDevice() {
   return 0;
 }
 
+/** A row labelled N contains hits through N-1, so it remains valid at a
+ *  restart from N. Later rows belong to the abandoned run segment. */
+static void preparePlanetTable(const std::string& path,
+                               const std::string& header, bool restart,
+                               int firstCycle) {
+  if (restart && std::filesystem::exists(path)) {
+    std::ifstream in(path);
+    if (!in)
+      throw std::runtime_error("Cannot open planet diagnostics " + path);
+    std::string line;
+    if (std::getline(in, line) && line == header && !in.eof()) {
+      // Count fields as text because an interval without a cutoff writes nan.
+      const auto columns = [](std::istream& row) {
+        return std::distance(std::istream_iterator<std::string>(row), {});
+      };
+      std::istringstream names(header);
+      const auto remaining = columns(names) - 1;
+      for (;;) {
+        const auto start = in.tellg();
+        if (!std::getline(in, line)) {
+          if (in.bad())
+            throw std::runtime_error("Cannot read planet diagnostics " + path);
+          return;
+        }
+        std::istringstream row(line);
+        int cycle;
+        if (in.eof() || !(row >> cycle) || cycle > firstCycle ||
+            columns(row) != remaining) {
+          in.close();
+          std::filesystem::resize_file(path,
+                                       static_cast<std::uintmax_t>(start));
+          return;
+        }
+      }
+    }
+    if (in.bad())
+      throw std::runtime_error("Cannot read planet diagnostics " + path);
+    in.close();
+    keepAside({path}, firstCycle);
+  }
+  replaceTextFile(path, header + "\n");
+}
+
 /**
  * @brief Allocate and initialize all GPU-side solver resources.
  *
@@ -884,71 +922,43 @@ int c_Solver::initCUDA() {
     // ======= Allocate device-resident particle containers and staging buffers
     // =======
     pclsArrayHostPtr = new particleArrayCUDA*[ns];
-    pclsArrayCUDAPtr = new particleArrayCUDA*[ns];
-    departureArrayHostPtr = new departureArrayType*[ns];
-    departureArrayCUDAPtr = new departureArrayType*[ns];
-
-    hashedSumArrayHostPtr = new hashedSum*[ns];
-    hashedSumArrayCUDAPtr = new hashedSum*[ns];
-    exitingArrayHostPtr = new exitingArray*[ns];
-    exitingArrayCUDAPtr = new exitingArray*[ns];
-    fillerBufferArrayHostPtr = new fillerBuffer*[ns];
-    fillerBufferArrayCUDAPtr = new fillerBuffer*[ns];
-    incomingStagingHostPtr = new arrayCUDA<SpeciesParticle>*[ns];
-    incomingStagingCUDAPtr = new arrayCUDA<SpeciesParticle>*[ns];
+    pclsArrayCUDAPtr = new ParticleSoADevice*[ns];
+    departures_.resize(ns);
+    departureCountsHost_.resize(ns);
+    departureCounts_.resize(ns);
+    exchangeRecords_.resize(ns);
+    fillers_.resize(ns);
 
     for (int i = 0; i < ns; i++) {
       // particleArrayCUDA performs the initial SoA H2D copy in its constructor
       pclsArrayHostPtr[i] = newHostPinnedObject<particleArrayCUDA>(
           particlesHost[i], ParticleArrayConfig::HEADROOM, streams[i]);
-      pclsArrayCUDAPtr[i] = pclsArrayHostPtr[i]->copyToDevice();
+      pclsArrayCUDAPtr[i] = pclsArrayHostPtr[i]->copyToDevice(streams[i]);
 
-      departureArrayHostPtr[i] = newHostPinnedObject<departureArrayType>(
-          pclsArrayHostPtr[i]->getSize()); // same length
-      departureArrayCUDAPtr[i] = departureArrayHostPtr[i]->copyToDevice();
-      cudaErrChk(cudaMemsetAsync(departureArrayHostPtr[i]->getArray(), 0,
-                                 departureArrayHostPtr[i]->getSize() *
-                                     sizeof(departureArrayElementType),
-                                 streams[i]));
+      departures_[i].reserveDiscard(pclsArrayHostPtr[i]->getCapacity());
+      departures_[i].setZero(streams[i]);
 
-      // hashedSumArrayHostPtr[i] = new hashedSum[8]{ //
-      //   hashedSum(5), hashedSum(5), hashedSum(5), hashedSum(5),
-      //   hashedSum(5), hashedSum(5), hashedSum(10), hashedSum(10)
-      // };
+      departureCounts_[i].reserveDiscard(
+          departureArrayElementType::HASHED_SUM_NUM);
+      departureCounts_[i].setZero(streams[i]);
 
-      hashedSumArrayHostPtr[i] = newHostPinnedObjectArray<hashedSum>(
-          departureArrayElementType::HASHED_SUM_NUM, 10);
-
-      hashedSumArrayCUDAPtr[i] = copyArrayToDevice(
-          hashedSumArrayHostPtr[i], departureArrayElementType::HASHED_SUM_NUM);
-
-      exitingArrayHostPtr[i] = newHostPinnedObject<exitingArray>(
-          AUX_BUFFER_FRACTION * pclsArrayHostPtr[i]->getNOP());
-      exitingArrayCUDAPtr[i] = exitingArrayHostPtr[i]->copyToDevice();
-      fillerBufferArrayHostPtr[i] = newHostPinnedObject<fillerBuffer>(
-          AUX_BUFFER_FRACTION * pclsArrayHostPtr[i]->getNOP());
-      fillerBufferArrayCUDAPtr[i] = fillerBufferArrayHostPtr[i]->copyToDevice();
-
-      // AoS staging buffer for incoming H2D particle transfers
-      // (MPI exchange, repopulated particles, and exosphere injection).
-      // Sized from the initial NOP and expanded on demand.
-      incomingStagingHostPtr[i] =
-          newHostPinnedObject<arrayCUDA<SpeciesParticle>>(static_cast<uint32_t>(
-              AUX_BUFFER_FRACTION * pclsArrayHostPtr[i]->getNOP()));
-      incomingStagingCUDAPtr[i] = incomingStagingHostPtr[i]->copyToDevice();
+      const size_t aux =
+          particleCapacity(ParticleArrayConfig::AUX_BUFFER_FRACTION *
+                           pclsArrayHostPtr[i]->getNOP());
+      exchangeRecords_[i].reserveDiscard(aux);
+      fillers_[i].reserveDiscard(aux);
     }
   }
 
   // ======= Kernel parameters =======
   // The grid, and per species the mover and injection parameters.
   gridCUDA = grid3DCUDA(grid);
-  moverCountersHostPtr = newHostPinnedObjectArray<MoverCounters>(ns);
-  moverCountersCUDAPtr = copyArrayToDevice(moverCountersHostPtr, ns);
+  openBCCountsHost_.resize(ns);
+  moverCounters_ = DeviceArray<MoverCounters>::zeroed(ns);
   for (int i = 0; i < ns; i++) {
     moverParameter& mover = moverParams.emplace_back(
-        particlesHost[i], pclsArrayCUDAPtr[i], departureArrayCUDAPtr[i],
-        hashedSumArrayCUDAPtr[i], fillerBufferArrayCUDAPtr[i],
-        moverCountersCUDAPtr + i);
+        particlesHost[i], pclsArrayCUDAPtr[i], departureCounts_[i].devPtr(),
+        moverCounters_.devPtr() + i);
     mover.reflectTol = kWallTolerance *
                        std::min({grid->getDX(), grid->getDY(), grid->getDZ()});
     if (doPlanet_) {
@@ -1086,102 +1096,43 @@ int c_Solver::initCUDA() {
   cellSorters = new CellSorter[ns];
   if (sortingCycle_ > 0) {
     for (int i = 0; i < ns; i++) {
-      cellSorters[i].init(gridCUDA, pclsArrayHostPtr[i]->getCapacity(),
-                          streams[i]);
+      cellSorters[i].init(gridCUDA, pclsArrayHostPtr[i]->getCapacity());
     }
   }
 
   // ======= Allocate planet quasi-neutral boundary-condition buffers =======
   {
-    planetArrayHostPtr = new planetArray*[ns];
-    planetArrayCUDAPtr = new planetArray*[ns];
-    planetPclCount = new int[ns];
-
-    for (int i = 0; i < ns; i++) {
-      if (doPlanet_) {
-        planetArrayHostPtr[i] = newHostPinnedObject<planetArray>(
-            (uint32_t)(PLANET_BUFFER_FRACTION * pclsArrayHostPtr[i]->getNOP()));
-        planetArrayCUDAPtr[i] = planetArrayHostPtr[i]->copyToDevice();
-      } else {
-        planetArrayHostPtr[i] = nullptr;
-        planetArrayCUDAPtr[i] = nullptr;
-      }
-      planetPclCount[i] = 0;
-    }
-
-    // Build the compact map from electron-subset index to global species index.
-    planetElecSpeciesCount = 0;
-    for (int i = 0; i < ns; i++)
-      if (col->getQOM(i) < 0)
-        planetElecSpeciesCount++;
-
-    planetElecSpeciesMap = new int[planetElecSpeciesCount];
-    {
-      int idx = 0;
-      for (int i = 0; i < ns; i++)
+    planetParticles_.resize(ns);
+    planetPclCount.resize(ns);
+    if (doPlanet_) {
+      for (int i = 0; i < ns; ++i) {
+        planetParticles_[i].reserveDiscard(
+            particleCapacity(ParticleArrayConfig::PLANET_BUFFER_FRACTION *
+                             pclsArrayHostPtr[i]->getNOP()));
         if (col->getQOM(i) < 0)
-          planetElecSpeciesMap[idx++] = i;
+          planetSets_[0].species.push_back(i);
+        else if (col->getQOM(i) > 0)
+          planetSets_[1].species.push_back(i);
+      }
+      for (PlanetSetBuffers& set : planetSets_) {
+        const size_t nSpecies = set.species.size();
+        set.ranges.resize(nSpecies);
+        if (nSpecies > 1)
+          set.precedingRanges.reserveDiscard(nSpecies - 1);
+        set.survivors.resize(nSpecies);
+        set.survivorsDevice.reserveDiscard(nSpecies);
+      }
+      // The state starts from zero, with the carried charge of the
+      // checkpoint on a restart.
+      planetBCStateHost.resize(1);
+      if (restart_status != 0)
+        planetBCStateHost.front().residualCharge =
+            RestartReader::readPlanetCharge(vct, col->getRestartReadDirName(),
+                                            col->getLast_cycle());
+      planetBCStateDevice =
+          DeviceArray<PlanetBCState>::fromHost(planetBCStateHost);
+      planetCutoffDevice = DeviceArray<int>(2);
     }
-
-    // Cross-species device buffers.
-    planetBufCapacity = doPlanet_ ? INITIAL_PLANET_BUF_CAP : 0;
-    if (doPlanet_) {
-      cudaErrChk(cudaMalloc(&planetEnergyBuf,
-                            planetBufCapacity * sizeof(cudaParticleType)));
-      cudaErrChk(cudaMalloc(&planetGlobalIdxBuf,
-                            planetBufCapacity * sizeof(uint32_t)));
-      cudaErrChk(cudaMalloc(
-          &planetWarpChargeBuf,
-          planetWarpChargeCount(planetBufCapacity, planetElecSpeciesCount) *
-              sizeof(cudaParticleType)));
-      cudaErrChk(cudaMalloc(&planetBCStateDevice, sizeof(PlanetBCState)));
-      cudaErrChk(cudaMemset(planetBCStateDevice, 0, sizeof(PlanetBCState)));
-      cudaErrChk(
-          cudaEventCreateWithFlags(&planetDoneEvent, cudaEventDisableTiming));
-      cudaErrChk(cudaMalloc(&planetCutoffDevice, sizeof(int)));
-
-      // Device array of per-electron-species planetArray device pointers.
-      cudaErrChk(cudaMalloc(&planetArrayCUDAPtrDevice,
-                            planetElecSpeciesCount * sizeof(planetArray*)));
-      PinnedVector<planetArray*> tmpPtrs(planetElecSpeciesCount);
-      for (int e = 0; e < planetElecSpeciesCount; e++)
-        tmpPtrs[e] = planetArrayCUDAPtr[planetElecSpeciesMap[e]];
-      cudaErrChk(cudaMemcpy(planetArrayCUDAPtrDevice, tmpPtrs.data(),
-                            planetElecSpeciesCount * sizeof(planetArray*),
-                            cudaMemcpyHostToDevice));
-
-      cudaErrChk(cudaMalloc(&planetElecOffsetsDevice,
-                            planetElecSpeciesCount * sizeof(int)));
-    } else {
-      planetEnergyBuf = nullptr;
-      planetGlobalIdxBuf = nullptr;
-      planetWarpChargeBuf = nullptr;
-      planetBCStateDevice = nullptr;
-      planetCutoffDevice = nullptr;
-      planetArrayCUDAPtrDevice = nullptr;
-      planetElecOffsetsDevice = nullptr;
-    }
-
-    // Persistent buffers reused by processPlanetParticles().
-    const int elecCount =
-        planetElecSpeciesCount > 0 ? planetElecSpeciesCount : 1;
-    cudaErrChk(cudaHostAlloc(&planetElecOffsets, elecCount * sizeof(int),
-                             cudaHostAllocDefault));
-    cudaErrChk(cudaHostAlloc(&planetSurvivorCount, elecCount * sizeof(int),
-                             cudaHostAllocDefault));
-
-    if (doPlanet_) {
-      cudaErrChk(
-          cudaMalloc(&planetSurvivorCountDevice, elecCount * sizeof(int)));
-      planetReflectedBufCapacity = INITIAL_PLANET_BUF_CAP;
-      cudaErrChk(cudaMalloc(&planetReflectedBuf, planetReflectedBufCapacity *
-                                                     sizeof(SpeciesParticle)));
-    } else {
-      planetSurvivorCountDevice = nullptr;
-      planetReflectedBuf = nullptr;
-      planetReflectedBufCapacity = 0;
-    }
-    planetRngCycleCounter = 0;
 
     // Planet BC diagnostics: accumulated on the device by the planet kernels
     // and written every planetDiagCycle cycles by WritePlanetDiagnostics().
@@ -1191,49 +1142,39 @@ int c_Solver::initCUDA() {
 #else
     planetDiagCycle = 0;
 #endif
-    planetDiagChargeDevice = nullptr;
-    planetDiagChargeHost = nullptr;
-    planetBCStateHost = nullptr;
-    planetDiagChargePrev.assign(ns + planetElecSpeciesCount, 0.0);
-    planetBCStatePrev = PlanetBCState{};
-    planetDiagHitCount.assign(ns, 0.0);
-    planetDiagAbsorbedCount.assign(ns, 0.0);
+    const size_t nCharge =
+        2 * (planetSets_[0].species.size() + planetSets_[1].species.size());
+    if (nCharge == 0)
+      planetDiagCycle = 0;
     planetDiagRankCycles = 0.0;
     planetDiagCyclesAccumulated = 0;
     if (planetDiagCycle > 0) {
-      const int nCharge = ns + planetElecSpeciesCount;
-      cudaErrChk(cudaMalloc(&planetDiagChargeDevice,
-                            nCharge * sizeof(cudaParticleType)));
-      cudaErrChk(cudaMemset(planetDiagChargeDevice, 0,
-                            nCharge * sizeof(cudaParticleType)));
-      cudaErrChk(cudaHostAlloc(&planetDiagChargeHost,
-                               nCharge * sizeof(cudaParticleType),
-                               cudaHostAllocDefault));
-      cudaErrChk(cudaHostAlloc(&planetBCStateHost, sizeof(PlanetBCState),
-                               cudaHostAllocDefault));
+      planetDiagHitCount.assign(ns, 0.0);
+      planetDiagAbsorbedCount.assign(ns, 0.0);
+      planetDiagChargeDevice = DeviceArray<cudaParticleType>(nCharge);
+      planetDiagChargeDevice.setZero(planetStream);
+      planetDiagChargeHost.resize(nCharge);
+      planetSets_[0].diagCharge = planetDiagChargeDevice.devPtr();
+      planetSets_[1].diagCharge =
+          planetDiagChargeDevice.devPtr() + 2 * planetSets_[0].species.size();
 
       planetDiagFile = SaveDirName + "/PlanetBC.txt";
       if (myrank == 0) {
-        // Restarts append to an existing file; fresh runs start a new one.
-        std::ifstream existing(planetDiagFile);
-        const bool appendToExisting =
-            restart_status != 0 &&
-            existing.peek() != std::ifstream::traits_type::eof();
-        existing.close();
-        if (!appendToExisting) {
-          const int cw = 16; // column width
-          ofstream my_file(planetDiagFile.c_str());
-          my_file << std::left << std::setw(8) << "Cycle" << std::setw(10)
-                  << "NCycles";
-          for (const char* name : {"Nhit", "Nabs", "Qhit", "Qabs"})
-            for (int is = 0; is < ns; is++)
-              my_file << std::setw(cw)
-                      << (std::string(name) + "[" + std::to_string(is) + "]");
-          my_file << std::setw(cw) << "Qres_sum" << std::setw(cw) << "Qres_max"
-                  << std::setw(cw) << "Qres_min" << std::setw(cw) << "Ecut_mean"
-                  << std::setw(cw) << "RankCycles" << std::setw(cw)
-                  << "ElecLimited" << endl;
-        }
+        const int cw = 16;
+        std::ostringstream header;
+        header << std::left << std::setw(8) << "Cycle" << std::setw(10)
+               << "NCycles";
+        for (const char* name : {"Nhit", "Nabs", "Qhit", "Qabs"})
+          for (int is = 0; is < ns; ++is)
+            header << std::setw(cw)
+                   << (std::string(name) + "[" + std::to_string(is) + "]");
+        for (const char* name :
+             {"Qres_sum", "Qres_max", "Qres_min", "Ecut_e", "Ecut_i",
+              "RankCycles", "ElecLimited", "IonsOnly"})
+          header << std::setw(cw) << name;
+
+        preparePlanetTable(planetDiagFile, header.str(), restart_status != 0,
+                           first_cycle);
       }
     }
   }
@@ -1288,21 +1229,10 @@ int c_Solver::deInitCUDA() {
     // Destroy host-pinned wrapper objects.
 
     deleteHostPinnedObject(pclsArrayHostPtr[i]);
-    deleteHostPinnedObject(departureArrayHostPtr[i]);
-    deleteHostPinnedObjectArray(hashedSumArrayHostPtr[i],
-                                departureArrayElementType::HASHED_SUM_NUM);
-    deleteHostPinnedObject(exitingArrayHostPtr[i]);
-    deleteHostPinnedObject(fillerBufferArrayHostPtr[i]);
-    deleteHostPinnedObject(incomingStagingHostPtr[i]);
 
     // Release device-side object storage.
 
     cudaFree(pclsArrayCUDAPtr[i]);
-    cudaFree(departureArrayCUDAPtr[i]);
-    cudaFree(hashedSumArrayCUDAPtr[i]);
-    cudaFree(exitingArrayCUDAPtr[i]);
-    cudaFree(fillerBufferArrayCUDAPtr[i]);
-    cudaFree(incomingStagingCUDAPtr[i]);
 
     cudaFree(momentsCUDAPtr[i]);
     if (heatFluxCalculationEnabled_) {
@@ -1314,67 +1244,31 @@ int c_Solver::deInitCUDA() {
   // ======= Release pointer arrays and bookkeeping =======
   delete[] pclsArrayHostPtr;
   delete[] pclsArrayCUDAPtr;
-  delete[] departureArrayHostPtr;
-  delete[] departureArrayCUDAPtr;
-  delete[] hashedSumArrayHostPtr;
-  delete[] hashedSumArrayCUDAPtr;
-  delete[] exitingArrayHostPtr;
-  delete[] exitingArrayCUDAPtr;
-  delete[] fillerBufferArrayHostPtr;
-  delete[] fillerBufferArrayCUDAPtr;
-  delete[] incomingStagingHostPtr;
-  delete[] incomingStagingCUDAPtr;
-  deleteHostPinnedObjectArray(moverCountersHostPtr, ns);
-  cudaFree(moverCountersCUDAPtr);
-  moverParams.clear(); // they point to the device buffers freed above
+  departureCountsHost_ = decltype(departureCountsHost_){};
+  departureCounts_.clear();
+  openBCCountsHost_ = decltype(openBCCountsHost_){};
+  moverCounters_.free();
+  departures_.clear();
+  exchangeRecords_.clear();
+  fillers_.clear();
+  moverParams.clear();
   injectionParams.clear();
   delete[] momentsCUDAPtr;
   delete[] heatFluxCUDAPtr;
   delete[] heatFluxBulkCUDAPtr;
 
   // ======= Release planet quasi-neutral boundary-condition buffers =======
-  for (int i = 0; i < ns; i++) {
-    if (planetArrayHostPtr[i])
-      deleteHostPinnedObject(planetArrayHostPtr[i]);
-    if (planetArrayCUDAPtr[i])
-      cudaFree(planetArrayCUDAPtr[i]);
-  }
-  delete[] planetArrayHostPtr;
-  delete[] planetArrayCUDAPtr;
-  delete[] planetPclCount;
-  delete[] planetElecSpeciesMap;
-  if (planetEnergyBuf)
-    cudaFree(planetEnergyBuf);
-  if (planetGlobalIdxBuf)
-    cudaFree(planetGlobalIdxBuf);
-  if (planetWarpChargeBuf)
-    cudaFree(planetWarpChargeBuf);
-  if (planetBCStateDevice)
-    cudaFree(planetBCStateDevice);
-  if (doPlanet_)
-    cudaEventDestroy(planetDoneEvent);
-  if (planetDiagChargeDevice)
-    cudaFree(planetDiagChargeDevice);
-  if (planetDiagChargeHost)
-    cudaFreeHost(planetDiagChargeHost);
-  if (planetBCStateHost)
-    cudaFreeHost(planetBCStateHost);
-  if (planetCutoffDevice)
-    cudaFree(planetCutoffDevice);
-  if (planetArrayCUDAPtrDevice)
-    cudaFree(planetArrayCUDAPtrDevice);
-  if (planetElecOffsetsDevice)
-    cudaFree(planetElecOffsetsDevice);
-  cudaFreeHost(planetElecOffsets);
-  cudaFreeHost(planetSurvivorCount);
-  if (planetSurvivorCountDevice)
-    cudaFree(planetSurvivorCountDevice);
-  if (planetReflectedBuf)
-    cudaFree(planetReflectedBuf);
+  planetParticles_.clear();
+  planetPclCount.clear();
+  for (PlanetSetBuffers& set : planetSets_)
+    set = {};
+  planetBCStateDevice.free();
+  planetDiagChargeDevice.free();
+  planetCutoffDevice.free();
+  planetBCStateHost = PinnedVector<PlanetBCState>{};
+  planetDiagChargeHost = PinnedVector<cudaParticleType>{};
 
   // ======= Release cell sorters =======
-  for (int i = 0; i < ns; i++)
-    cellSorters[i].free();
   delete[] cellSorters;
 
   // ======= Destroy streams =======
@@ -1386,10 +1280,9 @@ int c_Solver::deInitCUDA() {
   cudaErrChk(cudaFreeHost(particleSumsHostPtr));
   cudaErrChk(cudaFree(particleSampleCountCUDAPtr));
   cudaErrChk(cudaFreeHost(particleSampleCountHostPtr));
-  for (GrowingDeviceArray<int>& blockSums : particleFractionBlockSums)
-    blockSums.release();
-  particleFractionIdx.release();
-  particleFractionStage.release();
+  particleFractionBlockSums.clear();
+  particleFractionIdx.free();
+  particleFractionStage.free();
   if (heatFluxCalculationEnabled_)
     cudaStreamDestroy(heatFluxStream);
   delete[] streams;
@@ -1662,17 +1555,11 @@ static int cellsOutsidePlanet(const Grid3DCU& grid,
   const int nxc = grid.getNXC(), nyc = grid.getNYC(), nzc = grid.getNZC();
   if (mover.doSphere == 0)
     return (nxc - 2) * (nyc - 2) * (nzc - 2);
-  const double r2 = mover.sphereRadius * mover.sphereRadius;
   int count = 0;
   for (int i = 1; i < nxc - 1; i++)
     for (int j = 1; j < nyc - 1; j++)
-      for (int k = 1; k < nzc - 1; k++) {
-        const double dx = grid.getXC(i) - mover.sphereOrigin[0];
-        const double dy =
-            mover.doSphere == 1 ? grid.getYC(j) - mover.sphereOrigin[1] : 0.0;
-        const double dz = grid.getZC(k) - mover.sphereOrigin[2];
-        count += dx * dx + dy * dy + dz * dz >= r2;
-      }
+      for (int k = 1; k < nzc - 1; k++)
+        count += !mover.insidePlanet(grid.getXC(i), grid.getYC(j), grid.getZC(k));
   return count;
 }
 
@@ -1762,13 +1649,11 @@ void c_Solver::splitParticles(int species, int cycle) {
             << species << " particles " << nop << " + " << count << std::endl;
   particleSplittingKernel<<<getGridSize((int)count, DEFAULT_BLOCK_SIZE),
                             DEFAULT_BLOCK_SIZE, 0, streams[species]>>>(
-      *pcls->getSoA(), count, (uint32_t)cycle * SPLIT_PARENT_STRIDE,
+      *pcls, count, (uint32_t)cycle * SPLIT_PARENT_STRIDE,
       splitGeometry_[species],
       particlesHost[species]->getParticleIDGenerator());
-  pcls->setNOE(nop + count);
-  cudaErrChk(cudaMemcpyAsync(pclsArrayCUDAPtr[species], pcls,
-                             sizeof(particleArrayCUDA), cudaMemcpyDefault,
-                             streams[species]));
+  pcls->setNOP(nop + count);
+  pcls->copyToDeviceAsync(pclsArrayCUDAPtr[species], streams[species]);
 }
 
 /**
@@ -1817,8 +1702,7 @@ void c_Solver::mergeParticles(int species, bool waitForHeatFlux) {
   particleMergingKernel<<<getGridSize(numCells * WARP_SIZE, DEFAULT_BLOCK_SIZE),
                           DEFAULT_BLOCK_SIZE, 0, stream>>>(
       sorter.getCellStartOffsets(), sorter.getCellCounts(), numCells,
-      col->getNpcel(species), *pcls->getSoA(),
-      departureArrayHostPtr[species]->getArray());
+      col->getNpcel(species), *pcls, departures_[species].devPtr());
   cyclesSinceMerge_[species] = 0;
 }
 
@@ -1852,22 +1736,11 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
   // Aux stream streams[species+ns] is transitively
   // ordered via moverHashedReadyEvt[species] later in this function.
   cudaErrChk(cudaStreamWaitEvent(streams[species], eventOutputCopy, 0));
-  cudaErrChk(cudaStreamWaitEvent(streams[species + ns], eventOutputCopy, 0));
-  if (waitForHeatFlux) {
+  if (waitForHeatFlux)
     cudaErrChk(
         cudaStreamWaitEvent(streams[species], heatFluxReadDoneEvt[species], 0));
-    cudaErrChk(cudaStreamWaitEvent(streams[species + ns],
-                                   heatFluxReadDoneEvt[species], 0));
-  }
 
-  // Persistent per-species events (created in initCUDA, destroyed in
-  // deInitCUDA):
-  //   moverHashedReadyEvt[species]: recorded on streams[species] after the
-  //     mover writes hashedSums
-  //   auxHashedReadyEvt[species]: recorded on streams[species+ns] after
-  //     exitingKernel completes
-  cudaEvent_t& event1 = moverHashedReadyEvt[species];
-  cudaEvent_t& event2 = auxHashedReadyEvt[species];
+  const auto moverReady = moverHashedReadyEvt[species];
 
   if (col->getParticleSplitting())
     splitParticles(species, cycle);
@@ -1880,7 +1753,10 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
   // Note: moments memset must still run so the moment scatter
   // (gpuScatterMomentsD2D) copies zeros.
   const uint32_t nop = pclsArrayHostPtr[species]->getNOP();
-  const moverParameter& mover = moverParams[species];
+  moverParameter& mover = moverParams[species];
+  mover.departureArray = departures_[species].devPtr();
+  mover.wallList = fillers_[species].devPtr();
+  mover.wallCapacity = std::min<size_t>(nop, fillers_[species].size());
   if (nop > 0) {
     if (doPlanet_)
       moverSubcyclesKernel<<<getGridSize((int)nop, kMoverBlockSize),
@@ -1893,9 +1769,9 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
     // The wall pass: the particles the mover left at a reflecting wall, then
     // the list is emptied for the next cycle.
     if (mover.doReflect) {
-      const int wallCapacity = fillerBufferArrayHostPtr[species]->getSize();
-      if (wallCapacity > 0) {
-        const int wallGrid = getGridSize(wallCapacity, kMoverBlockSize);
+      if (mover.wallCapacity > 0) {
+        const auto wallGrid =
+            getGridSize(mover.wallCapacity, uint32_t{kMoverBlockSize});
         if (doPlanet_)
           moverSubcyclesWallsKernel<<<wallGrid, kMoverBlockSize, 0,
                                       streams[species]>>>(
@@ -1904,12 +1780,12 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
           moverWallsKernel<<<wallGrid, kMoverBlockSize, 0, streams[species]>>>(
               mover, fieldForPclCUDAPtr, gridCUDA);
       }
-      cudaErrChk(cudaMemsetAsync(&moverCountersCUDAPtr[species].wallCount, 0,
+      cudaErrChk(cudaMemsetAsync(&mover.counters->wallCount, 0,
                                  sizeof(uint32_t), streams[species]));
     }
   }
 
-  cudaErrChk(cudaEventRecord(event1, streams[species]));
+  cudaErrChk(cudaEventRecord(moverReady, streams[species]));
   // Unsorted pipeline: compute moments for stayed particles right after mover
   // (overlaps with hashedSum D2H + exitingKernel on streams[species+ns]).
   // Sorted pipeline: moments deferred to MoverAwaitAndPclExchange after sort.
@@ -1921,25 +1797,20 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
     if (nop > 0)
       momentKernelStayed<<<getGridSize((int)nop, DEFAULT_BLOCK_SIZE),
                            DEFAULT_BLOCK_SIZE, 0, streams[species]>>>(
-          pclsArrayCUDAPtr[species], departureArrayCUDAPtr[species],
-          &moverCountersCUDAPtr[species].openBCAppendCounters.accepted,
+          pclsArrayCUDAPtr[species], departures_[species].devPtr(),
+          &mover.counters->openBCAppendCounters.accepted,
           gridCUDA, momentsCUDAPtr[species]);
+    if (mover.doOpenBC)
+      cudaErrChk(
+          cudaEventRecord(stayedMomentsDoneEvt[species], streams[species]));
   }
-  // Mark that momentKernelStayed has finished reading the accepted OpenBC
-  // append count and pclsArrayCUDAPtr->nop_. This event is consumed below
-  // before the OpenBC path resets the counters and rewrites particle metadata.
-  // It is recorded unconditionally so the wait is well-defined on every cycle
-  // (in the sorted path it just chains the empty cycle's mover, which is
-  // cheap).
-  cudaErrChk(cudaEventRecord(stayedMomentsDoneEvt[species], streams[species]));
 
   // Copy 8 hashedSums to host: 6 directions + delete + planet (XLOW..PLANET)
-  cudaErrChk(cudaStreamWaitEvent(streams[species + ns], event1, 0));
-  cudaErrChk(cudaMemcpyAsync(
-      hashedSumArrayHostPtr[species], hashedSumArrayCUDAPtr[species],
-      (departureArrayElementType::PLANET_HASHEDSUM_INDEX + 1) *
-          sizeof(hashedSum),
-      cudaMemcpyDefault, streams[species + ns]));
+  cudaErrChk(cudaStreamWaitEvent(streams[species + ns], moverReady, 0));
+  cudaErrChk(cudaMemcpyAsync(departureCountsHost_[species].data(),
+                             departureCounts_[species].devPtr(),
+                             sizeof(departureCountsHost_[species]),
+                             cudaMemcpyDefault, streams[species + ns]));
 
   // The host waits for the mover's counts: with open boundaries first in the
   // append accounting below
@@ -1948,158 +1819,107 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
 
   // Copy OpenBC append accounting to host.
   if (mover.doOpenBC) {
-    // This D->H read is non-destructive; it only needs mover ordering (event1
-    // wait above) and may run in parallel with momentKernelStayed.
+    // This D->H read is non-destructive; it only needs mover ordering
+    // (moverReady wait above) and may run in parallel with momentKernelStayed.
     cudaErrChk(
-        cudaMemcpyAsync(&moverCountersHostPtr[species].openBCAppendCounters,
-                        &moverCountersCUDAPtr[species].openBCAppendCounters,
+        cudaMemcpyAsync(&openBCCountsHost_[species],
+                        &mover.counters->openBCAppendCounters,
                         sizeof(OpenBCAppendCounters), cudaMemcpyDefault,
                         streams[species + ns]));
-    // The next two operations are destructive for momentKernelStayed:
-    //   - cudaMemsetAsync zeros the accepted count, which the kernel reads as
-    //     `*appendCount` to compute totPcl = nop + appendCount.
-    //   - The H->D rewrite of pclsArrayCUDAPtr below mutates pclsArray->nop_,
-    //     which the kernel reads via pclsArray->getNOP().
-    // Without the wait below, both can land while the kernel is still
-    // iterating, silently dropping (memset wins) or double-counting (H->D
-    // wins) the OpenBC-appended particles in the moment deposition.
-    cudaErrChk(cudaStreamWaitEvent(streams[species + ns],
-                                   stayedMomentsDoneEvt[species], 0));
+    if (doMomentsInLauncher)
+      cudaErrChk(cudaStreamWaitEvent(streams[species + ns],
+                                     stayedMomentsDoneEvt[species], 0));
     cudaErrChk(
-        cudaMemsetAsync(&moverCountersCUDAPtr[species].openBCAppendCounters, 0,
+        cudaMemsetAsync(&mover.counters->openBCAppendCounters, 0,
                         sizeof(OpenBCAppendCounters), streams[species + ns]));
-    cudaErrChk(cudaStreamSynchronize(streams[species + ns]));
-
-    const uint32_t newPclAfterOBC =
-        pclsArrayHostPtr[species]->getNOP() +
-        moverCountersHostPtr[species].openBCAppendCounters.accepted;
-    pclsArrayHostPtr[species]->setNOE(newPclAfterOBC);
-    cudaErrChk(cudaMemcpyAsync(
-        pclsArrayCUDAPtr[species], pclsArrayHostPtr[species],
-        sizeof(particleArrayCUDA), cudaMemcpyDefault, streams[species + ns]));
   }
 
-  // ======= Host-side accounting after mover completion =======
   cudaErrChk(cudaStreamSynchronize(streams[species + ns]));
+  if (mover.doOpenBC)
+    pclsArrayHostPtr[species]->setNOP(
+        nop + openBCCountsHost_[species].accepted);
   counts.stop();
   // the rest of the task: buffers, extraction, compaction, exiting D->H
   profiling::Range extract(profiling::Region::ParticleExtract, species);
-  // cudaErrChk(cudaStreamSynchronize(streams[species]));
-  int count_exiting = 0; // exiting particle number
-  for (int i = 0; i < departureArrayElementType::DELETE_HASHEDSUM_INDEX; i++)
-    count_exiting += hashedSumArrayHostPtr[species][i].getSum();
+  const hashedSum* countsByDestination = departureCountsHost_[species].data();
+  DepartureOffsets offsets{};
+  int count_exiting = 0;
+  for (int face = 0; face < departureArrayElementType::DELETE_HASHEDSUM_INDEX;
+       ++face)
+    count_exiting = countsByDestination[face].writeOffsets(offsets.starts[face],
+                                                           count_exiting);
   const int count_deleted =
-      hashedSumArrayHostPtr[species]
-                           [departureArrayElementType::DELETE_HASHEDSUM_INDEX]
-                               .getSum(); // deleted particle number
+      countsByDestination[departureArrayElementType::DELETE_HASHEDSUM_INDEX]
+          .getSum();
+  constexpr int planetBucket =
+      departureArrayElementType::PLANET_HASHEDSUM_INDEX;
   const int count_removed_planet =
-      hashedSumArrayHostPtr[species]
-                           [departureArrayElementType::PLANET_HASHEDSUM_INDEX]
-                               .getSum(); // planet particle number
+      countsByDestination[planetBucket].writeOffsets(
+          offsets.starts[planetBucket], 0);
   planetPclCount[species] = count_removed_planet;
   const int hole = count_exiting + count_deleted + count_removed_planet;
-  // if (count_deleted > 0){
-  //   std::cout << " Particle holes myrank: "<< MPIdata::get_rank() << "
-  //   species: " << species<< " hole: " << hole << " deleted: "<< count_deleted
-  //   << std::endl;
-  // }
-  if (count_exiting > exitingArrayHostPtr[species]->getSize()) {
-    // Expand the exiting AoS buffer before extracting particles into it.
-    exitingArrayHostPtr[species]->expand(count_exiting *
-                                             ParticleArrayConfig::RESIZE_FACTOR,
-                                         streams[species + ns]);
-    cudaErrChk(cudaMemcpyAsync(
-        exitingArrayCUDAPtr[species], exitingArrayHostPtr[species],
-        sizeof(exitingArray), cudaMemcpyDefault, streams[species + ns]));
-  }
-
-  // The filler buffer of the compaction/sorting kernels.  On a rank with
-  // reflecting walls it also holds the wall list of the mover, which keeps
-  // its initial share of the particles when the species grows.
-  const int fillerNeeded =
-      mover.doReflect
-          ? std::max(hole, static_cast<int>(AUX_BUFFER_FRACTION * nop))
-          : hole;
-  if (fillerNeeded > fillerBufferArrayHostPtr[species]->getSize()) {
-    fillerBufferArrayHostPtr[species]->expand(
-        fillerNeeded * ParticleArrayConfig::RESIZE_FACTOR,
-        streams[species + ns]);
-    cudaErrChk(cudaMemcpyAsync(
-        fillerBufferArrayCUDAPtr[species], fillerBufferArrayHostPtr[species],
-        sizeof(fillerBuffer), cudaMemcpyDefault, streams[species + ns]));
-  }
-
-  // Planet extraction must run before exitingKernel, which overwrites
-  // departureArray[].hashedId with HOLE hashes for front-region particles.
-  // planetExtractionKernel needs the original PLANET hashedId to scatter
-  // correctly.
-  if (count_removed_planet > 0) {
-    // Previous-cycle planet work that was not followed by a host sync (see
-    // processPlanetParticles) may still be reading this buffer.
-    cudaErrChk(cudaStreamWaitEvent(streams[species + ns], planetDoneEvent, 0));
-    if ((uint32_t)count_removed_planet >
-        planetArrayHostPtr[species]->getSize()) {
-      planetArrayHostPtr[species]->expand(
-          count_removed_planet * ParticleArrayConfig::RESIZE_FACTOR,
-          streams[species + ns]);
-      cudaErrChk(cudaMemcpyAsync(
-          planetArrayCUDAPtr[species], planetArrayHostPtr[species],
-          sizeof(planetArray), cudaMemcpyDefault, streams[species + ns]));
-    }
-    planetExtractionKernel<<<getGridSize(
-                                 (int)pclsArrayHostPtr[species]->getNOP(),
-                                 DEFAULT_BLOCK_SIZE),
-                             DEFAULT_BLOCK_SIZE, 0, streams[species + ns]>>>(
-        pclsArrayCUDAPtr[species], departureArrayCUDAPtr[species],
-        planetArrayCUDAPtr[species], hashedSumArrayCUDAPtr[species]);
-  }
-
-  // Re-read NOP: the OpenBC block above may have grown it via setNOE().
+  // The mover may have appended particles at an open boundary.
   const uint32_t nopAfterOBC = pclsArrayHostPtr[species]->getNOP();
-  if (nopAfterOBC > 0)
-    exitingKernel<<<getGridSize((int)nopAfterOBC, DEFAULT_BLOCK_SIZE),
-                    DEFAULT_BLOCK_SIZE, 0, streams[species + ns]>>>(
-        pclsArrayCUDAPtr[species], departureArrayCUDAPtr[species],
-        exitingArrayCUDAPtr[species], hashedSumArrayCUDAPtr[species]);
-
-  cudaErrChk(cudaEventRecord(event2, streams[species + ns]));
-
-  // Prepare comm buffer and copy exiting particles D→H.
+  const uint32_t stayedCount = nopAfterOBC - hole;
+  // Each filler pairs one staying particle in the rear with one hole in
+  // the front. Neither region can supply more entries than its length.
+  const auto maxFillers = std::min(stayedCount, static_cast<uint32_t>(hole));
+  const size_t wallSlots =
+      mover.doReflect ? size_t(ParticleArrayConfig::AUX_BUFFER_FRACTION * nop)
+                      : 0;
+  fillers_[species].reserveDiscard(std::max<size_t>(maxFillers, wallSlots),
+                                   ParticleArrayConfig::RESIZE_FACTOR);
   particlesCommInj[species]->clearCommBuffer();
+  const bool hasRecords = count_exiting > 0 || count_removed_planet > 0;
+  if (!hasRecords && maxFillers == 0)
+    return hole;
+
+  exchangeRecords_[species].reserveDiscard(count_exiting,
+                                           ParticleArrayConfig::RESIZE_FACTOR);
+  planetParticles_[species].reserveDiscard(count_removed_planet,
+                                           ParticleArrayConfig::RESIZE_FACTOR);
+  exitingKernel<<<getGridSize((int)nopAfterOBC, DEFAULT_BLOCK_SIZE),
+                  DEFAULT_BLOCK_SIZE, 0, streams[species + ns]>>>(
+      *pclsArrayHostPtr[species], departures_[species].devPtr(),
+      exchangeRecords_[species].devPtr(), departureCounts_[species].devPtr(),
+      planetParticles_[species].devPtr(), offsets, stayedCount);
+
+  if (stayedCount)
+    cudaErrChk(
+        cudaEventRecord(auxHashedReadyEvt[species], streams[species + ns]));
+
   if (count_exiting > 0) {
     particlesCommInj[species]->prepareCommBufferForNOP(count_exiting);
     cudaErrChk(cudaMemcpyAsync(particlesCommInj[species]->getCommPclsDataMut(),
-                               exitingArrayHostPtr[species]->getArray(),
+                               exchangeRecords_[species].devPtr(),
                                count_exiting * sizeof(SpeciesParticle),
                                cudaMemcpyDefault, streams[species + ns]));
   }
 
   // Compact the stayed prefix into the front of the SoA arrays.
   // (compactParticles1/2 perform hole-and-filler compaction only; no sorting.)
-  cudaErrChk(cudaStreamWaitEvent(streams[species], event2, 0));
-  const uint32_t stayedCount = pclsArrayHostPtr[species]->getNOP() - hole;
-  if (hole > 0)
+  if (stayedCount) {
+    cudaErrChk(
+        cudaStreamWaitEvent(streams[species], auxHashedReadyEvt[species], 0));
     compactParticles1<<<getGridSize(hole, SMALL_BLOCK_SIZE), SMALL_BLOCK_SIZE,
                         0, streams[species]>>>(
-        pclsArrayCUDAPtr[species], departureArrayCUDAPtr[species],
-        fillerBufferArrayCUDAPtr[species],
-        hashedSumArrayCUDAPtr[species] +
+        stayedCount, departures_[species].devPtr(), fillers_[species].devPtr(),
+        departureCounts_[species].devPtr() +
             departureArrayElementType::FILLER_HASHEDSUM_INDEX,
         hole);
-  // Guard against the catastrophic edge case hole == NOP (every particle
-  // departs in a single step). Launching with zero work would produce a
-  // grid size of 0 and a CUDA invalid-configuration error.
-  if (stayedCount > 0)
     compactParticles2<<<getGridSize((int)stayedCount, DEFAULT_BLOCK_SIZE),
                         DEFAULT_BLOCK_SIZE, 0, streams[species]>>>(
-        pclsArrayCUDAPtr[species], departureArrayCUDAPtr[species],
-        fillerBufferArrayCUDAPtr[species],
-        hashedSumArrayCUDAPtr[species] +
+        *pclsArrayHostPtr[species], departures_[species].devPtr(),
+        fillers_[species].devPtr(),
+        departureCounts_[species].devPtr() +
             departureArrayElementType::HOLE_HASHEDSUM_INDEX,
         stayedCount);
+  }
 
-  cudaErrChk(cudaStreamSynchronize(
-      streams[species + ns])); // exiting D→H complete, comm buffer ready
+  // MPI and the planet stream consume the packed records after this task.
+  // For deletions alone the compaction stream already waits on extraction.
+  if (hasRecords)
+    cudaErrChk(cudaStreamSynchronize(streams[species + ns]));
 
   return hole; // Number of exiting + deleted + planet particles
 }
@@ -2145,185 +1965,89 @@ bool c_Solver::ParticlesMoverMomentAsync(int cycle) {
   return (false);
 }
 
+PlanetHits c_Solver::rankPlanetSet(PlanetSetBuffers& set) {
+  const int nSpecies = set.species.size();
+  size_t total = 0;
+  for (int j = 0; j < nSpecies; ++j) {
+    set.ranges[j] = {planetParticles_[set.species[j]].devPtr(),
+                     static_cast<int>(total)};
+    total += planetPclCount[set.species[j]];
+    if (total > kMaxPlanetSortSize)
+      throw std::length_error(
+          "Too many planet hits of one charge sign on this rank");
+  }
+  if (total != 0) {
+    const int padded = planetSortCapacity(total);
+    set.energy.reserveDiscard(padded);
+    set.globalIdx.reserveDiscard(padded);
+    set.blockCharge.reserveDiscard(planetBlockChargeCount(total, nSpecies),
+                                   SCRATCH_GROWTH_FACTOR);
+    set.reflected.reserveDiscard(total, SCRATCH_GROWTH_FACTOR);
+  }
+  const PlanetHits hits{nSpecies ? set.ranges.back() : PlanetSpeciesHits{},
+                        set.precedingRanges.devPtr(),
+                        set.globalIdx.devPtr(),
+                        set.energy.devPtr(),
+                        set.blockCharge.devPtr(),
+                        set.diagCharge,
+                        set.survivorsDevice.devPtr(),
+                        nSpecies,
+                        static_cast<int>(total)};
+  if (total == 0)
+    return hits;
+
+  // The energies of each species, at its offset in the merged order.
+  for (int j = 0; j < nSpecies; j++) {
+    const int s = set.species[j];
+    const int count = planetPclCount[s];
+    if (count > 0) {
+      planetEnergyKernel<<<getGridSize(count, DEFAULT_BLOCK_SIZE),
+                           DEFAULT_BLOCK_SIZE, 0, planetStream>>>(
+          set.ranges[j].particles, count, (cudaParticleType)col->getQOM(s),
+          (cudaParticleType)col->getC(), set.energy.devPtr(),
+          set.globalIdx.devPtr(), set.ranges[j].offset);
+    }
+  }
+  set.precedingRanges.copyFromHostAsync(set.ranges.data(), planetStream);
+  planetSortByEnergy(set.energy.devPtr(), set.globalIdx.devPtr(), hits.total,
+                     planetStream);
+
+  // The cutoff skips sorted blocks using their precomputed charge.
+  planetBlockChargeKernel<<<getGridSize(hits.total, DEFAULT_BLOCK_SIZE),
+                            DEFAULT_BLOCK_SIZE, 0, planetStream>>>(hits);
+  return hits;
+}
+
 /**
  * @brief Process planet-hit particles across all species on the dedicated
  * planet stream.
  *
- * Ions are always absorbed and their charge is reduced on the GPU. Electrons of
- * all species are ranked together by the kinetic energy of one physical
- * electron and absorbed from the most energetic down, until the absorbed charge
- * best matches the ion charge plus the imbalance carried from previous cycles;
- * the rest are reflected back into the outgoing communication buffers. The
- * leftover imbalance stays on the GPU for the next cycle. Intermediate work
- * stays on the GPU until the final small host-side synchronization needed for
- * reflected-particle counts.
+ * Rank each charge sign across species, balance the absorbed charge
+ * (chargeCutoffKernel), and append the survivors to the exchange buffers.
+ * The next mover can reuse the planet buffers once this returns.
+ * @param cycle Simulation cycle (the seed of the diffuse directions).
  */
-void c_Solver::processPlanetParticles() {
+void c_Solver::processPlanetParticles(int cycle) {
   const bool doDiag = planetDiagCycle > 0;
   if (doDiag)
     planetDiagCyclesAccumulated++;
 
-  // ======= Step 1: Check whether any planet particles were collected =======
-  int totalIonPlanet = 0;
-  int totalElecPlanet = 0;
-  for (int i = 0; i < ns; i++) {
-    if (planetPclCount[i] == 0)
-      continue;
-    if (col->getQOM(i) > 0)
-      totalIonPlanet += planetPclCount[i];
-    else if (col->getQOM(i) < 0)
-      totalElecPlanet += planetPclCount[i];
-  }
-  // Nothing hit the surface: the carried charge is unchanged.
-  if (totalIonPlanet == 0 && totalElecPlanet == 0) {
-    return;
-  }
   profiling::Range range(profiling::Region::PlanetAbsorption);
+  const PlanetHits hits[2] = {rankPlanetSet(planetSets_[0]),
+                              rankPlanetSet(planetSets_[1])};
+  if (hits[0].total == 0 && hits[1].total == 0)
+    return;
 
   if (doDiag) {
     planetDiagRankCycles += 1.0;
-    for (int i = 0; i < ns; i++) {
+    for (int i = 0; i < ns; i++)
       planetDiagHitCount[i] += planetPclCount[i];
-      // Ions are always absorbed; electrons are added after the cutoff.
-      if (col->getQOM(i) > 0)
-        planetDiagAbsorbedCount[i] += planetPclCount[i];
-    }
-  }
-  // Device addresses of the two sections of planetDiagChargeDevice: hit |Q|
-  // per species [0, ns) and absorbed |Q| per electron species [ns, ...).
-  // nullptr (diagnostics off) makes the kernels skip the atomics.
-  cudaParticleType* const diagHitChargeDevice =
-      doDiag ? planetDiagChargeDevice : nullptr;
-  cudaParticleType* const diagAbsorbedElecChargeDevice =
-      doDiag ? planetDiagChargeDevice + ns : nullptr;
-
-  // ======= Step 2: Reduce removed ion charge on the GPU =======
-  // ionChargeCycle is zero here: chargeCutoffKernel consumes and clears it.
-  for (int i = 0; i < ns; i++) {
-    if (col->getQOM(i) <= 0 || planetPclCount[i] == 0)
-      continue;
-    const int blockSize = DEFAULT_BLOCK_SIZE;
-    const int gridSz = getGridSize(planetPclCount[i], blockSize);
-    planetChargeReductionKernel<<<gridSz, blockSize,
-                                  blockSize * sizeof(cudaParticleType),
-                                  planetStream>>>(
-        planetArrayCUDAPtr[i], planetPclCount[i],
-        &planetBCStateDevice->ionChargeCycle,
-        diagHitChargeDevice ? diagHitChargeDevice + i : nullptr);
-  }
-  // No host sync is needed here: later kernels consume ionChargeCycle
-  // directly.
-
-  // ======= Step 3: Resize shared work buffers as needed =======
-  // Before the electrons are described to the kernels: the buffer behind
-  // sortedGlobalIdx can move here. Nothing grows when no electron hit.
-  // Round up to the next power of 2 for bitonic sort.
-  int nPad = 1;
-  while (nPad < totalElecPlanet)
-    nPad <<= 1;
-
-  if (nPad > planetBufCapacity) {
-    if (planetEnergyBuf)
-      cudaFree(planetEnergyBuf);
-    if (planetGlobalIdxBuf)
-      cudaFree(planetGlobalIdxBuf);
-    if (planetWarpChargeBuf)
-      cudaFree(planetWarpChargeBuf);
-    planetBufCapacity = nPad;
-    cudaErrChk(cudaMalloc(&planetEnergyBuf,
-                          planetBufCapacity * sizeof(cudaParticleType)));
-    cudaErrChk(
-        cudaMalloc(&planetGlobalIdxBuf, planetBufCapacity * sizeof(uint32_t)));
-    cudaErrChk(cudaMalloc(
-        &planetWarpChargeBuf,
-        planetWarpChargeCount(planetBufCapacity, planetElecSpeciesCount) *
-            sizeof(cudaParticleType)));
   }
 
-  // Expand the reflected-particle output buffer if needed.
-  if (totalElecPlanet > planetReflectedBufCapacity) {
-    if (planetReflectedBuf)
-      cudaFree(planetReflectedBuf);
-    planetReflectedBufCapacity = totalElecPlanet * 2;
-    cudaErrChk(cudaMalloc(&planetReflectedBuf, planetReflectedBufCapacity *
-                                                   sizeof(SpeciesParticle)));
-  }
+  chargeCutoffKernel<<<1, 1, 0, planetStream>>>(hits[0], hits[1],
+                                                planetBCStateDevice.devPtr(),
+                                                planetCutoffDevice.devPtr());
 
-  // The electrons that hit, merged over the electron species, as the kernels
-  // take them.
-  PlanetElectrons electrons;
-  electrons.planetArrs = planetArrayCUDAPtrDevice;
-  electrons.speciesOffsets = planetElecOffsetsDevice;
-  electrons.sortedGlobalIdx = planetGlobalIdxBuf;
-  electrons.nSpecies = planetElecSpeciesCount;
-  electrons.total = totalElecPlanet;
-
-  if (totalElecPlanet == 0) {
-    // No electron to balance against: carry the absorbed ion charge over.
-    chargeCutoffKernel<<<1, 1, 0, planetStream>>>(
-        electrons, planetEnergyBuf, planetWarpChargeBuf, planetBCStateDevice,
-        diagAbsorbedElecChargeDevice, planetCutoffDevice);
-    // No host sync on this path: the next cycle's planet extraction waits on
-    // this event before overwriting the planet buffers.
-    cudaErrChk(cudaEventRecord(planetDoneEvent, planetStream));
-    return;
-  }
-
-  // ======= Step 4: Compute per-electron energy and build species offsets
-  // =======
-  int offset = 0;
-  for (int e = 0; e < planetElecSpeciesCount; e++) {
-    int specIdx = planetElecSpeciesMap[e];
-    planetElecOffsets[e] = offset;
-    if (planetPclCount[specIdx] > 0) {
-      planetEnergyKernel<<<getGridSize(planetPclCount[specIdx],
-                                       DEFAULT_BLOCK_SIZE),
-                           DEFAULT_BLOCK_SIZE, 0, planetStream>>>(
-          planetArrayCUDAPtr[specIdx], planetPclCount[specIdx],
-          (cudaParticleType)col->getQOM(specIdx), (cudaParticleType)col->getC(),
-          planetEnergyBuf, planetGlobalIdxBuf, offset,
-          diagHitChargeDevice ? diagHitChargeDevice + specIdx : nullptr);
-    }
-    offset += planetPclCount[specIdx];
-  }
-
-  // Copy offsets to device for the cutoff and reflection kernels. The device
-  // pointer array planetArrayCUDAPtrDevice needs no refresh: a planet buffer
-  // that grows keeps its device object.
-  cudaErrChk(cudaMemcpyAsync(planetElecOffsetsDevice, planetElecOffsets,
-                             planetElecSpeciesCount * sizeof(int),
-                             cudaMemcpyHostToDevice, planetStream));
-
-  // ======= Step 5: Sort electron planet particles by descending energy =======
-  if (nPad > totalElecPlanet) {
-    bitonicPadKernel<<<getGridSize(nPad - totalElecPlanet, DEFAULT_BLOCK_SIZE),
-                       DEFAULT_BLOCK_SIZE, 0, planetStream>>>(
-        planetEnergyBuf, planetGlobalIdxBuf, totalElecPlanet, nPad);
-  }
-  // One thread per compare-and-swap pair.
-  for (int k = 2; k <= nPad; k <<= 1) {
-    for (int j = k >> 1; j > 0; j >>= 1) {
-      bitonicSortStepKernel<<<getGridSize(nPad / 2, DEFAULT_BLOCK_SIZE),
-                              DEFAULT_BLOCK_SIZE, 0, planetStream>>>(
-          planetEnergyBuf, planetGlobalIdxBuf, j, k, nPad);
-    }
-  }
-
-  // ======= Step 6: Find the energy cutoff that balances the absorbed charge
-  // =======
-  // All threads gather the charges into sums per warp of the sorted order;
-  // the single-thread cutoff kernel then steps over whole warps. It always
-  // writes planetCutoffDevice and updates the carried charge.
-  planetWarpChargeKernel<<<getGridSize(totalElecPlanet, DEFAULT_BLOCK_SIZE),
-                           DEFAULT_BLOCK_SIZE, 0, planetStream>>>(
-      electrons, planetWarpChargeBuf);
-  chargeCutoffKernel<<<1, 1, 0, planetStream>>>(
-      electrons, planetEnergyBuf, planetWarpChargeBuf, planetBCStateDevice,
-      diagAbsorbedElecChargeDevice, planetCutoffDevice);
-  // No host sync is needed here: the reflection kernel reads planetCutoffDevice
-  // directly.
-
-  // ======= Step 7: Reflect and compact surviving electrons =======
   // Diffuse by default (planetReflectionType = 1): Lambert (cosine-law)
   // direction on the outward hemisphere, speed kept; specular with 0.
   const moverParameter& planet = moverParams[0]; // the same for all species
@@ -2332,66 +2056,68 @@ void c_Solver::processPlanetParticles() {
   reflection.originY = planet.sphereOrigin[1];
   reflection.originZ = planet.sphereOrigin[2];
   reflection.radius = planet.sphereRadius;
+  reflection.minRadius = col->getPlanetReflectMinRadius();
   reflection.doSphere = planet.doSphere;
   reflection.diffuse = col->getPlanetReflectionType() == 1;
-  reflection.rngSeed = planetRngCycleCounter++;
+  for (int k = 0; k < 2; k++) {
+    PlanetSetBuffers& set = planetSets_[k];
+    if (hits[k].total == 0)
+      continue;
+    reflection.rngSeed = planetReflectionSeed(cycle, myrank, k);
+    // One thread per particle of the set; each checks the device-side cutoff.
+    planetReflectCompactKernel<<<getGridSize(hits[k].total, DEFAULT_BLOCK_SIZE),
+                                 DEFAULT_BLOCK_SIZE, 0, planetStream>>>(
+        hits[k], planetCutoffDevice.devPtr() + k, reflection,
+        set.reflected.devPtr());
+    set.survivorsDevice.copyToHostAsync(set.survivors.data(), planetStream);
+  }
+  // The counts are needed on the host, for the growth of the communication
+  // buffers and the copies below.
+  cudaErrChk(cudaStreamSynchronize(planetStream));
 
-  // Zero the per-species atomic survivor counters.
-  cudaErrChk(cudaMemsetAsync(planetSurvivorCountDevice, 0,
-                             planetElecSpeciesCount * sizeof(int),
-                             planetStream));
-
-  // Launch one thread per electron candidate; each checks the device-side
-  // cutoff.
-  planetReflectCompactKernel<<<getGridSize(totalElecPlanet, DEFAULT_BLOCK_SIZE),
-                               DEFAULT_BLOCK_SIZE, 0, planetStream>>>(
-      electrons, planetCutoffDevice, reflection, planetReflectedBuf,
-      planetSurvivorCountDevice);
-
-  // ======= Step 8: Copy survivor counts back to the host =======
-  cudaErrChk(cudaMemcpyAsync(planetSurvivorCount, planetSurvivorCountDevice,
-                             planetElecSpeciesCount * sizeof(int),
-                             cudaMemcpyDeviceToHost, planetStream));
-  cudaErrChk(
-      cudaStreamSynchronize(planetStream)); // Counts are needed on host for
-                                            // buffer growth and D2H copies.
-  if (doDiag) {
-    for (int e = 0; e < planetElecSpeciesCount; e++) {
-      const int specIdx = planetElecSpeciesMap[e];
-      planetDiagAbsorbedCount[specIdx] +=
-          planetPclCount[specIdx] - planetSurvivorCount[e];
+  // Exchange routes reflected particles to their owner and applies the
+  // domain boundary condition if their new position is outside the domain.
+  bool copied = false;
+  for (int k = 0; k < 2; ++k) {
+    const PlanetSetBuffers& set = planetSets_[k];
+    if (hits[k].total == 0)
+      continue;
+    for (size_t j = 0; j < set.species.size(); j++) {
+      const int s = set.species[j];
+      const int nRefl = set.survivors[j];
+      if (doDiag)
+        planetDiagAbsorbedCount[s] += planetPclCount[s] - nRefl;
+      if (nRefl == 0)
+        continue;
+      copied = true;
+      const int commOffset = particlesCommInj[s]->getCommNOP();
+      // Grow the communication buffer before appending reflected particles.
+      particlesCommInj[s]->prepareCommBufferForNOP(commOffset + nRefl);
+      // Copy the compact reflected AoS block into the next comm-buffer slot
+      // range.
+      cudaErrChk(cudaMemcpyAsync(particlesCommInj[s]->getCommPclsDataMut() +
+                                     commOffset,
+                                 set.reflected.devPtr() + set.ranges[j].offset,
+                                 nRefl * sizeof(SpeciesParticle),
+                                 cudaMemcpyDeviceToHost, planetStream));
     }
   }
 
-  // ======= Step 9: Copy reflected particles into the per-species comm buffers
-  // =======
-  // A reflected electron can lie outside the local subdomain (the planet can
-  // straddle ranks, and the electron is placed up to 2R from the centre): the
-  // exchange in MoverAwaitAndPclExchange() forwards it to its owner rank like
-  // any exiting particle. One placed beyond a domain face gets that face's
-  // particle boundary condition: exit (0) deletes it; mirror (1) mirrors its
-  // position and normal velocity; open inflow (2) mirrors its position and
-  // draws a thermal velocity into the domain; open outflow (3) leaves it
-  // outside, and the exchange then removes it as unrecoverable, with a
-  // warning.
-  for (int e = 0; e < planetElecSpeciesCount; e++) {
-    if (planetSurvivorCount[e] == 0)
-      continue;
-    int specIdx = planetElecSpeciesMap[e];
-    const int nRefl = planetSurvivorCount[e];
-    const int commOffset = particlesCommInj[specIdx]->getCommNOP();
-    // Grow the communication buffer before appending reflected particles.
-    particlesCommInj[specIdx]->prepareCommBufferForNOP(commOffset + nRefl);
-    // Copy the compact reflected AoS block into the next comm-buffer slot
-    // range.
-    cudaErrChk(cudaMemcpyAsync(
-        particlesCommInj[specIdx]->getCommPclsDataMut() + commOffset,
-        planetReflectedBuf + planetElecOffsets[e],
-        nRefl * sizeof(SpeciesParticle), cudaMemcpyDeviceToHost, planetStream));
-  }
-
   // Complete all reflected-particle D2H copies before MPI exchange starts.
-  cudaErrChk(cudaStreamSynchronize(planetStream));
+  if (copied)
+    cudaErrChk(cudaStreamSynchronize(planetStream));
+}
+
+/** Grow live particles and their departure flags together at a stream-safe
+ * point. */
+void c_Solver::reserveParticleCapacity(int species, uint32_t needed) {
+  auto& particles = *pclsArrayHostPtr[species];
+  if (needed * ParticleArrayConfig::RESIZE_THRESHOLD >=
+      particles.getCapacity()) {
+    const auto capacity = particles.expand(
+        needed * ParticleArrayConfig::RESIZE_FACTOR, streams[species]);
+    departures_[species].reserveDiscard(capacity);
+  }
 }
 
 /**
@@ -2412,7 +2138,7 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
     for (int i = 0; i < ns; i++) {
       const int x = awaitTask(exitingResults[i], // holes
                               "particle mover of species " + std::to_string(i));
-      const auto& appendCounters = moverCountersHostPtr[i].openBCAppendCounters;
+      const auto& appendCounters = openBCCountsHost_[i];
       if (appendCounters.rejected != 0) {
         openBCAppendRejected = true;
         const uint32_t postAppendNOP = pclsArrayHostPtr[i]->getNOP();
@@ -2446,7 +2172,7 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
 
   // ======= Planet processing on the dedicated planet stream =======
   if (doPlanet_)
-    processPlanetParticles();
+    processPlanetParticles(cycle);
 
   // ======= Phase 3B: sync, pre-expand SoA, update NOP, prepare sort =======
   // Pre-expand the SoA for stayed + injected + estimated MPI incoming, set
@@ -2473,23 +2199,12 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
       const uint32_t estimatedTotal =
           (uint32_t)stayedParticle[i] + injectedBCS[i] + estimatedMPI;
 
-      // Pre-expand SoA if needed (one allocation, before any kernel launch).
-      if ((estimatedTotal * ParticleArrayConfig::RESIZE_THRESHOLD) >=
-          pclsArrayHostPtr[i]->getSize()) {
-        pclsArrayHostPtr[i]->expand(
-            static_cast<uint32_t>(estimatedTotal *
-                                  ParticleArrayConfig::RESIZE_FACTOR),
-            streams[i]);
-        departureArrayHostPtr[i]->expand(pclsArrayHostPtr[i]->getSize(),
-                                         streams[i]);
-        cudaErrChk(cudaMemcpyAsync(
-            departureArrayCUDAPtr[i], departureArrayHostPtr[i],
-            sizeof(departureArrayType), cudaMemcpyDefault, streams[i]));
-      }
+      // Grow the SoA and its departure flags before launching injection.
+      reserveParticleCapacity(i, estimatedTotal);
 
       // Set host NOP to stayed + injected (injection count is known).
       // MPI particles will be appended on top in Phase 3G.
-      pclsArrayHostPtr[i]->setNOE(stayedParticle[i] + injectedBCS[i]);
+      pclsArrayHostPtr[i]->setNOP(stayedParticle[i] + injectedBCS[i]);
     }
 
     // ======= Launch GPU injection kernels (async on per-species stream)
@@ -2503,9 +2218,7 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
 
         // Sync host metadata to device (SoA pointers may have changed after
         // expand).
-        cudaErrChk(cudaMemcpyAsync(pclsArrayCUDAPtr[i], pclsArrayHostPtr[i],
-                                   sizeof(particleArrayCUDA), cudaMemcpyDefault,
-                                   streams[i]));
+        pclsArrayHostPtr[i]->copyToDeviceAsync(pclsArrayCUDAPtr[i], streams[i]);
 
         injectionKernel<<<getGridSize(injectedBCS[i], DEFAULT_BLOCK_SIZE),
                           DEFAULT_BLOCK_SIZE, 0, streams[i]>>>(
@@ -2518,7 +2231,7 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
   if (sortThisCycle_) {
     profiling::Range sortStart(profiling::Region::SortStart);
     for (int i = 0; i < ns; i++) {
-      cellSorters[i].prepareBuffers(pclsArrayHostPtr[i], streams[i]);
+      cellSorters[i].prepareBuffers(pclsArrayHostPtr[i]);
     }
 
     // ======= Phase 3C: enqueue sort stages 1-3 for all species =======
@@ -2568,10 +2281,6 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
             cycle, i, cellSorters[i], *pclsArrayHostPtr[i], gridCUDA,
             streams[i], vct->getParticleComm());
 #endif
-      // Re-sync the device-side metadata after the host-side pointer swap.
-      cudaErrChk(cudaMemcpyAsync(pclsArrayCUDAPtr[i], pclsArrayHostPtr[i],
-                                 sizeof(particleArrayCUDA), cudaMemcpyDefault,
-                                 streams[i]));
     }
   }
 
@@ -2600,29 +2309,14 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
 
     // Expand SoA arrays if needed.
     // Safe point: Phase 3F guarantees no kernels are using these buffers.
-    if ((newPclNum * ParticleArrayConfig::RESIZE_THRESHOLD) >=
-        pclsArrayHostPtr[i]->getSize()) {
-      pclsArrayHostPtr[i]->expand(
-          newPclNum * ParticleArrayConfig::RESIZE_FACTOR, streams[i]);
-      departureArrayHostPtr[i]->expand(pclsArrayHostPtr[i]->getSize(),
-                                       streams[i]);
-      cudaErrChk(cudaMemcpyAsync(
-          departureArrayCUDAPtr[i], departureArrayHostPtr[i],
-          sizeof(departureArrayType), cudaMemcpyDefault, streams[i]));
-    }
+    reserveParticleCapacity(i, newPclNum);
 
     // Copy incoming AoS particles to the device staging buffer.
     const int incomingCount = particlesCommInj[i]->getCommNOP();
     if (incomingCount > 0) {
-      if (static_cast<uint32_t>(incomingCount) >
-          incomingStagingHostPtr[i]->getSize()) {
-        incomingStagingHostPtr[i]->expand(
-            incomingCount * ParticleArrayConfig::RESIZE_FACTOR, streams[i]);
-        cudaErrChk(cudaMemcpyAsync(
-            incomingStagingCUDAPtr[i], incomingStagingHostPtr[i],
-            sizeof(arrayCUDA<SpeciesParticle>), cudaMemcpyDefault, streams[i]));
-      }
-      cudaErrChk(cudaMemcpyAsync(incomingStagingHostPtr[i]->getArray(),
+      exchangeRecords_[i].reserveDiscard(incomingCount,
+                                         ParticleArrayConfig::RESIZE_FACTOR);
+      cudaErrChk(cudaMemcpyAsync(exchangeRecords_[i].devPtr(),
                                  particlesCommInj[i]->getCommPclsData(),
                                  incomingCount * sizeof(SpeciesParticle),
                                  cudaMemcpyDefault, streams[i]));
@@ -2630,17 +2324,15 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
 
     // Update NOP to the new total and copy the host metadata back to the
     // device.
-    pclsArrayHostPtr[i]->setNOE(newPclNum);
-    cudaErrChk(cudaMemcpyAsync(pclsArrayCUDAPtr[i], pclsArrayHostPtr[i],
-                               sizeof(particleArrayCUDA), cudaMemcpyDefault,
-                               streams[i]));
+    pclsArrayHostPtr[i]->setNOP(newPclNum);
+    pclsArrayHostPtr[i]->copyToDeviceAsync(pclsArrayCUDAPtr[i], streams[i]);
 
     // Scatter the incoming AoS particles into the SoA tail after
     // stayed+injected.
     if (incomingCount > 0)
       scatterAoSToSoAKernel<<<getGridSize(incomingCount, DEFAULT_BLOCK_SIZE),
                               DEFAULT_BLOCK_SIZE, 0, streams[i]>>>(
-          incomingStagingHostPtr[i]->getArray(), pclsArrayCUDAPtr[i],
+          exchangeRecords_[i].devPtr(), *pclsArrayHostPtr[i],
           (uint32_t)sortedCount, (uint32_t)incomingCount,
           particlesHost[i]->getParticleIDGenerator());
 
@@ -2704,16 +2396,8 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
     }
 
     // Reset hashed sums and departure flags for the next cycle.
-    for (int j = 0; j < departureArrayElementType::HASHED_SUM_NUM; j++)
-      hashedSumArrayHostPtr[i][j].resetBucket();
-    cudaErrChk(cudaMemcpyAsync(
-        hashedSumArrayCUDAPtr[i], hashedSumArrayHostPtr[i],
-        (departureArrayElementType::HASHED_SUM_NUM) * sizeof(hashedSum),
-        cudaMemcpyDefault, streams[i]));
-    cudaErrChk(cudaMemsetAsync(departureArrayHostPtr[i]->getArray(), 0,
-                               departureArrayHostPtr[i]->getSize() *
-                                   sizeof(departureArrayElementType),
-                               streams[i]));
+    departureCounts_[i].setZero(streams[i]);
+    departures_[i].setZero(streams[i]);
   }
 
   // the rest: the moment scatter of every species
@@ -2824,8 +2508,6 @@ void c_Solver::MomentsAwait(int cycle) {
     EMf->gpuNeutralizeOutflowLayer();
     EMf->gpuCopyOutflowLayerMoments();
     EMf->gpuSumOverSpecies();
-    if (col->getOutputConfig().needsJTotComputation())
-      EMf->gpuSumOverSpeciesJ();
     EMf->gpuInterpDensitiesN2C();
   }
 
@@ -2868,6 +2550,17 @@ void c_Solver::writeParticleNum(int cycle) {
 #endif
 }
 
+#if IPIC3D_COMPILE_DISK_OUTPUT
+void c_Solver::copyOutputFields(const FieldOutputArrays& fields) {
+  // The species moments still belong to this output cycle. The exchange
+  // scatters the next moments after WriteOutput returns.
+  if (fields.J && col->getOutputConfig().needsJTotComputation())
+    EMf->gpuSumOverSpeciesJ();
+  ioManager->beforeFieldCopy();
+  EMf->gpuSolverSyncD2H(fields, EMf->gpuSolverStream());
+}
+#endif
+
 /**
  * @brief Write restart, field, particle, and test-particle outputs for one
  * cycle.
@@ -2905,13 +2598,8 @@ void c_Solver::WriteOutput(int cycle) {
     // (the bulk energy)
     if (col->diagnostics_due(cycle))
       fields.E = fields.cellB = fields.speciesRho = fields.speciesJ = true;
-    if (fields.any()) {
-      // the deferred outputs still writing from the host arrays first
-      ioManager->beforeFieldCopy();
-      // gpuSolverSyncD2H internally synchronises the solver stream after
-      // issuing all D2H copies, so no separate cudaStreamSynchronize is needed.
-      EMf->gpuSolverSyncD2H(fields, EMf->gpuSolverStream());
-    }
+    if (fields.any())
+      copyOutputFields(fields);
   }
 
 #ifdef USE_CATALYST
@@ -2924,10 +2612,11 @@ void c_Solver::WriteOutput(int cycle) {
   }
 #endif
 
+  double planetCharge;
   {
     profiling::Range diagnostics(profiling::Region::Diagnostics);
     WriteConserved(cycle);
-    WritePlanetDiagnostics(cycle);
+    planetCharge = WritePlanetDiagnostics(cycle, restartOutputDue);
   }
 
   // ======= Restart checkpoint =======
@@ -2948,7 +2637,7 @@ void c_Solver::WriteOutput(int cycle) {
         probes->flush();
     // SoA data is already in host vectors after outputCopyAsync — no conversion
     // needed
-    ioManager->writeRestart(cycle);
+    ioManager->writeRestart(cycle, planetCharge);
   }
 
   if (!Parameters::get_doWriteOutput())
@@ -3219,13 +2908,15 @@ void c_Solver::countSampledParticlesAsync(int s) {
   if (maxPerCell > 0) {
     CellSorter& sorter = cellSorters[s];
     launchCapCount(sorter.getCellCounts(), sorter.getNumCells(), maxPerCell,
-                   sorter.buffers.cell_offsets, sorter.buffers.block_sums,
+                   sorter.buffers.cell_offsets.devPtr(),
+                   sorter.buffers.block_sums.devPtr(),
                    particleSampleCountCUDAPtr + s, streams[s]);
   } else {
-    GrowingDeviceArray<int>& blockSums = particleFractionBlockSums[s];
-    blockSums.reserve((nop + kSelectScanBlock - 1) / kSelectScanBlock);
+    auto& blockSums = particleFractionBlockSums[s];
+    blockSums.reserveDiscard((nop + kSelectScanBlock - 1) / kSelectScanBlock,
+                             SCRATCH_GROWTH_FACTOR);
     launchFractionCount(selectKeys(pcls, s), nop, selectLimit(fraction),
-                        blockSums.ptr, particleSampleCountCUDAPtr + s,
+                        blockSums.devPtr(), particleSampleCountCUDAPtr + s,
                         streams[s]);
   }
   cudaErrChk(cudaMemcpyAsync(particleSampleCountHostPtr + s,
@@ -3251,8 +2942,8 @@ void c_Solver::copySampledParticlesAsync(
     if (col->particleOutputMaxPerCell(s) == 0)
       largestFraction = std::max(largestFraction, n);
   }
-  particleFractionIdx.reserve(largestFraction);
-  particleFractionStage.reserve(largestFraction);
+  particleFractionIdx.reserveDiscard(largestFraction, SCRATCH_GROWTH_FACTOR);
+  particleFractionStage.reserveDiscard(largestFraction, SCRATCH_GROWTH_FACTOR);
 
   // per species the indices of the particles written (with a cap also
   // their charges), then their arrays through a device stage; the species
@@ -3268,20 +2959,23 @@ void c_Solver::copySampledParticlesAsync(
     const int maxPerCell = col->particleOutputMaxPerCell(s);
     CellSorter& sorter = cellSorters[s];
     // the cap: the sort's free buffers (scratch: the capacity of a SoA field)
-    std::uint32_t* const idx = maxPerCell > 0 ? sorter.buffers.sorted_indices
-                                              : particleFractionIdx.ptr;
-    void* const stage =
-        maxPerCell > 0 ? sorter.scratch.ptr : (void*)particleFractionStage.ptr;
+    std::uint32_t* const idx = maxPerCell > 0
+                                   ? sorter.buffers.sorted_indices.devPtr()
+                                   : particleFractionIdx.devPtr();
+    void* const stage = maxPerCell > 0 ? sorter.scratch.devPtr()
+                                       : (void*)particleFractionStage.devPtr();
     cudaPclType_Q* const qStage =
         arrays.charge ? static_cast<cudaPclType_Q*>(stage) : nullptr;
     if (maxPerCell > 0) { // the charges of each cell
       launchCapSelect(sorter.getCellCounts(), sorter.getCellStartOffsets(),
-                      sorter.buffers.cell_offsets, sorter.getNumCells(),
-                      maxPerCell, keys, pcls.getQ(), idx, qStage, outputStream);
+                      sorter.buffers.cell_offsets.devPtr(),
+                      sorter.getNumCells(), maxPerCell, keys, pcls.getQ(), idx,
+                      qStage, outputStream);
     } else { // the fraction: charges q / f
       const double fraction = col->particleOutputFraction(s);
       launchFractionSelect(keys, pcls.getNOP(), selectLimit(fraction),
-                           particleFractionBlockSums[s].ptr, idx, outputStream);
+                           particleFractionBlockSums[s].devPtr(), idx,
+                           outputStream);
       if (qStage)
         launchGatherScaled(qStage, pcls.getQ(), idx, n, 1.0 / fraction,
                            outputStream);
@@ -3423,92 +3117,66 @@ void c_Solver::WriteConserved(int cycle) {
 #endif
 }
 
-/**
- * @brief Append planet boundary-condition diagnostics to PlanetBC.txt.
- *
- * The planet kernels accumulate the diagnostics on the device as they run, so
- * the per-cycle cost is a few extra atomics. Everything else is paid here,
- * once every planetDiagCycle cycles: one small D2H copy, two MPI reductions
- * and one line written by rank 0. This runs from WriteOutput(), while the
- * mover kernels of the cycle are in flight; the device accumulators are
- * cumulative and differenced on the host, so no kernel (memset) has to queue
- * behind the mover. A row written at cycle N covers the planet hits processed
- * since the previous row, up to cycle N-1. At the end of the run Finalize()
- * writes the hits not yet reported in one more row, labelled with the resume
- * cycle (last cycle + 1) like the final restart checkpoint.
- *
- * Columns, per species s (charges are |q| sums in code units, as Q[s] in
- * ConservedQuantities.txt):
- *  - Nhit[s], Qhit[s]: macroparticles / charge that entered the planet;
- *  - Nabs[s], Qabs[s]: absorbed by the surface (all ions; electrons above the
- *    energy cutoff); the difference was reflected.
- * Global columns:
- *  - Qres_sum/max/min: charge carried to the next cycle, summed over ranks and
- *    its extremes over ranks (> 0: ion charge not yet neutralised);
- *  - Ecut_mean: mean per-electron energy separating absorbed from reflected
- *    electrons, an estimate of the surface potential barrier (nan if none);
- *  - RankCycles: rank-cycles in which something hit the planet;
- *  - ElecLimited: rank-cycles in which every electron that hit was absorbed
- *    and positive charge was still left.
- * @param cycle Simulation cycle being written.
- * @param endOfRun Write regardless of the cadence (end of the run).
- */
-void c_Solver::WritePlanetDiagnostics(int cycle, bool endOfRun) {
+/** Reduce one reporting interval into PlanetBC.txt. The stream orders the
+ *  snapshots and resets before the next cycle's hits. The surface balance
+ *  carries forward. A row labelled N covers hits through cycle N - 1,
+ *  including the final partial interval. Column definitions are in
+ *  Documentation/boundary-conditions.md. */
+double c_Solver::WritePlanetDiagnostics(int cycle, bool closeInterval) {
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  // planetDiagCyclesAccumulated is identical on all ranks, so every rank takes
-  // the same branch before the collective calls below.
-  if (planetDiagCycle <= 0 || planetDiagCyclesAccumulated == 0 ||
-      (!endOfRun && cycle % planetDiagCycle != 0))
-    return;
+  if (!doPlanet_)
+    return 0.0;
+  const bool writeRow = planetDiagCycle > 0 &&
+                        planetDiagCyclesAccumulated > 0 &&
+                        (closeInterval || cycle % planetDiagCycle == 0);
+  if (!writeRow && !closeInterval)
+    return 0.0;
 
-  // ======= Snapshot the cumulative device accumulators =======
-  const int nCharge = ns + planetElecSpeciesCount;
-  cudaErrChk(cudaMemcpyAsync(planetDiagChargeHost, planetDiagChargeDevice,
-                             nCharge * sizeof(cudaParticleType),
-                             cudaMemcpyDeviceToHost, planetStream));
-  cudaErrChk(cudaMemcpyAsync(planetBCStateHost, planetBCStateDevice,
-                             sizeof(PlanetBCState), cudaMemcpyDeviceToHost,
-                             planetStream));
-  cudaErrChk(cudaStreamSynchronize(planetStream));
-
-  // Window values = current snapshot - previous snapshot.
-  std::vector<double> charge(nCharge);
-  for (int k = 0; k < nCharge; k++) {
-    charge[k] = planetDiagChargeHost[k] - planetDiagChargePrev[k];
-    planetDiagChargePrev[k] = planetDiagChargeHost[k];
+  PlanetBCState& cur = planetBCStateHost.front();
+  if (writeRow) {
+    planetDiagChargeDevice.copyToHostAsync(planetDiagChargeHost.data(),
+                                           planetStream);
+    planetDiagChargeDevice.setZero(planetStream);
+    planetBCStateDevice.copyToHostAsync(&cur, planetStream);
+  } else {
+    cudaErrChk(cudaMemcpyAsync(&cur.residualCharge,
+                               &planetBCStateDevice.devPtr()->residualCharge,
+                               sizeof(cur.residualCharge), cudaMemcpyDeviceToHost,
+                               planetStream));
   }
-  const PlanetBCState& cur = *planetBCStateHost;
-  const double cutoffEnergySum =
-      cur.cutoffEnergySum - planetBCStatePrev.cutoffEnergySum;
-  // Unsigned differences stay correct across a counter wrap-around.
-  const uint32_t cutoffSamples =
-      cur.cutoffSamples - planetBCStatePrev.cutoffSamples;
-  const uint32_t electronLimitedCycles =
-      cur.electronLimitedCycles - planetBCStatePrev.electronLimitedCycles;
-  planetBCStatePrev = cur;
+  cudaErrChk(cudaStreamSynchronize(planetStream));
+  if (!writeRow)
+    return cur.residualCharge;
+  cudaErrChk(cudaMemsetAsync(&planetBCStateDevice.devPtr()->interval, 0,
+                             sizeof(PlanetIntervalStats), planetStream));
 
   // ======= Pack the local values and reduce them over ranks =======
   // Layout: [Nhit(ns) | Nabs(ns) | Qhit(ns) | Qabs(ns) | Qres, EcutSum,
-  //          EcutSamples, RankCycles, ElecLimited]
-  const int nTail = 5;
-  std::vector<double> local(4 * ns + nTail, 0.0);
-  std::vector<double> global(4 * ns + nTail, 0.0);
+  //          EcutSamples, IonEcutSum, IonEcutSamples, RankCycles,
+  //          ElecLimited, IonsOnly]
+  std::vector<double> local;
+  local.reserve(4 * size_t(ns) + 8);
+  local.resize(4 * size_t(ns));
   for (int is = 0; is < ns; is++) {
     local[is] = planetDiagHitCount[is];
     local[ns + is] = planetDiagAbsorbedCount[is];
-    local[2 * ns + is] = charge[is];
-    if (col->getQOM(is) > 0) // ions are always absorbed
-      local[3 * ns + is] = charge[is];
   }
-  for (int e = 0; e < planetElecSpeciesCount; e++)
-    local[3 * ns + planetElecSpeciesMap[e]] = charge[ns + e];
+  // The charges of each set: hit, then absorbed, per species of the set.
+  size_t offset = 0;
+  for (const PlanetSetBuffers& set : planetSets_)
+    for (int group = 0; group < 2; ++group)
+      for (int species : set.species)
+        local[(2 + group) * ns + species] = planetDiagChargeHost[offset++];
+
   const double residual = cur.residualCharge;
-  double* tail = local.data() + 4 * ns;
-  tail[0] = residual;
-  tail[1] = cutoffEnergySum;
-  tail[2] = cutoffSamples;
-  tail[3] = planetDiagRankCycles;
-  tail[4] = electronLimitedCycles;
+  const PlanetIntervalStats& interval = cur.interval;
+  local.insert(local.end(),
+               {residual, interval.cutoffEnergySum[0],
+                double(interval.cutoffSamples[0]), interval.cutoffEnergySum[1],
+                double(interval.cutoffSamples[1]), planetDiagRankCycles,
+                double(interval.electronLimitedCycles),
+                double(interval.ionsOnlyCycles)});
+  std::vector<double> global(local.size(), 0.0);
   double residualExtremes[2] = {residual, -residual};
   double globalExtremes[2] = {residual, -residual};
 #ifndef NO_MPI
@@ -3531,24 +3199,36 @@ void c_Solver::WritePlanetDiagnostics(int cycle, bool endOfRun) {
   if (myrank == 0) {
     const int cw = 16; // column width
     const double* gtail = global.data() + 4 * ns;
-    const double cutoffMean = gtail[2] > 0
-                                  ? gtail[1] / gtail[2]
-                                  : std::numeric_limits<double>::quiet_NaN();
+    auto mean = [](double sum, double samples) {
+      return samples > 0 ? sum / samples
+                         : std::numeric_limits<double>::quiet_NaN();
+    };
     ofstream my_file(planetDiagFile.c_str(), fstream::app);
-    my_file << std::left << std::setw(8) << cycle << std::setw(10) << nCycles;
+    my_file << std::left << std::setw(7) << cycle << ' ' << std::setw(9)
+            << nCycles;
+    auto column = [&](auto value) {
+      my_file << ' ' << std::setw(cw - 1) << value;
+    };
     for (int k = 0; k < 2 * ns; k++) // counts
-      my_file << std::setw(cw) << static_cast<long long>(global[k]);
+      column(static_cast<long long>(global[k]));
     my_file << std::scientific << std::setprecision(6);
     for (int k = 2 * ns; k < 4 * ns; k++) // charges
-      my_file << std::setw(cw) << global[k];
-    my_file << std::setw(cw) << gtail[0] << std::setw(cw) << globalExtremes[0]
-            << std::setw(cw) << -globalExtremes[1] << std::setw(cw)
-            << cutoffMean << std::setw(cw) << static_cast<long long>(gtail[3])
-            << std::setw(cw) << static_cast<long long>(gtail[4]) << endl;
+      column(global[k]);
+    for (double value : {gtail[0], globalExtremes[0], -globalExtremes[1],
+                         mean(gtail[1], gtail[2]), mean(gtail[3], gtail[4])})
+      column(value);
+    for (int k = 5; k < 8; ++k)
+      column(static_cast<long long>(gtail[k]));
+    my_file << '\n';
+    my_file.close();
+    if (!my_file)
+      throw std::runtime_error("Cannot append planet diagnostics to " + planetDiagFile);
   }
+  return residual;
 #else
   (void)cycle;
-  (void)endOfRun;
+  (void)closeInterval;
+  return 0.0;
 #endif
 }
 
@@ -3591,11 +3271,16 @@ void c_Solver::Finalize() {
 #if IPIC3D_COMPILE_DISK_OUTPUT
   pclNumCSV.close();
 
-  // Planet hits processed since the last PlanetBC.txt row, the last cycle's
-  // included, labelled with the resume cycle like the final checkpoint.
-  {
+  const int resumeCycle = col->getNcycles() + first_cycle;
+  const bool finalCheckpoint =
+      ioManager &&
+      ioManager->getRestartBackend() != IOManager::RestartBackend::NONE &&
+      col->getCallFinalize() && Parameters::get_doWriteOutput() &&
+      col->getRestartOutputCycle() > 0;
+  double planetCharge = 0.0;
+  if (finalCheckpoint || planetDiagCyclesAccumulated > 0) {
     profiling::Range diagnostics(profiling::Region::Diagnostics);
-    WritePlanetDiagnostics(col->getNcycles() + first_cycle, true);
+    planetCharge = WritePlanetDiagnostics(resumeCycle, true);
   }
 
   // The last samples of the probes, in their files before the last
@@ -3606,20 +3291,15 @@ void c_Solver::Finalize() {
       probes.reset();
     }
 
-  if (ioManager &&
-      ioManager->getRestartBackend() != IOManager::RestartBackend::NONE &&
-      col->getCallFinalize() && Parameters::get_doWriteOutput() &&
-      col->getRestartOutputCycle() > 0) {
-    // Sync EM fields from device to host before final restart write
-    ioManager->beforeFieldCopy();
-    EMf->gpuSolverSyncD2H(FieldOutputArrays::all(), EMf->gpuSolverStream());
+  if (finalCheckpoint) {
+    copyOutputFields(FieldOutputArrays::all());
 
     outputCopyAsync(LastCycle() - 1, true);
     awaitOutputCopy();
     // Final restart data is written after the last loop iteration has
     // completed, so the resume label is the next loop cycle.
     prepareActiveRestartParticleCellMetadata();
-    ioManager->writeRestart(col->getNcycles() + first_cycle);
+    ioManager->writeRestart(resumeCycle, planetCharge);
   }
 
   if (ioManager) {
@@ -3658,12 +3338,10 @@ void c_Solver::sortSpeciesByCell(int species) {
   particleArrayCUDA* pcls = pclsArrayHostPtr[species];
   CellSorter& sorter = cellSorters[species];
   if (!sorter.initialized)
-    sorter.init(gridCUDA, pcls->getCapacity(), streams[species]);
+    sorter.init(gridCUDA, pcls->getCapacity());
   sorter.sort(pcls, gridCUDA, pcls->getNOP(), streams[species]);
   // the sort swapped the SoA pointers on the host
-  cudaErrChk(cudaMemcpyAsync(pclsArrayCUDAPtr[species], pcls,
-                             sizeof(particleArrayCUDA), cudaMemcpyDefault,
-                             streams[species]));
+  pcls->copyToDeviceAsync(pclsArrayCUDAPtr[species], streams[species]);
 }
 
 /**

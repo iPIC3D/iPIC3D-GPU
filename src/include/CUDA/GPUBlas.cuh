@@ -26,8 +26,8 @@
 // =========================================================================
 
 /** d[i] = val  for i=0..n-1.  Uses cudaMemset for val==0. */
-void gpuEqValue(cudaSolverType* d, cudaSolverType val, size_t n,
-                cudaStream_t stream = 0);
+template <class T>
+void gpuEqValue(T* d, T val, size_t n, cudaStream_t stream = 0);
 
 /** d[i] *= alfa */
 void gpuScale(cudaSolverType* d, cudaSolverType alfa, size_t n,

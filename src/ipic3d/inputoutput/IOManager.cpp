@@ -545,7 +545,7 @@ void IOManager::writeTestParticles(int cycle) {
 
 // ======= Restart output =======
 
-void IOManager::writeRestart(int cycle) {
+void IOManager::writeRestart(int cycle, double planetCarriedCharge) {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
     return;
   profiling::Range range(profiling::Region::WriteRestart);
@@ -570,8 +570,8 @@ void IOManager::writeRestart(int cycle) {
 
   case RestartBackend::ADIOS2:
 #ifdef USE_ADIOS2
-    write = [this, cycle, dir = target.dataDir] {
-      adiosManager_->writeRestartOutput(cycle, dir);
+    write = [this, cycle, dir = target.dataDir, planetCarriedCharge] {
+      adiosManager_->writeRestartOutput(cycle, dir, planetCarriedCharge);
     };
 #endif
     break;
@@ -579,8 +579,8 @@ void IOManager::writeRestart(int cycle) {
   case RestartBackend::SHDF5:
 #ifndef NO_HDF5
     if (outputWrapperFPP_)
-      write = [this, cycle, dir = target.dataDir] {
-        outputWrapperFPP_->append_restart(cycle, dir);
+      write = [this, cycle, dir = target.dataDir, planetCarriedCharge] {
+        outputWrapperFPP_->append_restart(cycle, dir, planetCarriedCharge);
       };
 #endif
     break;
@@ -727,9 +727,18 @@ bool IOManager::needsParticleSync(int cycle) const {
 FieldOutputArrays IOManager::hostFields(int cycle) const {
   if (needsRestartParticleSync(cycle))
     return FieldOutputArrays::all();
-  if (needsFieldOutput(cycle))
-    return fieldOutputArraysOf(col_->getOutputConfig());
-  return {};
+  if (!needsFieldOutput(cycle))
+    return {};
+  const OutputTagConfig& cfg = col_->getOutputConfig();
+  auto arrays = fieldOutputArraysOf(cfg);
+  if (cfg.writeJTot) {
+    // Parallel HDF5 builds the total from the host species arrays. The serial
+    // HDF5 and VTK writers consume the total already computed on the GPU.
+    const bool sumOnHost = fieldBackend_ == FieldBackend::PARALLEL_HDF5;
+    arrays.J = !sumOnHost;
+    arrays.speciesJ = sumOnHost || !cfg.JSpecies.empty();
+  }
+  return arrays;
 }
 
 std::vector<ParticleOutputArrays> IOManager::hostParticles(int cycle) const {

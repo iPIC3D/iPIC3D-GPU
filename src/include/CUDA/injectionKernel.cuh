@@ -81,7 +81,7 @@ static_assert(std::is_trivially_copyable_v<injectionParameter>,
  * @param soaWriteOffset First SoA index to write (= stayedParticle[i])
  * @param rngSeed        Per-cycle seed for Philox RNG
  */
-__global__ void injectionKernel(particleArrayCUDA* pclsArray,
+__global__ void injectionKernel(ParticleSoADevice* pclsArray,
                                 const KERNEL_CONSTANT injectionParameter param,
                                 uint32_t soaWriteOffset,
                                 unsigned long long rngSeed);

@@ -107,6 +107,12 @@ public:
                             vector_double& z, vector_cudaPclType_ID& id,
                             bool trackParticleID, const std::string& restartDir,
                             int last_cycle);
+
+  /** Restore the carried planet charge, weighting each source rank by the
+   *  fraction of its active cells assigned to this rank. Older source files
+   *  contribute zero. Rank zero warns once if any value is missing. */
+  static double readPlanetCharge(const VCtopology3D* vct,
+                                 const std::string& restartDir, int last_cycle);
 };
 
 #endif // RESTART_READER_H

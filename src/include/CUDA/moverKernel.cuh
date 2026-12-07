@@ -22,7 +22,7 @@ struct OpenBCAppendCounters {
  *  (moverParameter::counters). */
 struct MoverCounters {
   /** The particles that reached a reflecting wall in this cycle: the first
-   *  wallList->getSize() wait in moverParameter::wallList for the wall pass,
+   *  wallCapacity wait in moverParameter::wallList for the wall pass,
    *  the mover kernel pushed the others itself.  The host zeroes it after the
    *  wall pass. */
   uint32_t wallCount = 0;
@@ -38,14 +38,15 @@ class moverParameter {
 
 public:
   // device buffers
-  particleArrayCUDA* pclsArray = nullptr;       // main device particle array
-  departureArrayType* departureArray = nullptr; // device departure flags
+  ParticleSoADevice* pclsArray = nullptr; // main device particle array
+  departureArrayElementType* departureArray = nullptr; // device departure flags
   hashedSum* hashedSumArray = nullptr; // departure-direction hashed sums
   MoverCounters* counters = nullptr;   // what the kernels write
   // The indices of the particles a mover kernel left to its wall pass (see
   // MoverCounters::wallCount), held in the filler buffer of the compaction,
   // which is idle during the mover
-  fillerBuffer* wallList = nullptr;
+  int* wallList = nullptr;
+  uint32_t wallCapacity = 0;
 
   // species constants
   cudaParticleType dt;
@@ -74,6 +75,17 @@ public:
   cudaCommonType sphereOrigin[3] = {};
   cudaCommonType sphereRadius = 0;
 
+  /** The surface itself is outside the absorbing region. */
+  __host__ __device__ bool insidePlanet(cudaCommonType x, cudaCommonType y,
+                                         cudaCommonType z) const {
+    if (doSphere == 0)
+      return false;
+    const auto dx = x - sphereOrigin[0];
+    const auto dy = doSphere == 1 ? y - sphereOrigin[1] : 0.0;
+    const auto dz = z - sphereOrigin[2];
+    return dx * dx + dy * dy + dz * dz < sphereRadius * sphereRadius;
+  }
+
   // Per-face EXIT BC flags (boundary ranks only): if true, particles exiting
   // this face are deleted on the GPU (dest=DELETE) instead of being sent via
   // MPI
@@ -89,18 +101,16 @@ public:
   /**
    * @brief The parameters of species pclHost on its device buffers, with its
    * scalar constants and boundary flags; countersCUDAPtr must hold zeros.
-   * The caller sets reflectTol and the planet (doSphere, sphereOrigin,
+   * The caller binds the current departure and wall buffers before each
+   * launch and sets reflectTol and the planet (doSphere, sphereOrigin,
    * sphereRadius).
    */
   __host__ moverParameter(const ParticleSoAHost* pclHost,
-                          particleArrayCUDA* pclsArrayCUDAPtr,
-                          departureArrayType* departureArrayCUDAPtr,
+                          ParticleSoADevice* pclsArrayCUDAPtr,
                           hashedSum* hashedSumArrayCUDAPtr,
-                          fillerBuffer* wallListCUDAPtr,
                           MoverCounters* countersCUDAPtr)
-      : pclsArray(pclsArrayCUDAPtr), departureArray(departureArrayCUDAPtr),
-        hashedSumArray(hashedSumArrayCUDAPtr), counters(countersCUDAPtr),
-        wallList(wallListCUDAPtr), dt(pclHost->timeStep_),
+      : pclsArray(pclsArrayCUDAPtr), hashedSumArray(hashedSumArrayCUDAPtr),
+        counters(countersCUDAPtr), dt(pclHost->timeStep_),
         qom(pclHost->chargeOverMass_), c(pclHost->speedOfLight_),
         invc(1.0 / pclHost->speedOfLight_),
         NiterMover(pclHost->numMoverIterations_) {

@@ -12,6 +12,10 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/../unitTestLaunch.cmake)
 add_executable(solverRunsTest ${CMAKE_CURRENT_SOURCE_DIR}/solverRunsTest.cpp)
 target_include_directories(
   solverRunsTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../probes_host)
+if(USE_HDF5)
+  target_compile_definitions(solverRunsTest PRIVATE TEST_SHDF5)
+  target_link_libraries(solverRunsTest PRIVATE ${HDF5_C_HL_TARGET} ${HDF5_C_TARGET} MPI::MPI_CXX)
+endif()
 add_dependencies(solverRunsTest iPIC3D)
 
 enable_testing()

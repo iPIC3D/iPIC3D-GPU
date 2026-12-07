@@ -132,19 +132,27 @@ The B treatment of an open face runs only on the ranks on that face with at leas
 | `Planet_radius` | `5.0` | Planet radius R |
 | `x_center_planet`, `y_center_planet`, `z_center_planet` | `5.0` | Planet centre; `Dipole2D` ignores `y_center_planet`, except in the [exosphere source](particles.md#exosphere-ionisation), whose distance is three-dimensional |
 | `planetReflectionType` | `1` | `1`: diffuse reflection; `0`: specular. Any other value stops the run at startup |
+| `PlanetReflectMinRadius` | `1.05` | m: a reflected particle is placed at least m R from the centre (below). At least 1 |
 | `PlanetDiagnosticsCycle` | `DiagnosticsOutputCycle` | Interval of `PlanetBC.txt`; `<= 0` disables it |
 
 The dipole field has its own keys, see [Simulation cases](cases.md#case-specific-keys).
 
-Particles that enter the planet are processed on the GPU every cycle, on each rank:
+Each rank balances absorption locally. Within each charge sign, it ranks hits across species by relativistic kinetic energy per unit species charge magnitude, `K/|q_s| = (γ − 1)c² / |qom|`. The Lorentz factor uses all three velocity components. Macroparticle weight enters the charge balance only.
 
-- **Ions** are all absorbed.
-- **Electrons** of all species are ranked together by the relativistic kinetic energy of one physical electron and absorbed from the most energetic down, until the absorbed charge best matches the charge to neutralise: the ions absorbed in this cycle plus the imbalance carried from earlier cycles. The remainder, at most half an electron macroparticle unless too few electrons hit, carries to the next cycle. It is not in the checkpoints, so a restart starts it from zero.
-- **Other electrons** are reflected about the outward normal at the point where the push left them (radial; in 2D, the in-plane normal of the cylinder):
-  - An electron that ended at depth d is put on the same ray at R + d, but at least at 1.05 R (in 2D, y is kept). On the first cycle of a run, the electrons loaded inside the planet are processed, and those not absorbed are placed at up to 2R.
-  - A specular reflection reverses only an inward normal velocity. A diffuse one keeps the speed and draws the direction by the Lambert cosine law. Either way the electron leaves with v·n ≥ 0.
-  - It may land on another rank, which the particle exchange handles. One placed beyond a domain face is handled by the particle exchange too: removed on an exit face (`0`), mirrored on a reflecting face (`1`), mirrored with a new inward thermal velocity on an open inflow face (`2`), and removed with a warning on an open outflow face (`3`).
+- **Absorption.** Take electrons in descending order of this ratio while each one brings the absorbed electron charge closer to the incident ion charge plus the carried balance. A tie reflects the marginal particle. If the electrons run out with a positive imbalance, apply the same rule to the ions, targeting the absorbed electron charge minus the previous balance. Otherwise absorb all incident ions.
+- **Carry.** Add the absorbed ion charge and subtract the magnitude of the absorbed electron charge from the previous balance. A rank with only ion hits and zero carry reflects every ion. The carry persists across cycles and [restarts](restart.md#restart-remapping).
+- **Reflection.** For a push ending at radius `r`, place a surviving particle on the same ray at `max(PlanetReflectMinRadius × R, 2R − r)`. At the centre the ray points along +x. In `Dipole2D` the radius and normal use the x-z plane and the particle retains its y coordinate. The same rule handles particles initially loaded inside the planet. Within one cell diagonal of the surface, a reflected particle can still deposit part of its charge on a planet node.
+- **Velocity and exchange.** Specular reflection reverses an inward normal velocity. Diffuse reflection preserves speed and samples the outward hemisphere with the Lambert cosine law. Its seed depends on cycle, rank and charge sign. The exchange sends the particle to its owner. At a domain face it applies the configured particle boundary condition described above.
 
-Every cycle, before the field solve, each species' density on the nodes inside the planet is reset to its initial value.
+Before the field solve, each species' density on the planet nodes is reset to its initial value. The external dipole field is zero on the same nodes, including the surface.
 
-Every `PlanetDiagnosticsCycle` cycles, rank 0 appends the surface balance to `SaveDirName/PlanetBC.txt`: the cycles the row covers (`NCycles`); per species, the macroparticles and charge that hit and were absorbed; the carried charge, summed and its extremes; the mean energy separating absorbed from reflected electrons; and the rank-cycles with hits and with too few electrons to balance the ions. A row labelled N covers the hits since the previous row, up to cycle N−1. A last row at the end of the run, labelled with the resume cycle, covers the rest. A fresh run starts a new file; a restart appends.
+Every `PlanetDiagnosticsCycle` cycles, rank 0 appends a row to `SaveDirName/PlanetBC.txt`. A row labelled N covers `NCycles` cycles ending at N−1. A checkpoint or the end of the run closes any partial interval. Each write resets the interval counts, charge magnitudes and cutoff statistics. The signed surface balance carries into the next interval.
+
+| Columns | Meaning |
+|---|---|
+| `Nhit[s]`, `Nabs[s]`, `Qhit[s]`, `Qabs[s]` | Incident and absorbed macroparticle counts and charge magnitudes for species s |
+| `Qres_sum`, `Qres_max`, `Qres_min` | Sum and extremes of the signed rank balances at the end of the interval |
+| `Ecut_e`, `Ecut_i` | Mean energy per unit charge at the electron or ion cutoff, over rank-cycles with a finite cutoff between absorbed and reflected particles. An empty sample gives `nan` |
+| `RankCycles`, `ElecLimited`, `IonsOnly` | Rank-cycles with any hits, with insufficient electron charge after absorbing all electrons, and with ion hits alone |
+
+A fresh run starts a new file. A restart with matching columns keeps complete rows through the resume cycle and drops a partial trailing row. Later rows are replaced as the run advances. If the columns differ, the old file is preserved as `PlanetBC_before_cycle<N>.txt`, with a numeric suffix if that name already exists.

@@ -61,7 +61,6 @@ inline constexpr int kGMMFitPoints =
     2 + kDim + 2 * kDim * kDim + cudaGMMWeightKernel::kMStepStatistics<kDim>;
 
 using namespace iPic3D;
-using velocityHistogram::velocitySoA;
 using GMMType = cudaParticleType;
 using weightType = velocityHistogram::histogramTypeOut;
 using GMMModel = cudaGMMWeight::GMM<GMMType, kDim, weightType>;
@@ -158,7 +157,6 @@ private:
 
   // velocity histograms, of the rank or of its macrocells, and their GMM
   // fits; null when off
-  std::unique_ptr<velocitySoA> velocitySoACUDA;
   std::unique_ptr<velocityHistogram::velocityHistogram3D> rankHistogram;
   std::unique_ptr<velocityHistogram::macrocellHistogram3D> macrocellHistogram;
   velocityHistogram::histogramRegions* histograms = nullptr; // the one on
@@ -276,7 +274,6 @@ void dataAnalysisPipelineImpl::initAnalyses() {
   };
 
   if (input.velocityHistogram) {
-    velocitySoACUDA = std::make_unique<velocitySoA>();
     if (!input.histogramMacrocells) {
       rankHistogram = std::make_unique<velocityHistogram::velocityHistogram3D>(
           input.histogramFixedRange);
@@ -550,16 +547,14 @@ void dataAnalysisPipelineImpl::analysisEntry(int cycle) {
     if (histograms && input.histogramSpecies[i]) {
       {
         profiling::Range histogram(profiling::Region::VelocityHistogram, i);
-        // borrow the SoA pointers of the species (no copy)
-        velocitySoACUDA->borrowFrom(solver.pclsArrayHostPtr[i]);
+        const auto& particles = *solver.pclsArrayHostPtr[i];
         if (macrocellHistogram) {
           const CellSorter& sorter = solver.cellSorters[i];
           macrocellHistogram->init(
-              velocitySoACUDA.get(), sorter.getCellStartOffsets(),
-              sorter.getCellCounts(), input.histogramMin[i],
-              input.histogramMax[i], stream.get());
+              particles, sorter.getCellStartOffsets(), sorter.getCellCounts(),
+              input.histogramMin[i], input.histogramMax[i], stream.get());
         } else {
-          rankHistogram->init(velocitySoACUDA.get(), input.histogramMin[i],
+          rankHistogram->init(particles, input.histogramMin[i],
                               input.histogramMax[i], stream.get());
         }
         if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT)

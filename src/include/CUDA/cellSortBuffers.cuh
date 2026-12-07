@@ -4,7 +4,8 @@
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
 #include "particleArrayCUDA.cuh"
-#include <algorithm> // std::swap
+#include <stdexcept>
+#include <string>
 #include <cstdint>
 
 // ======= Cell-sort buffers and host orchestration =======
@@ -77,136 +78,15 @@ struct CellSortStage4DiagnosticPartial {
  * with particle count.
  */
 struct CellSortBuffers {
-
-  int* cell_counts;  // [num_cells] Stage 1 histogram.
-  int* cell_offsets; // [num_cells] Stage 2 output, then mutated by Stage 3
-                     // atomics.
-  int* cell_start_offsets;      // [num_cells] Preserved Stage 2 output for
-                                // cell-aware kernels.
-  unsigned int* sorted_indices; // [max_particles] Stage 3 permutation for Stage
-                                // 4 scatter.
-  int* block_sums; // [num_scan_blocks] Stage 2 temporary storage for block
-                   // totals.
+  DeviceArray<int> cell_counts;  // Stage 1 histogram
+  DeviceArray<int> cell_offsets; // Stage 2 output, mutated by Stage 3
+  DeviceArray<int>
+      cell_start_offsets; // saved Stage 2 output for cell-aware kernels
+  DeviceArray<unsigned int> sorted_indices; // Stage 3 permutation
+  DeviceArray<int> block_sums;              // scan tile totals
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
-  // Immutable snapshot of the raw Phase-1 tile totals, captured before the
-  // in-place Phase-2 scan destroys `block_sums`.
-  int* diagnostic_phase1_block_sums = nullptr; // [num_scan_blocks]
+  DeviceArray<int> diagnostic_phase1_block_sums; // tile totals before the scan
 #endif
-
-  int num_cells = 0;
-  int num_scan_blocks = 0;
-  uint32_t max_particles = 0;
-  bool allocated = false;
-
-  /**
-   * @brief Allocate every fixed-size and particle-count-dependent sort buffer.
-   *
-   * `ncells` determines the histogram and prefix-sum storage. `max_pcl`
-   * determines the initial capacity of the Stage 3 permutation buffer.
-   */
-  __host__ void allocate(uint32_t max_pcl, int ncells, cudaStream_t s) {
-    num_cells = ncells;
-    max_particles = max_pcl;
-    num_scan_blocks = (ncells + SORT_SCAN_ELEMENTS_PER_BLOCK - 1) /
-                      SORT_SCAN_ELEMENTS_PER_BLOCK;
-
-    cudaErrChk(cudaMalloc(&cell_counts, ncells * sizeof(int)));
-    cudaErrChk(cudaMalloc(&cell_offsets, ncells * sizeof(int)));
-    cudaErrChk(cudaMalloc(&cell_start_offsets, ncells * sizeof(int)));
-    cudaErrChk(cudaMalloc(&sorted_indices, max_pcl * sizeof(unsigned int)));
-    cudaErrChk(cudaMalloc(&block_sums, num_scan_blocks * sizeof(int)));
-#if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
-    cudaErrChk(cudaMalloc(&diagnostic_phase1_block_sums,
-                          num_scan_blocks * sizeof(int)));
-#endif
-
-    allocated = true;
-  }
-
-  /**
-   * @brief Release all device allocations owned by this buffer bundle.
-   */
-  __host__ void free() {
-    if (!allocated)
-      return;
-    cudaFree(cell_counts);
-    cudaFree(cell_offsets);
-    cudaFree(cell_start_offsets);
-    cudaFree(sorted_indices);
-    cudaFree(block_sums);
-#if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
-    cudaFree(diagnostic_phase1_block_sums);
-    diagnostic_phase1_block_sums = nullptr;
-#endif
-    cell_counts = cell_offsets = cell_start_offsets = block_sums = nullptr;
-    sorted_indices = nullptr;
-    allocated = false;
-  }
-
-  /**
-   * @brief Reset the Stage 1 histogram before launching a new sort.
-   */
-  __host__ void zero_async(cudaStream_t s) {
-    cudaErrChk(cudaMemsetAsync(cell_counts, 0, num_cells * sizeof(int), s));
-  }
-
-  /**
-   * @brief Grow the Stage 3 permutation buffer when particle count increases.
-   *
-   * Existing contents are transient and do not need to be preserved.
-   */
-  __host__ void ensure_capacity(uint32_t needed, cudaStream_t s) {
-    if (needed <= max_particles)
-      return;
-    // Free old sorted_indices and re-allocate (contents are transient)
-    cudaFree(sorted_indices);
-    max_particles = needed;
-    cudaErrChk(cudaMalloc(&sorted_indices, needed * sizeof(unsigned int)));
-  }
-};
-
-// ======= Stage 4 scratch buffer =======
-
-/**
- * @brief Single temporary device buffer used by the Stage 4 scatter-and-swap.
- *
- * The buffer is sized for the largest SoA field type. During Stage 4 each
- * field is scattered into `ptr`, then the field pointer and `ptr` exchange
- * ownership so the sorted allocation becomes the live SoA storage.
- */
-struct SortScratchBuffer {
-
-  void* ptr = nullptr;
-  size_t capacity_bytes = 0;
-
-  /**
-   * @brief Ensure the scatter scratch buffer is large enough for one SoA field.
-   */
-  __host__ void ensure_capacity(size_t needed_bytes) {
-    if (needed_bytes <= capacity_bytes)
-      return;
-    if (ptr)
-      cudaFree(ptr);
-    cudaErrChk(cudaMalloc(&ptr, needed_bytes));
-    capacity_bytes = needed_bytes;
-  }
-
-  /**
-   * @brief Release the scratch allocation used by Stage 4.
-   */
-  __host__ void free() {
-    if (ptr) {
-      cudaFree(ptr);
-      ptr = nullptr;
-      capacity_bytes = 0;
-    }
-  }
-
-  /**
-   * @brief Return the scratch allocation cast to the field type of one scatter
-   * kernel.
-   */
-  template <typename T> T* as() { return static_cast<T*>(ptr); }
 };
 
 // ======= CellSorter host-side controller =======
@@ -217,14 +97,14 @@ struct SortScratchBuffer {
  * Owns the temporary buffers needed by stages 1-4 and exposes a split API
  * that lets the caller overlap GPU stages 1-3 with CPU work such as MPI.
  *
- * After Stage 4, the SoA field pointers inside `hostPtr->getSoA()` have been
+ * After Stage 4, the SoA field pointers inside `hostPtr` have been
  * swapped with the scratch allocation. The caller must copy the updated
  * metadata object back to device memory before later kernels consume it.
  */
 struct CellSorter {
 
   CellSortBuffers buffers;
-  SortScratchBuffer scratch;
+  DeviceArray<std::byte> scratch; // rotates with the particle SoA fields
   int num_cells = 0;
   bool initialized = false;
 
@@ -257,12 +137,29 @@ struct CellSorter {
   /**
    * @brief Allocate the per-species sort state shared by all later sort calls.
    */
-  __host__ void init(const grid3DCUDA& grid, uint32_t initial_capacity,
-                     cudaStream_t s) {
-    num_cells = grid.nxc * grid.nyc * grid.nzc;
-    buffers.allocate(initial_capacity, num_cells, s);
+  __host__ void init(const grid3DCUDA& grid, uint32_t initial_capacity) {
+    // Phase 2 scans at most 8192 tile totals in one block of shared memory.
+    constexpr int maxCells = 8192 * SORT_SCAN_ELEMENTS_PER_BLOCK;
+    int cells = 1;
+    for (int extent : {grid.nxc, grid.nyc, grid.nzc}) {
+      if (extent < 0 || (extent && cells > maxCells / extent))
+        throw std::length_error("Cell sort requires nonnegative extents and at "
+                                "most " + std::to_string(maxCells) +
+                                " guarded cells per MPI rank");
+      cells *= extent;
+    }
+    num_cells = cells;
+    const int blocks = getGridSize(num_cells, SORT_SCAN_ELEMENTS_PER_BLOCK);
+    buffers.cell_counts = DeviceArray<int>(num_cells);
+    buffers.cell_offsets = DeviceArray<int>(num_cells);
+    buffers.cell_start_offsets = DeviceArray<int>(num_cells);
+    buffers.sorted_indices = DeviceArray<unsigned int>(initial_capacity);
+    buffers.block_sums = DeviceArray<int>(blocks);
+#if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
+    buffers.diagnostic_phase1_block_sums = DeviceArray<int>(blocks);
+#endif
     // Scratch must hold one full SoA field for the cycling swap.
-    scratch.ensure_capacity(initial_capacity * sizeof(double));
+    scratch.reserveDiscard(initial_capacity * sizeof(cudaPclType_U));
     initialized = true;
   }
 
@@ -273,7 +170,7 @@ struct CellSorter {
    * `cudaFree()`, so the caller must ensure no in-flight kernel still uses
    * the previous allocations.
    */
-  __host__ void prepareBuffers(particleArrayCUDA* hostPtr, cudaStream_t s);
+  __host__ void prepareBuffers(particleArrayCUDA* hostPtr);
 
   /**
    * @brief Host phase B: enqueue GPU stages 1-3 asynchronously on stream `s`.
@@ -306,33 +203,34 @@ struct CellSorter {
 
   // Accessors used by later cell-aware kernels after Stage 2 has completed.
   __host__ const int* getCellStartOffsets() const {
-    return buffers.cell_start_offsets;
+    return buffers.cell_start_offsets.devPtr();
   }
-  __host__ int* getCellCounts() const { return buffers.cell_counts; }
+  __host__ const int* getCellCounts() const {
+    return buffers.cell_counts.devPtr();
+  }
   __host__ int getNumCells() const { return num_cells; }
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
   // Raw diagnostic access is intentionally unavailable in production builds.
   __host__ const int* diagnosticCellOffsets() const {
-    return buffers.cell_offsets;
+    return buffers.cell_offsets.devPtr();
   }
   __host__ const unsigned int* diagnosticSortedIndices() const {
-    return buffers.sorted_indices;
+    return buffers.sorted_indices.devPtr();
   }
-  __host__ const int* diagnosticBlockSums() const { return buffers.block_sums; }
+  __host__ const int* diagnosticBlockSums() const {
+    return buffers.block_sums.devPtr();
+  }
   __host__ const int* diagnosticPhase1BlockSums() const {
-    return buffers.diagnostic_phase1_block_sums;
+    return buffers.diagnostic_phase1_block_sums.devPtr();
   }
   __host__ int diagnosticNumScanBlocks() const {
-    return buffers.num_scan_blocks;
+    return buffers.block_sums.size();
   }
   __host__ std::uint32_t diagnosticIndexCapacity() const {
-    return buffers.max_particles;
+    return buffers.sorted_indices.size();
   }
-  __host__ void* diagnosticScratchPointer() const { return scratch.ptr; }
-  __host__ std::size_t diagnosticScratchBytes() const {
-    return scratch.capacity_bytes;
-  }
+  __host__ std::size_t diagnosticScratchBytes() const { return scratch.size(); }
   __host__ bool diagnosticSortPending() const { return sort_pending; }
   __host__ std::uint32_t diagnosticPendingNumToSort() const {
     return pending_num_to_sort;
@@ -398,7 +296,7 @@ struct CellSorter {
    * @brief Release all GPU memory owned by this per-species sorter.
    */
   __host__ void free() {
-    buffers.free();
+    buffers = {};
     scratch.free();
     initialized = false;
   }

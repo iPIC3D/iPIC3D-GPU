@@ -919,14 +919,18 @@ public: // accessors
   const VirtualTopology3D& get_vct() const { return _vct; }
 
 private: // initialization helpers
-  /** Whether the case has a planet (Dipole, Dipole2D). */
-  bool hasPlanet() const;
+  /** Whether the point (x, y, z) is within `radius` of the planet centre,
+   *  including a relative round-off margin on the squared radius; planeXZ
+   *  (Dipole2D) measures the distance in the x-z plane.  The one distance
+   *  test of the planet masks (isPlanetNode, correctionMaskRows). */
+  bool withinPlanetRadius(double x, double y, double z, double radius,
+                          bool planeXZ) const;
   /** Whether node (i, j, k) is in the planet: within Planet_radius of the
-   *  planet centre, the surface included; planeXZ (Dipole2D) measures the
-   *  distance in the x-z plane.  The node position comes from its global
-   *  index (Grid3DCU::getGlobalXN), so every decomposition gives the same
-   *  answer.  The one mask of the external dipole field (zero in the planet)
-   *  and of the planet charge (planetNodes). */
+   *  planet centre, the surface included (withinPlanetRadius).  The node
+   *  position comes from its global index (Grid3DCU::getGlobalXN), so every
+   *  decomposition gives the same answer.  The one mask of the external
+   *  dipole field (zero in the planet) and of the planet charge
+   *  (planetNodes). */
   bool isPlanetNode(int i, int j, int k, bool planeXZ) const;
   /** Flat indices (i * nyn + j) * nzn + k of the local planet nodes
    *  (isPlanetNode), ghosts included.  A ghost gets the answer of the
@@ -938,6 +942,10 @@ private: // initialization helpers
   PinnedVector<int> planetNodes() const;
   /** sign(q) rhoINIT / 4 pi of species is: its planet charge density. */
   double planetChargeDensity(int is) const;
+  /** Packed interior cell indices whose div(E) correction source is zero.
+   *  The shell thickness is measured in dx. Global cell positions make the
+   *  mask independent of the decomposition. */
+  PinnedVector<int> correctionMaskRows() const;
   /** Zero the species currents Jxs/Jys/Jzs and pressures p**sn. With
    *  fromAmpere, set the species currents to shares of J = (c/4pi) curl(B),
    *  B the cell-centred field: J_s,x = f_s,x J_x with
@@ -1291,8 +1299,10 @@ private:
 
   // Planet nodes of the constant-charge model (Dipole, Dipole2D): the host
   // planetNodes list, uploaded once
-  int* d_planetNodes_ = nullptr;
-  int planetNodeCount_ = 0;
+  DeviceArray<int> d_planetNodes_;
+  // Rows of the div(E) correction whose source is set to 0
+  // (correctionMaskRows), uploaded once
+  DeviceArray<int> d_correctionMaskRows_;
 
   // Reduction scratch buffer for GPU BLAS dot/norm operations
   cudaSolverType* d_blasScratch = nullptr;

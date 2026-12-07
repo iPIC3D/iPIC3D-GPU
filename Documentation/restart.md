@@ -94,6 +94,7 @@ For a periodic checkpoint at cycle `N`, the payload is the state needed to execu
 | B | `B^N`, saved before `CalculateB(N)` |
 | E | `E^N`. Checkpoints written by builds up to `a115269` hold `E^{N+1}` instead |
 | ρ, J, pressure | The moment arrays at the cycle-`N` boundary, before the cycle-`N` mover and exchange complete |
+| Planet carried charge | `planet_carried_charge` stores the signed [surface balance](boundary-conditions.md#planet-surface-dipole-dipole2d) for each rank at the start of cycle `N` (zero without a planet). On a [remapped restart](#restart-remapping), each old rank contributes to each new rank in proportion to the fraction of its active cells transferred. Each new rank uses compensated summation to retain small contributions when larger signed charges cancel. An old rank file missing this value contributes zero and rank 0 issues one warning. A present value must be one finite double. Checkpoints close any pending planet diagnostic interval. On restart, the text table keeps completed rows through cycle `N` and drops later rows from the abandoned run. |
 
 A final checkpoint holds the same quantities at the boundary of cycle `L + 1`, after a fresh particle copy.
 
@@ -114,4 +115,4 @@ A restart reads the particles in chunks of at most 2²⁰ per array, so its host
 
 ## Restart initialisation
 
-On a restart the case initialiser still sets the external dipole field of `Dipole` and `Dipole2D`. E, B, the species densities and the particles (with their IDs) come from the checkpoint. The planet cases then reset the planet charge, and `TaylorGreen` resets the charge on its open faces.
+On a restart the case initialiser still sets the external dipole field of `Dipole` and `Dipole2D`. E, B, the species densities and the particles (with their IDs) come from the checkpoint. The planet cases restore the signed surface balance and reset each species’ density on planet nodes to its initial value. `TaylorGreen` resets the charge on its open faces.

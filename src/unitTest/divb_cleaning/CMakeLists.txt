@@ -33,8 +33,7 @@ set(src_files
     ${SOURCE_CODE_DIR}/cudaKernel/GPUStencils.cu
     ${SOURCE_CODE_DIR}/cudaKernel/GPUBlas.cu
     ${SOURCE_CODE_DIR}/cudaKernel/GPUChebyshev.cu
-    ${SOURCE_CODE_DIR}/cudaKernel/GPUCleaning.cu
-    ${SOURCE_CODE_DIR}/cudaKernel/GPUFieldArray.cu)
+    ${SOURCE_CODE_DIR}/cudaKernel/GPUCleaning.cu)
 if(HIP_ON)
   set_source_files_properties(${src_files} PROPERTIES LANGUAGE HIP)
 endif()

@@ -23,795 +23,252 @@
 #include "PSKhdf5adaptor.h"
 #include "BuildInfoHDF5.h"
 #include "errors.h"
-#include <mpi.h>
+#include <algorithm>
+#include <array>
+#include <memory>
 
 using namespace PSK;
 
-void HDF5OutputAdaptor::get_dataset_context(const std::string& name,
-                                            std::vector<hid_t>& hid_array,
-                                            std::string& dataset_name) {
-  hid_array.clear();
-
-  std::vector<std::string> name_components;
-
-  split_name(name, name_components);
-
-  // for( int i=0; i< name_components.size() ; ++i )
-  // std::cout<< i << ": <" << name_components[i] << ">\n";
-
-  int ncompx = name_components.size();
-
-  hid_array.resize(ncompx);
-
-  if (ncompx == 0) {
-    // throw PSK::OutputException("HDF5OutputAdaptor::get_dataset_context()>>
-    // zero name components");
-    eprintf(">> zero name components");
-  } else if (ncompx == 1) {
-    hid_array[0] = _hdf5_file_id;
-    dataset_name = name_components[0];
-  } else {
-    /* HDF5 error handling code from
-     * http://hdf.ncsa.uiuc.edu/HDF5/doc/Errors.html */
-    /* Save old error handler */
-    // herr_t (*old_func)(void*); // HDF 1.6
-    H5E_auto2_t old_func; // HDF 1.8.8
-    void* old_client_data;
-    H5Eget_auto2(H5E_DEFAULT, &old_func, &old_client_data); // HDF 1.8
-
-    hid_array[0] = _hdf5_file_id;
-
-    for (int i = 0; i < ncompx - 1; ++i) {
-
-      // std::cout << "group open/create " << i << ": <" << name_components[i]
-      // << ">\n";
-
-      dataset_name = name_components[ncompx - 1];
-
-      /* Turn off error handling */
-      // H5Eset_auto2(NULL, NULL); // HDF 1.6
-      H5Eset_auto2(H5E_DEFAULT, 0, 0); // HDF 1.8
-      hid_array[i + 1] =
-          H5Gopen2(hid_array[i], name_components[i].c_str(), H5P_DEFAULT);
-      /* Restore previous error handler */
-      H5Eset_auto2(H5E_DEFAULT, old_func, old_client_data); // HDF 1.8
-
-      if (hid_array[i + 1] < 0) {
-
-        // std::cout << "group open failed \n" ;
-
-        hid_array[i + 1] =
-            H5Gcreate2(hid_array[i], name_components[i].c_str(), H5P_DEFAULT,
-                       H5P_DEFAULT, H5P_DEFAULT); // HDF 1.8
-
-        if (hid_array[i + 1] < 0) {
-
-          // std::cout << "group create failed \n" ;
-
-          // throw PSK::OutputException("Failed to open/create group for <" +
-          // name + "> at element <" + name_components[i] + ">",
-          // "HDF5OutputAdaptor::get_dataset_context()");
-          eprintf("Failed to open/create group for <%s> at element <%s>",
-                  name.c_str(), name_components[i].c_str());
-        }
-      }
-    }
-  } // end more than one name component
-}
-
-/*
- *
- * abort if zero length
- *
- * add leading "/" if doesn't start with "/"
- *
- */
-std::string HDF5OutputAdaptor::purify_object_name(const std::string& objname) {
-  if (objname.length() == 0)
-    // throw PSK::OutputException("Zero length tag name",
-    // "HDF5OutputAdaptor::purify_object_name()");
-    eprintf("Zero length tag name");
-
-  return objname[0] != '/' ? "/" + objname : objname;
-}
-
-/*
- * split name into elements
- *
- */
-void HDF5OutputAdaptor::split_name(const std::string& name,
-                                   std::vector<std::string>& elements) {
-
-  elements.clear();
-
-  int endidx = name.length() - 1;
-  int startidx;
-
-  do {
-    startidx = name.rfind("/", endidx);
-    // std::cout<< startidx << " " << endidx << "\n";
-    elements.push_back(name.substr(startidx + 1, endidx - startidx));
-    endidx = startidx - 1;
-  } while (startidx > 0);
-
-  reverse(elements.begin(), elements.end());
-}
-
-/*
- *
- */
 void HDF5OutputAdaptor::open(const std::string& name) {
-
-  // use H5F_ACC_TRUNC to delete any existing file
-  // or ACC_EXCL to fail if file exists
-
   _hdf5_file_id =
       H5Fcreate(name.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
-
   if (_hdf5_file_id < 0) {
-    eprintf("H5Fcreate fails for %s", name.c_str());
-    // PSK::OutputException e("H5FCreate fails", "HDF5OutputAdaptor::open2()");
-
-    // if using H5F_ACC_EXCL
-    // e.push( "Using H5F_ACC_EXCL: Check if file " +name + " already exists" );
-
-    // throw e;
-  } else {
-    iPic3D::build::writeHDF5Attributes(_hdf5_file_id);
+    eprintf("Could not create %s", name.c_str());
   }
-
-  _hdf5_file_name = name;
+  iPic3D::build::writeHDF5Attributes(_hdf5_file_id);
 }
 
-/*
- * Opens an existing file */
 void HDF5OutputAdaptor::open_append(const std::string& name) {
-  /* HDF5 error handling code from http://hdf.ncsa.uiuc.edu/HDF5/doc/Errors.html
-   */
-  /* Save old error handler */
-  // herr_t (*old_func)(void*); //HDF 1.6
-  H5E_auto2_t old_func; // HDF 1.8.8
-  void* old_client_data;
-  H5Eget_auto2(H5E_DEFAULT, &old_func, &old_client_data); // HDF 1.8
-
-  /* Turn off error handling */
-  // H5Eset_auto2(NULL, NULL); // HDF 1.6
-  H5Eset_auto2(H5E_DEFAULT, 0, 0);
-  _hdf5_file_id =
-      H5Fcreate(name.c_str(), H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT);
-
-  /* Restore previous error handler */
-  H5Eset_auto2(H5E_DEFAULT, old_func, old_client_data); // HDF 1.8
-
-  // A new file records the build; an existing one keeps the build that
-  // created it.
-  if (_hdf5_file_id >= 0)
+  H5E_BEGIN_TRY {
+    _hdf5_file_id =
+        H5Fcreate(name.c_str(), H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT);
+  }
+  H5E_END_TRY;
+  if (_hdf5_file_id >= 0) {
     iPic3D::build::writeHDF5Attributes(_hdf5_file_id);
-
-  if (_hdf5_file_id < 0) {
-
-    _hdf5_file_id = H5Fopen(name.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    return;
   }
-
+  _hdf5_file_id = H5Fopen(name.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
   if (_hdf5_file_id < 0) {
-    eprintf("H5Fcreate/H5Fopen fail for %s", name.c_str());
-    // PSK::OutputException e("H5Fopen fails",
-    // "HDF5OutputAdaptor::open_append()");
-
-    // throw e;
+    eprintf("Could not open %s for append", name.c_str());
   }
-  _hdf5_file_name = name;
 }
 
-/*
- *
- */
-void HDF5OutputAdaptor::close(void) {
-
-  herr_t hdf5err = H5Fclose(_hdf5_file_id);
-
-  if (hdf5err < 0) {
-    eprintf("H5FClose fails");
-    // PSK::OutputException e("HDF5OutputAdaptor::close()>> H5FClose fails");
-    // throw e;
+void HDF5OutputAdaptor::close() {
+  if (H5Fclose(_hdf5_file_id) < 0) {
+    eprintf("H5Fclose failed");
   }
-
-  _hdf5_file_name.clear();
-  _hdf5_file_id = 0;
+  _hdf5_file_id = -1;
 }
 
-/*
- *
- *
- */
+/** The sizes of a Dimens as HDF5 takes them. */
+static std::vector<hsize_t> hdf5Dims(const Dimens& dimens) {
+  std::vector<hsize_t> dims(dimens.size());
+  for (int i = 0; i < dimens.size(); ++i)
+    dims[i] = dimens[i];
+  return dims;
+}
+
+void HDF5OutputAdaptor::write_dataset(const std::string& tag, hid_t type,
+                                      const std::vector<hsize_t>& dims,
+                                      const void* data, bool overwrite) {
+  if (tag.empty() || dims.empty()) {
+    eprintf("Missing HDF5 dataset name or dimensions");
+  }
+  const hid_t space = H5Screate_simple(dims.size(), dims.data(), nullptr);
+  const htri_t exists =
+      overwrite ? H5LTpath_valid(_hdf5_file_id, tag.c_str(), false) : 0;
+  if (space < 0 || exists < 0) {
+    eprintf("Could not prepare HDF5 dataset %s", tag.c_str());
+  }
+
+  hid_t dataset;
+  if (exists) {
+    dataset = H5Dopen2(_hdf5_file_id, tag.c_str(), H5P_DEFAULT);
+    const hid_t stored = H5Dget_space(dataset);
+    if (stored < 0 || H5Sextent_equal(stored, space) <= 0) {
+      eprintf("Cannot overwrite HDF5 dataset %s with different dimensions",
+              tag.c_str());
+    }
+    H5Sclose(stored);
+  } else {
+    const hid_t links = H5Pcreate(H5P_LINK_CREATE);
+    if (H5Pset_create_intermediate_group(links, 1) < 0) {
+      eprintf("Could not configure HDF5 groups for %s", tag.c_str());
+    }
+    dataset = H5Dcreate2(_hdf5_file_id, tag.c_str(), type, space, links,
+                         H5P_DEFAULT, H5P_DEFAULT);
+    H5Pclose(links);
+  }
+  if (dataset < 0 ||
+      H5Dwrite(dataset, type, space, H5S_ALL, H5P_DEFAULT, data) < 0 ||
+      H5Dclose(dataset) < 0 || H5Sclose(space) < 0) {
+    eprintf("Writing HDF5 dataset %s failed", tag.c_str());
+  }
+}
+
 void HDF5OutputAdaptor::write(const std::string& tag, int i_value) {
-  // try {
-  std::string ptag = purify_object_name(tag);
-
-  std::vector<hid_t> hid_array;
-  std::string dataset_name;
-
-  get_dataset_context(tag, hid_array, dataset_name);
-
-  hsize_t* hdf5dims = new hsize_t[1];
-  hdf5dims[0] = 1;
-
-  herr_t hdf5err =
-      H5LTfind_dataset(hid_array[hid_array.size() - 1], dataset_name.c_str());
-  if (hdf5err < 1) {
-    herr_t hdf5err =
-        H5LTmake_dataset_int(hid_array[hid_array.size() - 1],
-                             dataset_name.c_str(), 1, hdf5dims, &i_value);
-  } else {
-    hid_t dataset_id =
-        H5Dopen2(hid_array[hid_array.size() - 1], dataset_name.c_str(),
-                 H5P_DEFAULT); // HDF 1.8
-    herr_t hdf5err = H5Dwrite(dataset_id, H5T_NATIVE_INT, H5S_ALL, H5S_ALL,
-                              H5P_DEFAULT, &i_value);
-    hdf5err = H5Dclose(dataset_id);
-  }
-
-  if (hdf5err < 0) {
-    eprintf("make_dataset fails for %s", tag.c_str());
-    // PSK::OutputException e("make_dataset fails for " + tag,
-    // "HDF5OutputAdaptor::write(int)"); throw e;
-  }
-
-  // close groups, if any, but don't try to close the file id at [0]
-  for (int i = hid_array.size() - 1; i > 0; --i)
-    hdf5err = H5Gclose(hid_array[i]);
-
-  delete[] hdf5dims;
-
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(int)");
-  //  throw e;
-  //}
+  write_dataset(tag, H5T_NATIVE_INT, {1}, &i_value, true);
 }
-// new long writing
+
 void HDF5OutputAdaptor::write(const std::string& tag, long i_value) {
-  // try {
-  std::string ptag = purify_object_name(tag);
-
-  std::vector<hid_t> hid_array;
-  std::string dataset_name;
-
-  get_dataset_context(tag, hid_array, dataset_name);
-
-  hsize_t* hdf5dims = new hsize_t[1];
-  hdf5dims[0] = 1;
-
-  herr_t hdf5err =
-      H5LTfind_dataset(hid_array[hid_array.size() - 1], dataset_name.c_str());
-  if (hdf5err < 1) {
-    herr_t hdf5err =
-        H5LTmake_dataset_long(hid_array[hid_array.size() - 1],
-                              dataset_name.c_str(), 1, hdf5dims, &i_value);
-  } else {
-    hid_t dataset_id =
-        H5Dopen2(hid_array[hid_array.size() - 1], dataset_name.c_str(),
-                 H5P_DEFAULT); // HDF 1.8
-    herr_t hdf5err = H5Dwrite(dataset_id, H5T_NATIVE_INT, H5S_ALL, H5S_ALL,
-                              H5P_DEFAULT, &i_value);
-    hdf5err = H5Dclose(dataset_id);
-  }
-
-  if (hdf5err < 0) {
-    eprintf("make_dataset fails for %s", tag.c_str());
-    // PSK::OutputException e("make_dataset fails for " + tag,
-    // "HDF5OutputAdaptor::write(long)"); throw e;
-  }
-
-  // close groups, if any, but don't try to close the file id at [0]
-  for (int i = hid_array.size() - 1; i > 0; --i)
-    hdf5err = H5Gclose(hid_array[i]);
-
-  delete[] hdf5dims;
-
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(long)");
-  //  throw e;
-  //}
+  write_dataset(tag, H5T_NATIVE_LONG, {1}, &i_value, true);
 }
 
-//
 void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dimens,
                               const int* i_array) {
-  // try {
-  if (dimens.size() == 0) {
-    eprintf("Zero Dimens size");
-    // PSK::OutputException e("Zero Dimens size", "HDF5OutputAdaptor::write(int*
-    // array)"); throw e;
-  }
-
-  std::string ptag = purify_object_name(tag);
-
-  std::vector<hid_t> hid_array;
-  std::string dataset_name;
-
-  get_dataset_context(tag, hid_array, dataset_name);
-
-  hsize_t* hdf5dims = new hsize_t[dimens.size()];
-  for (int i = 0; i < dimens.size(); ++i)
-    hdf5dims[i] = dimens[i];
-
-  herr_t hdf5err =
-      H5LTfind_dataset(hid_array[hid_array.size() - 1], dataset_name.c_str());
-  if (hdf5err < 1) {
-    herr_t hdf5err = H5LTmake_dataset_int(hid_array[hid_array.size() - 1],
-                                          dataset_name.c_str(), dimens.size(),
-                                          hdf5dims, i_array);
-  } else {
-    hid_t dataset_id =
-        H5Dopen2(hid_array[hid_array.size() - 1], dataset_name.c_str(),
-                 H5P_DEFAULT); // HDF 1.8
-    herr_t hdf5err = H5Dwrite(dataset_id, H5T_NATIVE_INT, H5S_ALL, H5S_ALL,
-                              H5P_DEFAULT, i_array);
-    hdf5err = H5Dclose(dataset_id);
-  }
-
-  if (hdf5err < 0) {
-    eprintf("make_dataset fails for %s", tag.c_str());
-    // PSK::OutputException e("make_dataset fails for " + tag,
-    // "HDF5OutputAdaptor::write(int* array)"); throw e;
-  }
-
-  // close groups, if any, but don't try to close the file id at [0]
-  for (int i = hid_array.size() - 1; i > 0; --i)
-    hdf5err = H5Gclose(hid_array[i]);
-
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(int* array)");
-  //  throw e;
-  //}
+  write_dataset(tag, H5T_NATIVE_INT, hdf5Dims(dimens), i_array, true);
 }
 
 void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dimens,
                               const long* i_array) {
-  if (dimens.size() == 0) {
-    eprintf("Zero Dimens size");
-    // PSK::OutputException e("Zero Dimens size",
-    // "HDF5OutputAdaptor::write(long* array)"); throw e;
-  }
-
-  std::string ptag = purify_object_name(tag);
-
-  std::vector<hid_t> hid_array;
-  std::string dataset_name;
-
-  get_dataset_context(tag, hid_array, dataset_name);
-
-  hsize_t* hdf5dims = new hsize_t[dimens.size()];
-  for (int i = 0; i < dimens.size(); ++i)
-    hdf5dims[i] = dimens[i];
-
-  herr_t hdf5err = H5LTmake_dataset_long(hid_array[hid_array.size() - 1],
-                                         dataset_name.c_str(), dimens.size(),
-                                         hdf5dims, i_array);
-
-  if (hdf5err < 0) {
-    eprintf("make_dataset fails for %s", tag.c_str());
-  }
-
-  // close groups, if any, but don't try to close the file id at [0]
-  for (int i = hid_array.size() - 1; i > 0; --i)
-    hdf5err = H5Gclose(hid_array[i]);
+  write_dataset(tag, H5T_NATIVE_LONG, hdf5Dims(dimens), i_array, false);
 }
 
 void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dimens,
                               const longid* i_array) {
-  if (dimens.size() == 0) {
-    eprintf("Zero Dimens size");
-  }
-
-  std::string ptag = purify_object_name(tag);
-
-  std::vector<hid_t> hid_array;
-  std::string dataset_name;
-
-  get_dataset_context(tag, hid_array, dataset_name);
-
-  hsize_t* hdf5dims = new hsize_t[dimens.size()];
-  for (int i = 0; i < dimens.size(); ++i)
-    hdf5dims[i] = dimens[i];
-
-  herr_t hdf5err =
-      H5LTmake_dataset(hid_array[hid_array.size() - 1], dataset_name.c_str(),
-                       dimens.size(), hdf5dims, H5T_NATIVE_UINT64, i_array);
-
-  if (hdf5err < 0) {
-    eprintf("make_dataset fails for %s", tag.c_str());
-  }
-
-  // close groups, if any, but don't try to close the file id at [0]
-  for (int i = hid_array.size() - 1; i > 0; --i)
-    hdf5err = H5Gclose(hid_array[i]);
-
-  delete[] hdf5dims;
+  write_dataset(tag, H5T_NATIVE_UINT64, hdf5Dims(dimens), i_array, false);
 }
 
-void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dimens,
-                              const std::vector<int>& i_array) {
-  // try {
-  write(tag, dimens, i_array.data());
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(vector<int> array)");
-  //  throw e;
-  //}
+namespace {
+template <class T>
+void writeVector(HDF5OutputAdaptor& out, const std::string& tag,
+                 const Dimens& dims, const std::vector<T>& values) {
+  if (dims.nels() > values.size()) {
+    eprintf("Too few values for HDF5 dataset %s", tag.c_str());
+  }
+  out.write(tag, dims, values.data());
 }
 
-void HDF5OutputAdaptor::write(const std::string& objname, const Dimens dimens,
-                              const int*** i_array) {
-  if (dimens.size() != 3) {
-    eprintf("Dimens size not 3 for object %s", objname.c_str());
-    // PSK::OutputException e("Dimens size not 3 for object " + objname,
-    // "HDF5OutputAdaptor::write(int*** array)"); throw e;
+// Pack one contiguous row at a time. A 2D input has one plane.
+template <class T, class Row>
+void writeRows(HDF5OutputAdaptor& out, const std::string& tag,
+               const Dimens& dims, int rank, Row row, double scale = 1.0) {
+  if (dims.size() != rank) {
+    eprintf("Expected %d dimensions for %s", rank, tag.c_str());
   }
-
-  // try {
-  int nels = dimens.nels();
-  int* i_array_p = new int[nels];
-  const int di = dimens[0];
-  const int dj = dimens[1];
-  const int dk = dimens[2];
-  const int djk = dk * dj;
+  const int planes = rank == 3 ? dims[0] : 1;
+  const int rows = dims[rank - 2], cols = dims[rank - 1];
+  std::unique_ptr<T[]> packed(new T[dims.nels()]);
+  if (cols) {
 #pragma omp parallel for collapse(2) schedule(static)
-  for (int i = 0; i < di; ++i)
-    for (int j = 0; j < dj; ++j)
-      for (int k = 0; k < dk; ++k)
-        i_array_p[i * djk + j * dk + k] = i_array[i][j][k];
-  write(objname, dimens, i_array_p);
-  delete[] i_array_p;
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(int*** array)");
-  //  throw e;
-  //}
+    for (int i = 0; i < planes; ++i)
+      for (int j = 0; j < rows; ++j) {
+        const T* src = row(i, j);
+        T* dst = packed.get() + (size_t(i) * rows + j) * cols;
+        if (scale == 1.0)
+          std::copy_n(src, cols, dst);
+        else
+          for (int k = 0; k < cols; ++k)
+            dst[k] = src[k] * scale;
+      }
+  }
+  out.write(tag, dims, packed.get());
 }
 
-// +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-// WRITE float FUNCTIONS
-// -----------------------------------------------------------------------
-
-/*
- *
- *
- */
-void HDF5OutputAdaptor::write(const std::string& tag, float f_value) {
-  // try {
-  std::string ptag = purify_object_name(tag);
-
-  std::vector<hid_t> hid_array;
-  std::string dataset_name;
-
-  get_dataset_context(tag, hid_array, dataset_name);
-
-  hsize_t* hdf5dims = new hsize_t[1];
-  hdf5dims[0] = 1;
-
-  herr_t hdf5err =
-      H5LTmake_dataset_float(hid_array[hid_array.size() - 1],
-                             dataset_name.c_str(), 1, hdf5dims, &f_value);
-
-  if (hdf5err < 0) {
-    eprintf("make_dataset fails for %s", tag.c_str());
-    // PSK::OutputException e("make_dataset fails for " + tag,
-    // "HDF5OutputAdaptor::write(float)"); throw e;
+template <class Row>
+void writeField(HDF5OutputAdaptor& out, const std::string& tag,
+                const Dimens& dims, std::array<size_t, 3> shape, Row row,
+                double scale) {
+  if (dims.size() != 3) {
+    eprintf("Expected three field dimensions for %s", tag.c_str());
   }
+  std::array<int, 3> start;
+  for (int axis = 0; axis < 3; ++axis) {
+    const size_t count = dims[axis];
+    if (count > shape[axis]) {
+      eprintf("Field extent exceeds source for %s", tag.c_str());
+    }
+    // A one-cell interior still has a guard when its source extent is three.
+    start[axis] = shape[axis] > count;
+  }
+  writeRows<double>(
+      out, tag, dims, 3,
+      [&](int i, int j) { return row(i + start[0], j + start[1], start[2]); },
+      scale);
+}
+} // namespace
 
-  // close groups, if any, but don't try to close the file id at [0]
-  for (int i = hid_array.size() - 1; i > 0; --i)
-    hdf5err = H5Gclose(hid_array[i]);
-
-  delete[] hdf5dims;
-
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(float)");
-  //  throw e;
-  //}
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              const std::vector<int>& values) {
+  writeVector(*this, tag, dims, values);
 }
 
-void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dimens,
-                              const float* f_array) {
-  // try {
-  if (dimens.size() == 0) {
-    eprintf("Zero Dimens size");
-    // PSK::OutputException e("Zero Dimens size",
-    // "HDF5OutputAdaptor::write(float* array)"); throw e;
-  }
-
-  std::string ptag = purify_object_name(tag);
-
-  std::vector<hid_t> hid_array;
-  std::string dataset_name;
-
-  get_dataset_context(tag, hid_array, dataset_name);
-
-  hsize_t* hdf5dims = new hsize_t[dimens.size()];
-  for (int i = 0; i < dimens.size(); ++i)
-    hdf5dims[i] = dimens[i];
-
-  herr_t hdf5err = H5LTmake_dataset_float(hid_array[hid_array.size() - 1],
-                                          dataset_name.c_str(), dimens.size(),
-                                          hdf5dims, f_array);
-
-  if (hdf5err < 0) {
-    eprintf("make_dataset fails for %s", tag.c_str());
-    // PSK::OutputException e("make_dataset fails for " + tag,
-    // "HDF5OutputAdaptor::write(float* array)"); throw e;
-  }
-
-  // close groups, if any, but don't try to close the file id at [0]
-  for (int i = hid_array.size() - 1; i > 0; --i)
-    hdf5err = H5Gclose(hid_array[i]);
-
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(float* array)");
-  //  throw e;
-  //}
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              const int*** values) {
+  writeRows<int>(*this, tag, dims, 3,
+                 [&](int i, int j) { return values[i][j]; });
 }
 
-void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dimens,
-                              const std::vector<float>& f_array) {
-  // try {
-  write(tag, dimens, f_array.data());
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(vector<float> array)");
-  //  throw e;
-  //}
+void HDF5OutputAdaptor::write(const std::string& tag, float value) {
+  write_dataset(tag, H5T_NATIVE_FLOAT, {1}, &value, false);
 }
 
-void HDF5OutputAdaptor::write(const std::string& objname, const Dimens dimens,
-                              const float*** f_array) {
-  if (dimens.size() != 3) {
-    eprintf("Dimens size not 3 for object %s", objname.c_str());
-    // PSK::OutputException e("Dimens size not 3 for object " + objname,
-    // "HDF5OutputAdaptor::write(float*** array)"); throw e;
-  }
-
-  // try {
-  int nels = dimens.nels();
-  float* f_array_p = new float[nels];
-  const int di = dimens[0];
-  const int dj = dimens[1];
-  const int dk = dimens[2];
-  const int djk = dk * dj;
-#pragma omp parallel for collapse(2) schedule(static)
-  for (int i = 0; i < di; ++i)
-    for (int j = 0; j < dj; ++j)
-      for (int k = 0; k < dk; ++k)
-        f_array_p[i * djk + j * dk + k] = f_array[i][j][k];
-  write(objname, dimens, f_array_p);
-  delete[] f_array_p;
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(float*** array)");
-  //  throw e;
-  //}
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              const float* values) {
+  write_dataset(tag, H5T_NATIVE_FLOAT, hdf5Dims(dims), values, false);
 }
 
-// +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-// WRITE double FUNCTIONS
-// -----------------------------------------------------------------------
-
-/*
- *
- *
- */
-void HDF5OutputAdaptor::write(const std::string& tag, double d_value) {
-  // try {
-  std::string ptag = purify_object_name(tag);
-
-  std::vector<hid_t> hid_array;
-  std::string dataset_name;
-
-  get_dataset_context(tag, hid_array, dataset_name);
-
-  hsize_t* hdf5dims = new hsize_t[1];
-  hdf5dims[0] = 1;
-
-  herr_t hdf5err =
-      H5LTfind_dataset(hid_array[hid_array.size() - 1], dataset_name.c_str());
-  if (hdf5err < 1) {
-    herr_t hdf5err =
-        H5LTmake_dataset_double(hid_array[hid_array.size() - 1],
-                                dataset_name.c_str(), 1, hdf5dims, &d_value);
-  } else {
-    hid_t dataset_id =
-        H5Dopen2(hid_array[hid_array.size() - 1], dataset_name.c_str(),
-                 H5P_DEFAULT); // HDF 1.8
-    herr_t hdf5err = H5Dwrite(dataset_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL,
-                              H5P_DEFAULT, &d_value);
-    hdf5err = H5Dclose(dataset_id);
-  }
-
-  if (hdf5err < 0) {
-    eprintf("make_dataset fails for ", tag.c_str());
-    // PSK::OutputException e("make_dataset fails for " + tag,
-    // "HDF5OutputAdaptor::write(double)"); throw e;
-  }
-
-  // close groups, if any, but don't try to close the file id at [0]
-  for (int i = hid_array.size() - 1; i > 0; --i)
-    hdf5err = H5Gclose(hid_array[i]);
-
-  delete[] hdf5dims;
-
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(double)");
-  //  throw e;
-  //}
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              const std::vector<float>& values) {
+  writeVector(*this, tag, dims, values);
 }
 
-void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dimens,
-                              const double* d_array) {
-  // try {
-  if (dimens.size() == 0) {
-    eprintf("Zero Dimens size");
-    // PSK::OutputException e("Zero Dimens size",
-    // "HDF5OutputAdaptor::write(double* array)"); throw e;
-  }
-
-  std::string ptag = purify_object_name(tag);
-
-  std::vector<hid_t> hid_array;
-  std::string dataset_name;
-
-  get_dataset_context(tag, hid_array, dataset_name);
-
-  hsize_t* hdf5dims = new hsize_t[dimens.size()];
-  for (int i = 0; i < dimens.size(); ++i)
-    hdf5dims[i] = dimens[i];
-
-  herr_t hdf5err =
-      H5LTfind_dataset(hid_array[hid_array.size() - 1], dataset_name.c_str());
-  if (hdf5err < 1) {
-    herr_t hdf5err = H5LTmake_dataset_double(hid_array[hid_array.size() - 1],
-                                             dataset_name.c_str(),
-                                             dimens.size(), hdf5dims, d_array);
-  } else {
-    hid_t dataset_id =
-        H5Dopen2(hid_array[hid_array.size() - 1], dataset_name.c_str(),
-                 H5P_DEFAULT); // HDF 1.8
-    hdf5err = H5Dwrite(dataset_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL,
-                       H5P_DEFAULT, d_array);
-    hdf5err = H5Dclose(dataset_id);
-  }
-
-  if (hdf5err < 0) {
-    eprintf("make_dataset fails for %s", tag.c_str());
-    // PSK::OutputException e("make_dataset fails for " + tag,
-    // "HDF5OutputAdaptor::write(double* array)"); throw e;
-  }
-
-  // close groups, if any, but don't try to close the file id at [0]
-  for (int i = hid_array.size() - 1; i > 0; --i)
-    hdf5err = H5Gclose(hid_array[i]);
-
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(double* array)");
-  //  throw e;
-  //}
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              const float*** values) {
+  writeRows<float>(*this, tag, dims, 3,
+                   [&](int i, int j) { return values[i][j]; });
 }
 
-void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dimens,
-                              const std::vector<double>& d_array) {
-  // try {
-  write(tag, dimens, d_array.data());
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(vector<double> array)");
-  //  throw e;
-  //}
+void HDF5OutputAdaptor::write(const std::string& tag, double value) {
+  write_dataset(tag, H5T_NATIVE_DOUBLE, {1}, &value, true);
 }
 
-void HDF5OutputAdaptor::write(const std::string& objname, const Dimens dimens,
-                              const_arr3_double d_array, double scale) {
-  if (dimens.size() != 3) {
-    eprintf("Dimens size not 3 for object %s", objname.c_str());
-    // PSK::OutputException e("Dimens size not 3 for object " + objname,
-    // "HDF5OutputAdaptor::write(const_arr3_double array)"); throw e;
-  }
-
-  // try {
-  int nels = dimens.nels();
-  double* d_array_p = new double[nels];
-  const int di = dimens[0];
-  const int dj = dimens[1];
-  const int dk = dimens[2];
-  const int djk = dk * dj;
-  // a flat (single-point) axis is read at index 0 (with dk = 1 also j = 0
-  // when dj = 1), the others from the first interior node on
-  const int jOff = (dk != 1 || dj != 1) ? 1 : 0, kOff = dk != 1 ? 1 : 0;
-#pragma omp parallel for collapse(2) schedule(static)
-  for (int i = 0; i < di; ++i)
-    for (int j = 0; j < dj; ++j)
-      for (int k = 0; k < dk; ++k)
-        d_array_p[i * djk + j * dk + k] =
-            d_array[i + 1][j + jOff][k + kOff] * scale;
-  write(objname, dimens, d_array_p);
-  delete[] d_array_p;
-  //}
-  // catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(const_arr3_double array)");
-  //  throw e;
-  //}
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              const double* values) {
+  write_dataset(tag, H5T_NATIVE_DOUBLE, hdf5Dims(dims), values, true);
 }
 
-void HDF5OutputAdaptor::write(const std::string& objname, const Dimens dimens,
-                              const int ns, const_arr4_double d_array,
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              const std::vector<double>& values) {
+  writeVector(*this, tag, dims, values);
+}
+
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              const_arr3_double field, double scale) {
+  writeField(
+      *this, tag, dims, {field.dim1(), field.dim2(), field.dim3()},
+      [&](int i, int j, int k) { return &field.get(i, j, k); }, scale);
+}
+
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              int species, const_arr4_double field,
                               double scale) {
-  if (dimens.size() != 3) {
-    eprintf("Dimens size not 3 for object %s", objname.c_str());
-    // PSK::OutputException e("Dimens size not 3 for object " + objname,
-    // "HDF5OutputAdaptor::write(const_arr4_double array)"); throw e;
+  if (species < 0 || size_t(species) >= field.dim1()) {
+    eprintf("Species index out of range for %s", tag.c_str());
   }
-
-  // try {
-  int nels = dimens.nels();
-  double* d_array_p = new double[nels];
-  const int di = dimens[0];
-  const int dj = dimens[1];
-
-  const int dk = dimens[2];
-  const int djk = dk * dj;
-  // a flat (single-point) axis is read at index 0, as in the 3D write above
-  const int jOff = (dk != 1 || dj != 1) ? 1 : 0, kOff = dk != 1 ? 1 : 0;
-#pragma omp parallel for collapse(2) schedule(static)
-  for (int i = 0; i < di; ++i)
-    for (int j = 0; j < dj; ++j)
-      for (int k = 0; k < dk; ++k)
-        d_array_p[i * djk + j * dk + k] =
-            d_array[ns][i + 1][j + jOff][k + kOff] * scale;
-  write(objname, dimens, d_array_p);
-  delete[] d_array_p;
-  //}
-  // catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(const_arr4_double array)");
-  //  throw e;
-  //}
+  writeField(
+      *this, tag, dims, {field.dim2(), field.dim3(), field.dim4()},
+      [&](int i, int j, int k) { return &field.get(species, i, j, k); }, scale);
 }
 
-void HDF5OutputAdaptor::write(const std::string& objname, const Dimens dimens,
-                              double** d_array) {
-  if (dimens.size() != 2) {
-    eprintf("Dimens size not 2 for object %s", objname.c_str());
-    // PSK::OutputException e("Dimens size not 2 for object " + objname,
-    // "HDF5OutputAdaptor::write(double** array)"); throw e;
-  }
-
-  // try {
-  int nels = dimens.nels();
-  double* d_array_p = new double[nels];
-  const int di = dimens[0];
-  const int dj = dimens[1];
-  for (int i = 0; i < di; ++i)
-    for (int j = 0; j < dj; ++j)
-      d_array_p[i * dj + j] =
-          d_array[i + 1][j + 1]; // I am not writing ghost cells
-  write(objname, dimens, d_array_p);
-  delete[] d_array_p;
-  //} catch(PSK::Exception & e) {
-  //  e.push("In HDF5OutputAdaptor::write(double** array)");
-  //  throw e;
-  //}
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              double** values) {
+  writeRows<double>(*this, tag, dims, 2,
+                    [&](int, int j) { return values[j + 1] + 1; });
 }
 
-void HDF5OutputAdaptor::write(const std::string& objname, const Dimens dimens,
-                              const int ns, const_arr3_double d_array) {
-  if (dimens.size() != 2) {
-    eprintf("Dimens size not 2 for object %s", objname.c_str());
-    // PSK::OutputException e("Dimens size not 2 for object " + objname,
-    // "HDF5OutputAdaptor::write(const_arr3_double array)"); throw e;
+void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
+                              int slice, const_arr3_double field) {
+  if (dims.size() != 2 || size_t(dims[0]) + 1 > field.dim1() ||
+      size_t(dims[1]) + 1 > field.dim2() || slice < 0 ||
+      size_t(slice) >= field.dim3()) {
+    eprintf("Invalid field slice for %s", tag.c_str());
   }
-
-  // try {
-  int nels = dimens.nels();
-  double* d_array_p = new double[nels];
-  const int di = dimens[0];
-  const int dj = dimens[1];
-  for (int i = 0; i < di; ++i)
-    for (int j = 0; j < dj; ++j)
-      d_array_p[i * dj + j] =
-          d_array[i + 1][j + 1][ns]; // I am not writing ghost cells
-  write(objname, dimens, d_array_p);
-  delete[] d_array_p;
+  std::unique_ptr<double[]> packed(new double[dims.nels()]);
+  for (int i = 0; i < dims[0]; ++i)
+    for (int j = 0; j < dims[1]; ++j)
+      packed[size_t(i) * dims[1] + j] = field.get(i + 1, j + 1, slice);
+  write(tag, dims, packed.get());
 }
 #endif

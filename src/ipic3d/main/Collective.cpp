@@ -235,6 +235,13 @@ void Collective::ReadInput(const ConfigFile& config) {
     values = std::make_unique<T[]>(count);
     std::copy(read.begin(), read.end(), values.get());
   };
+  const auto readFiniteReal = [&](const char* key, const char* fallback) {
+    std::vector<double> values;
+    const auto text = config.read<string>(key, fallback);
+    requireInput(readList(text, values) && values.size() == 1,
+                 "%s needs one finite number, got '%s'", key, text.c_str());
+    return values.front();
+  };
   // the following variables are ALWAYS taken from inputfile, even if restarting
   {
 
@@ -353,6 +360,8 @@ void Collective::ReadInput(const ConfigFile& config) {
     SimName = config.read<string>("SimulationName");
     PoissonCorrection = config.read<string>("PoissonCorrection", "no");
     PoissonCorrectionCycle = config.read<int>("PoissonCorrectionCycle", 10);
+    PoissonCorrectionPlanetCells =
+        readFiniteReal("PoissonCorrectionPlanetCells", "-1");
     divBCorrection = config.read<string>("divBCorrection", "no");
     divBCorrectionCycle = config.read<int>("divBCorrectionCycle", 10);
     // the field solver takes cycle % <name>Cycle
@@ -583,6 +592,10 @@ void Collective::ReadInput(const ConfigFile& config) {
                "planetReflectionType must be 0 (specular) or 1 (diffuse), "
                "not %d",
                planetReflectionType);
+  PlanetReflectMinRadius = readFiniteReal("PlanetReflectMinRadius", "1.05");
+  requireInput(PlanetReflectMinRadius >= 1.0,
+               "PlanetReflectMinRadius must be at least 1, not %g",
+               PlanetReflectMinRadius);
 
   // ── Exosphere / planet species parameters ──
   numSolarWindSpecies =
@@ -1662,6 +1675,10 @@ void Collective::Print() {
     cout << ", every " << PoissonCorrectionCycle
          << " cycles (in gpuCalculateE)";
   cout << endl;
+  if (PoissonCorrection == "yes" && PoissonCorrectionPlanetCells >= 0.0 &&
+      hasPlanet())
+    cout << "  source left out          : the planet and "
+         << PoissonCorrectionPlanetCells << " cells beyond its surface" << endl;
   cout << "div(B) cleaning            : " << divBCorrection;
   if (divBCorrection == "yes")
     cout << ", every " << divBCorrectionCycle << " cycles (in gpuCalculateB)";
@@ -1701,6 +1718,8 @@ void Collective::Print() {
        << (planetReflectionType == 0 ? " (specular)"
                                      : " (diffuse, Lambert cosine law)")
        << endl;
+  cout << "Reflected placement        : max(" << PlanetReflectMinRadius
+       << " R, 2R - r)" << endl;
   cout << "Diagnostics cycle          : " << PlanetDiagnosticsCycle
        << (PlanetDiagnosticsCycle > 0 ? " (PlanetBC.txt)" : " (disabled)")
        << endl;
@@ -1900,7 +1919,8 @@ void Collective::Print() {
     long long nop_i = (long long)npcel[i] * nxc_r * nyc_r *
                       nzc_r; // interior cells (same as device)
     hostPcl += nop_i * soaArrays(i) * 8;
-    hostComm += 0.1 * nop_i * 64.0; // MPI exchange buffer (64 B AoS)
+    hostComm += ParticleArrayConfig::AUX_BUFFER_FRACTION * nop_i *
+                64.0; // MPI exchange buffer (64 B AoS)
   }
   double hostTotal =
       (hostEMf + hostHeatFlux + hostRestart + hostPcl + hostComm) / MB;
@@ -1917,31 +1937,31 @@ void Collective::Print() {
        << " GB)  (+ ~250 MB runtime and libraries)" << endl;
 
   // --- DEVICE ---
-  // GPU allocations use actual NOP from maxwellian (interior cells only, no
-  // ghosts)
-  const double AUX_FRAC = 0.1, PLANET_FRAC = 0.05;
-  bool isDipole = (Case == "Dipole" || Case == "Dipole2D");
+  // Approximate initial populations from particles per interior cell.
 
   double devFieldBuf = fieldSize * 24.0 * 8;
   double devMoments = ns * gridN * 10.0 * 8;
   double devPcl = 0, devBuf = 0, devSort = 0, devPlanet = 0;
 
   for (int i = 0; i < ns; i++) {
-    long long nop_i = (long long)npcel[i] * nxc_r * nyc_r *
-                      nzc_r; // actual NOP (interior cells)
-    long long cap_i = (long long)(nop_i * ParticleArrayConfig::HEADROOM);
+    long long nop_i = (long long)npcel[i] * nxc_r * nyc_r * nzc_r;
+    const double cap_i = ParticleArrayConfig::roundedCapacity(
+        nop_i * ParticleArrayConfig::HEADROOM);
+    const double aux = ParticleArrayConfig::roundedCapacity(
+        nop_i * ParticleArrayConfig::AUX_BUFFER_FRACTION);
 
     devPcl += cap_i * soaArrays(i) * 8;
-    devBuf +=
-        cap_i * 8.0                               // departure
-        + AUX_FRAC * nop_i * (64.0 + 4.0 + 64.0); // exiting + filler + staging
+    // Departure flags, shared exchange records, and filler indices.
+    devBuf += cap_i * 8.0 + aux * (64.0 + 4.0);
 
     if (SortingCycle > 0 || ParticleMerging) // merging sorts by cell
       devSort += 3.0 * gridC * 4 +
                  cap_i * (4.0 + 8.0); // histograms + indices + scratch
 
-    if (isDipole)
-      devPlanet += PLANET_FRAC * nop_i * 64.0;
+    if (hasPlanet())
+      devPlanet += ParticleArrayConfig::roundedCapacity(
+                       nop_i * ParticleArrayConfig::PLANET_BUFFER_FRACTION) *
+                   64.0;
   }
   // GPU field solver (EMfields3D::gpuSolverAllocate): 35 node arrays (and PSI
   // with the div(B) cleaning), plus the smoothed E(n+theta) the mover samples
@@ -1996,7 +2016,7 @@ void Collective::Print() {
   if (devSort > 0)
     cout << ", sort = " << devSort / MB << " MB";
   if (devPlanet > 0)
-    cout << ", planet = " << devPlanet / MB << " MB";
+    cout << ", planet hit buffers = " << devPlanet / MB << " MB";
   if (devHeatFlux > 0)
     cout << ", heat flux = " << devHeatFlux / MB << " MB";
   cout << endl;

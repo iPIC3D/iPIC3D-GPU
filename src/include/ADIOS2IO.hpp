@@ -177,8 +177,11 @@ public:
    * @param cycle Restart label stored in the checkpoint; the loop cycle to
    *              execute first after restart.
    * @param restartDir Directory containing this checkpoint slot's rank files.
+   * @param planetCarriedCharge The rank's carried planet charge, written as
+   *              the single value planet_carried_charge; 0 without a planet.
    */
-  void writeRestartOutput(int cycle, const string& restartDir);
+  void writeRestartOutput(int cycle, const string& restartDir,
+                          double planetCarriedCharge);
 
   void
   setRestartParticleCellMetadata(const RestartParticleCellMetadata* metadata) {

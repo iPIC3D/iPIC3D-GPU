@@ -14,6 +14,7 @@
  * flags cleared, before each launch.
  */
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,8 +26,8 @@
 
 namespace {
 
-/** Values per cell of the packed mover fields: B and E at the 8 nodes of the
- *  cell (gpuPackFieldForPclsToCenter). */
+/** Six field components at the four x-y corners of one z plane. The mover
+ *  reads two adjacent planes for trilinear interpolation. */
 constexpr int kFieldValuesPerCell = 24;
 /** The particle fields the mover writes: the position and the velocity. */
 constexpr int kWrittenFields = 6;
@@ -36,47 +37,29 @@ constexpr int kWrittenFields = 6;
 class MoverInput {
 public:
   explicit MoverInput(profileKernels::KernelProfile& profile)
-      : stream_(profile.stream()), count_(profile.particleCount()) {
-    particleArrayCUDA* p = profile.pclsArrayHost();
-    live_[0] = {p->getX(), sizeof(*p->getX())};
-    live_[1] = {p->getY(), sizeof(*p->getY())};
-    live_[2] = {p->getZ(), sizeof(*p->getZ())};
-    live_[3] = {p->getU(), sizeof(*p->getU())};
-    live_[4] = {p->getV(), sizeof(*p->getV())};
-    live_[5] = {p->getW(), sizeof(*p->getW())};
-    for (int f = 0; f < kWrittenFields; ++f) {
-      cudaErrChk(cudaMalloc(&saved_[f], live_[f].bytesPerParticle * count_));
-      copy(saved_[f], live_[f].data, live_[f].bytesPerParticle);
-    }
-    cudaErrChk(cudaStreamSynchronize(stream_));
+      : stream_(profile.stream()), count_(profile.particleCount()),
+        saved_(kWrittenFields * count_) {
+    auto* p = profile.pclsArrayHost();
+    live_ = {p->getX(), p->getY(), p->getZ(), p->getU(), p->getV(), p->getW()};
+    for (std::size_t f = 0; f < live_.size(); ++f)
+      copy(saved_.devPtr() + f * count_, live_[f]);
   }
-  ~MoverInput() {
-    for (void* f : saved_)
-      cudaFree(f);
-  }
-  MoverInput(const MoverInput&) = delete;
-  MoverInput& operator=(const MoverInput&) = delete;
 
-  /** Put the saved state back, on the stream. */
   void restore() {
-    for (int f = 0; f < kWrittenFields; ++f)
-      copy(live_[f].data, saved_[f], live_[f].bytesPerParticle);
+    for (std::size_t f = 0; f < live_.size(); ++f)
+      copy(live_[f], saved_.devPtr() + f * count_);
   }
 
 private:
-  struct Field {
-    void* data;
-    std::size_t bytesPerParticle;
-  };
-  void copy(void* to, const void* from, std::size_t bytesPerParticle) {
-    cudaErrChk(cudaMemcpyAsync(to, from, bytesPerParticle * count_,
+  void copy(cudaParticleType* to, const cudaParticleType* from) const {
+    cudaErrChk(cudaMemcpyAsync(to, from, count_ * sizeof(*from),
                                cudaMemcpyDeviceToDevice, stream_));
   }
 
   cudaStream_t stream_;
-  std::uint32_t count_;
-  Field live_[kWrittenFields] = {};
-  void* saved_[kWrittenFields] = {};
+  std::size_t count_;
+  DeviceArray<cudaParticleType> saved_;
+  std::array<cudaParticleType*, kWrittenFields> live_;
 };
 
 } // namespace
@@ -99,14 +82,13 @@ int main(int argc, char** argv) {
   fields.gpuSolverSyncH2D(stream);
   const Grid3DCU& grid = profile.grid();
   const int cells = (grid.getNXN() - 1) * (grid.getNYN() - 1) * grid.getNZN();
-  const std::size_t fieldBytes =
-      std::size_t(cells) * kFieldValuesPerCell * sizeof(cudaFieldType);
-  profile.requireDeviceMemory(fieldBytes, "the mover fields");
-  cudaFieldType* fieldForPcls = nullptr;
-  cudaErrChk(cudaMalloc(&fieldForPcls, fieldBytes));
+  const std::size_t fieldValues = std::size_t(cells) * kFieldValuesPerCell;
+  profile.requireDeviceMemory(fieldValues * sizeof(cudaFieldType),
+                              "the mover fields");
+  DeviceArray<cudaFieldType> fieldForPcls(fieldValues);
   gpuPackFieldForPclsToCenter<<<getGridSize(cells, kPackFieldBlock),
                                 kPackFieldBlock, 0, stream>>>(
-      fieldForPcls, fields.gpuExForPcls().devPtr(),
+      fieldForPcls.devPtr(), fields.gpuExForPcls().devPtr(),
       fields.gpuEyForPcls().devPtr(), fields.gpuEzForPcls().devPtr(),
       fields.gpuBxn().devPtr(), fields.gpuByn().devPtr(),
       fields.gpuBzn().devPtr(), fields.gpuBx_ext().devPtr(),
@@ -116,13 +98,13 @@ int main(int argc, char** argv) {
 
   // the mover parameters of the species (initCUDA), no planet in the box and
   // no wall list
-  MoverCounters* counters = nullptr;
-  cudaErrChk(cudaMalloc(&counters, sizeof(MoverCounters)));
-  cudaErrChk(cudaMemsetAsync(counters, 0, sizeof(MoverCounters), stream));
-  const moverParameter mover(&profile.particlesHost(),
-                             profile.pclsArrayDevice(),
-                             profile.departureArrayDevice(),
-                             profile.hashedSumArrayDevice(), nullptr, counters);
+  DeviceArray<MoverCounters> counters(1);
+  DeviceArray<hashedSum> counts(departureArrayElementType::HASHED_SUM_NUM);
+  DeviceArray<departureArrayElementType> departures(
+      profile.pclsArrayHost()->getCapacity());
+  moverParameter mover(&profile.particlesHost(), profile.pclsArrayDevice(),
+                       counts.devPtr(), counters.devPtr());
+  mover.departureArray = departures.devPtr();
   if (mover.doReflect)
     fail("the input file has reflecting walls, whose pass "
          "(moverSubcyclesWallsKernel) is not profiled: make the box periodic");
@@ -134,21 +116,20 @@ int main(int argc, char** argv) {
       "subcycles=" + std::to_string(subcycles), n, profiling::Region::Mover,
       [&] {
         input.restore();
-        profile.resetDepartures();
+        counts.setZero(stream);
+        counters.setZero(stream);
+        departures.setZero(stream);
       },
       [&] {
         moverSubcyclesKernel<<<getGridSize((int)n, kMoverBlockSize),
                                kMoverBlockSize, 0, stream>>>(
-            mover, fieldForPcls, profile.gridCUDA());
+            mover, fieldForPcls.devPtr(), profile.gridCUDA());
       });
 
   // the departures of the last launch: a particle the mover deleted had a
   // speed at or beyond c, or not finite
-  hashedSum* sums = profile.hashedSumArrayHost();
-  cudaErrChk(cudaMemcpyAsync(sums, profile.hashedSumArrayDevice(),
-                             departureArrayElementType::HASHED_SUM_NUM *
-                                 sizeof(hashedSum),
-                             cudaMemcpyDefault, stream));
+  PinnedVector<hashedSum> sums(counts.size());
+  counts.copyToHostAsync(sums.data(), stream);
   cudaErrChk(cudaStreamSynchronize(stream));
   int leaving = 0;
   for (int j = departureArrayElementType::XLOW_HASHEDSUM_INDEX;
@@ -161,7 +142,5 @@ int main(int argc, char** argv) {
               leaving, 100.0 * leaving / n, deleted,
               deleted == 0 ? "pass" : "FAIL");
 
-  cudaFree(counters);
-  cudaFree(fieldForPcls);
   return profile.finish(deleted == 0);
 }

@@ -1,7 +1,6 @@
 #ifndef PARTICLE_EXCHANGE_CUH
 #define PARTICLE_EXCHANGE_CUH
 
-#include "arrayCUDA.cuh"
 #include "cudaTypeDef.cuh"
 #include "hashedSum.cuh"
 #include "particleArrayCUDA.cuh"
@@ -41,85 +40,37 @@ typedef struct departureArrayElement_s {
 } departureArrayElement_t;
 
 using departureArrayElementType = departureArrayElement_t;
-using departureArrayType = arrayCUDA<departureArrayElementType>;
 
-using exitingArray = arrayCUDA<SpeciesParticle>;
+/** Bucket starts in the concatenated face buffer and the separate planet
+ * buffer. */
+struct DepartureOffsets {
+  hashedSum::Buckets
+      starts[departureArrayElementType::PLANET_HASHEDSUM_INDEX + 1];
+};
 
-using planetArray = arrayCUDA<SpeciesParticle>;
+/** Pack face departures into one direction-ordered buffer and planet hits into
+ *  their own buffer. Record front holes and rear fillers for compaction. */
+__global__ void exitingKernel(const KERNEL_CONSTANT ParticleSoADevice pclsArray,
+                              departureArrayElementType* departureArray,
+                              SpeciesParticle* exitingArray,
+                              hashedSum* hashedSumArray,
+                              SpeciesParticle* planetHits,
+                              const KERNEL_CONSTANT DepartureOffsets offsets,
+                              uint32_t stayedCount);
 
-using fillerBuffer = arrayCUDA<int>;
+/** Index the staying particles in the rear region [stayedCount, stayedCount +
+ * rearCount). */
+__global__ void compactParticles1(uint32_t stayedCount,
+                                  const departureArrayElementType* departures,
+                                  int* fillers, const hashedSum* fillerCounts,
+                                  int rearCount);
 
-/**
- * @brief Copy exiting particles from the main SoA arrays into a compact AoS
- *        exiting buffer, organised by direction using hashedSum offsets.
- *        Gathers SoA fields into SpeciesParticle structs for single D→H memcpy.
- *        Also prepares hashedSum data for the sorting kernels.
- *
- * @param pclsArray Device-side particle SoA container.
- * @param departureArray Device-side departure metadata array.
- * @param exitingArray Device-side compact AoS exiting buffer.
- * @param hashedSumArray Device-side hashed-sum buckets used for scatter
- * indices.
- */
-__global__ void exitingKernel(particleArrayCUDA* pclsArray,
-                              departureArrayType* departureArray,
-                              exitingArray* exitingArray,
-                              hashedSum* hashedSumArray);
-
-/**
- * @brief Compact particles flagged PLANET into an AoS planet buffer.
- *        Uses hashedSum[PLANET_HASHEDSUM_INDEX] for scatter indices.
- *
- * @param pclsArray Device-side particle SoA container.
- * @param departureArray Device-side departure metadata array.
- * @param planetArr Device-side compact AoS planet buffer.
- * @param hashedSumArray Device-side hashed-sum buckets used for scatter
- * indices.
- */
-__global__ void planetExtractionKernel(particleArrayCUDA* pclsArray,
-                                       departureArrayType* departureArray,
-                                       planetArray* planetArr,
-                                       hashedSum* hashedSumArray);
-/**
- * @brief Record filler-particle indices from the rear compact region of the SoA
- * array.
- *
- * This kernel scans the back `x` entries of the particle array, identifies the
- * stayed particles that can be used to fill holes in the front region, and
- * writes their indices into the filler buffer. This is the first stage of the
- * GPU compaction path; it does NOT perform any sorting (no relative ordering
- * is established between particles).
- *
- * @param pclsArray Device-side particle SoA container.
- * @param departureArray Device-side departure metadata array.
- * @param fillerBuffer Device-side buffer that records rear filler indices.
- * @param hashedSumArray Device-side hashed-sum bucket for filler compaction.
- * @param x Number of rear entries to scan.
- */
-__global__ void compactParticles1(particleArrayCUDA* pclsArray,
-                                  departureArrayType* departureArray,
-                                  fillerBuffer* fillerBuffer,
-                                  hashedSum* hashedSumArray, int x);
-
-/**
- * @brief Fill front-region holes in the SoA array using indices prepared by
- * compactParticles1.
- *
- * Each thread handles one particle in the stayed prefix and copies one rear
- * filler particle into the current hole when needed. This is the second stage
- * of the GPU compaction path; it does NOT perform any sorting.
- *
- * @param pclsArray Device-side particle SoA container.
- * @param departureArray Device-side departure metadata array.
- * @param fillerBuffer Device-side buffer filled by compactParticles1().
- * @param hashedSumArray Device-side hashed-sum bucket for front-hole
- * compaction.
- * @param stayedParticle Number of particles in the compacted stayed prefix.
- */
-__global__ void compactParticles2(particleArrayCUDA* pclsArray,
-                                  departureArrayType* departureArray,
-                                  fillerBuffer* fillerBuffer,
-                                  hashedSum* hashedSumArray,
-                                  int stayedParticle);
+/** Fill holes in [0, stayedCount) from the rear indices collected by
+ * compactParticles1. */
+__global__ void
+compactParticles2(const KERNEL_CONSTANT ParticleSoADevice particles,
+                  const departureArrayElementType* departures,
+                  const int* fillers, const hashedSum* holeCounts,
+                  uint32_t stayedCount);
 
 #endif // PARTICLE_EXCHANGE_CUH

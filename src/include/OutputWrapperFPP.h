@@ -41,16 +41,10 @@ using namespace PSK;
 class OutputWrapperFPP {
 private:
 #ifndef NO_HDF5
-  PSK::OutputManager<PSK::OutputAdaptor> output_mgr; // Create an Output Manager
-  myOutputAgent<PSK::HDF5OutputAdaptor>
-      hdf5_agent; // Create an Output Agent for HDF5 output
-#endif            // NO_HDF5
+  myOutputAgent<PSK::HDF5OutputAdaptor> hdf5_agent;
+#endif
   int cartesian_rank;
-  const Collective* col_;
-  string SaveDirName;
-  string RestartDirName;
   string output_file;
-  string restart_file;
 
 public:
   /** With outputFiles (fields, particles or test particles in HDF5), also
@@ -76,8 +70,10 @@ public:
   void
   setRestartParticleCellMetadata(const RestartParticleCellMetadata* metadata);
   // `cycle` is the restart label: the loop cycle to execute first after
-  // restart.
-  void append_restart(int cycle, const string& restartDir);
+  // restart. The rank's carried planet charge (0 without a planet) goes into
+  // the dataset /planet_carried_charge.
+  void append_restart(int cycle, const string& restartDir,
+                      double planetCarriedCharge);
 };
 
 #endif // OUTPUT_WRAPPER_FPP_H

@@ -1913,7 +1913,7 @@ void GPUCycleDiagnostics::reportParticleRange(
     impl_ = new Impl();
   impl_->ensureReductionStorage();
 
-  const ParticleSoADevice* soa = particles.getSoA();
+  const ParticleSoADevice* soa = &particles;
   const double* fields[7] = {soa->x, soa->y, soa->z, soa->u,
                              soa->v, soa->w, soa->q};
   const unsigned long long requestedBegin = begin;
@@ -2159,7 +2159,7 @@ void GPUCycleDiagnostics::reportCellSorterBeforeScatter(
     impl_ = new Impl();
   impl_->ensureCellSortStorage();
 
-  const ParticleSoADevice* soa = particles.getSoA();
+  const ParticleSoADevice* soa = &particles;
   CellSortLocalReport local{};
   local.histogram = emptySortHistogramPartial();
   local.prefix = emptySortPrefixPartial();
@@ -2234,8 +2234,7 @@ void GPUCycleDiagnostics::reportCellSorterBeforeScatter(
                          : 0;
   if (gridCells != local.numCells || local.numCells <= 0)
     local.metadataFlags |= 1 << 6;
-  local.pointerAlias =
-      hasPointerAlias(*soa, sorter.diagnosticScratchPointer()) ? 1 : 0;
+  local.pointerAlias = hasPointerAlias(*soa, sorter.scratch.devPtr()) ? 1 : 0;
   if (local.sortPending && local.pointerAlias)
     local.metadataFlags |= 1 << 7;
   local.enqueuePointerMutationMask =
@@ -2257,7 +2256,7 @@ void GPUCycleDiagnostics::reportCellSorterBeforeScatter(
     local.enqueueFirstPointerField = 8;
     local.enqueueExpectedPointer = sorter.diagnosticEnqueueScratchPointer();
     local.enqueueCurrentPointer =
-        reinterpret_cast<std::uintptr_t>(sorter.diagnosticScratchPointer());
+        reinterpret_cast<std::uintptr_t>(sorter.scratch.devPtr());
   }
   local.enqueueSortBufferMutationMask =
       sorter.diagnosticEnqueueSortBufferMutationMask();
@@ -2319,9 +2318,8 @@ void GPUCycleDiagnostics::reportCellSorterBeforeScatter(
       !sorter.diagnosticPhase1BlockSums())
     local.sorterPointerNullMask |= 1 << 5;
   local.sorterPointerAlias =
-      findSorterPointerAlias(*soa, sorter.diagnosticScratchPointer(),
-                             currentSortBuffers, local.firstAliasPointerA,
-                             local.firstAliasPointerB)
+      findSorterPointerAlias(*soa, sorter.scratch.devPtr(), currentSortBuffers,
+                             local.firstAliasPointerA, local.firstAliasPointerB)
           ? 1
           : 0;
   const bool sorterPointersValid =
@@ -2404,12 +2402,12 @@ void GPUCycleDiagnostics::reportCellSorterBeforeScatter(
     }
 
     if (permutationBlocks > 0 && !local.pointerAlias &&
-        sorter.diagnosticScratchPointer() &&
+        sorter.scratch.devPtr() &&
         local.expectedParticles <= local.scratchBytes / sizeof(std::uint32_t)) {
       occupancyBlocks = permutationBlocks;
       local.occupancyChecked = 1;
       auto* occupancy =
-          static_cast<std::uint32_t*>(sorter.diagnosticScratchPointer());
+          reinterpret_cast<std::uint32_t*>(sorter.scratch.devPtr());
       cudaErrChk(cudaMemsetAsync(
           occupancy, 0, local.expectedParticles * sizeof(std::uint32_t),
           stream));
@@ -2465,8 +2463,7 @@ void GPUCycleDiagnostics::reportCellSorterBeforeScatter(
       soa->u, soa->v, soa->w, soa->q, soa->x, soa->y, soa->z, soa->id};
   for (int field = 0; field < snapshot.fieldCount; ++field)
     snapshot.pointers[field] = reinterpret_cast<std::uintptr_t>(fields[field]);
-  snapshot.scratch =
-      reinterpret_cast<std::uintptr_t>(sorter.diagnosticScratchPointer());
+  snapshot.scratch = reinterpret_cast<std::uintptr_t>(sorter.scratch.devPtr());
 
   int rank = 0;
   int ranks = 1;
@@ -3283,7 +3280,7 @@ void GPUCycleDiagnostics::reportCellSorterAfterScatter(
   local.nxc = grid.nxc;
   local.nyc = grid.nyc;
   local.nzc = grid.nzc;
-  const ParticleSoADevice* soa = particles.getSoA();
+  const ParticleSoADevice* soa = &particles;
   const void* fields[CELL_SORT_DIAGNOSTIC_MAX_FIELDS] = {
       soa->u, soa->v, soa->w, soa->q, soa->x, soa->y, soa->z, soa->id};
   const int currentFieldCount = soa->trackParticleID ? 8 : 7;
@@ -3292,10 +3289,8 @@ void GPUCycleDiagnostics::reportCellSorterAfterScatter(
   for (int field = 0; field < snapshot.fieldCount; ++field)
     local.oldPointers[field] = snapshot.pointers[field];
   local.oldScratch = snapshot.scratch;
-  local.newScratch =
-      reinterpret_cast<std::uintptr_t>(sorter.diagnosticScratchPointer());
-  local.pointerAlias =
-      hasPointerAlias(*soa, sorter.diagnosticScratchPointer()) ? 1 : 0;
+  local.newScratch = reinterpret_cast<std::uintptr_t>(sorter.scratch.devPtr());
+  local.pointerAlias = hasPointerAlias(*soa, sorter.scratch.devPtr()) ? 1 : 0;
 
   if (snapshot.active && !local.contextMismatch) {
     if (currentFieldCount != snapshot.fieldCount)

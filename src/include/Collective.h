@@ -139,6 +139,9 @@ public:
   // ── Planet reflection model ──
   // 0 = specular (mirror) reflection,  1 = diffuse (Lambert cosine law)
   int getPlanetReflectionType() const { return (planetReflectionType); }
+  // the closest to the planet centre a reflected particle is placed, in
+  // planet radii
+  double getPlanetReflectMinRadius() const { return PlanetReflectMinRadius; }
 
   // ── Exosphere / planet species parameters ──
   int getNumSolarWindSpecies() const { return (numSolarWindSpecies); }
@@ -282,6 +285,8 @@ public:
   string getRestartSelectionReport() const { return (RestartSelectionReport); }
   string getinputfile() const { return (inputfile); }
   string getCase() const { return (Case); }
+  /** Whether the case has a planet (Dipole, Dipole2D). */
+  bool hasPlanet() const { return Case == "Dipole" || Case == "Dipole2D"; }
   string getSimName() const { return (SimName); }
   /** FieldWriteMethod: the field output backend. */
   string getFieldWriteMethod() const { return fieldWriteMethod; }
@@ -345,6 +350,11 @@ public:
   }
   string getPoissonCorrection() const { return (PoissonCorrection); }
   int getPoissonCorrectionCycle() const { return (PoissonCorrectionCycle); }
+  /** Shell thickness in dx around the planet excluded from the div(E)
+   *  correction source. A negative value disables the mask. */
+  double getPoissonCorrectionPlanetCells() const {
+    return PoissonCorrectionPlanetCells;
+  }
   string getdivBCorrection() const { return (divBCorrection); }
   int getdivBCorrectionCycle() const { return (divBCorrectionCycle); }
   int getLast_cycle() const { return (last_cycle); }
@@ -472,6 +482,9 @@ private:
   /*! planet reflection type: 0=specular, 1=diffuse (Lambert cosine law,
    *  default) */
   int planetReflectionType;
+  /*! a particle reflected at the planet is placed at max(m R, 2R - r) from
+   *  the centre, r being where its push ended: m (>= 1, default 1.05) */
+  double PlanetReflectMinRadius;
 
   // ── Exosphere / planet species parameters ──
   /*! number of solar wind species */
@@ -568,6 +581,9 @@ private:
   /*! Poisson correction flag */
   string PoissonCorrection;
   int PoissonCorrectionCycle;
+  /*! cells within Planet_radius + this many dx of the planet centre are left
+   *  out of the div(E) correction's source; negative (default -1): none */
+  double PoissonCorrectionPlanetCells;
   string divBCorrection;
   int divBCorrectionCycle;
   /*! Sort particles every SortingCycle cycles (0=disabled) */

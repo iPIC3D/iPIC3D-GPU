@@ -19,8 +19,8 @@
  * @param grid The grid descriptor.
  * @param moments Packed moment output buffer for this species.
  */
-__global__ void momentKernelStayed(particleArrayCUDA* pclsArray,
-                                   departureArrayType* departureArray,
+__global__ void momentKernelStayed(ParticleSoADevice* pclsArray,
+                                   departureArrayElementType* departureArray,
                                    const uint32_t* appendCount,
                                    const KERNEL_CONSTANT grid3DCUDA grid,
                                    cudaTypeArray1<cudaMomentType> moments);
@@ -37,7 +37,7 @@ __global__ void momentKernelStayed(particleArrayCUDA* pclsArray,
  * @param moments Packed moment output buffer for this species.
  * @param stayedParticle Start index of the unsorted tail to deposit.
  */
-__global__ void momentKernelNew(particleArrayCUDA* pclsArray,
+__global__ void momentKernelNew(ParticleSoADevice* pclsArray,
                                 const KERNEL_CONSTANT grid3DCUDA grid,
                                 cudaTypeArray1<cudaMomentType> moments,
                                 int stayedParticle);
@@ -60,7 +60,7 @@ __global__ void momentKernelNew(particleArrayCUDA* pclsArray,
  */
 __global__ void
 cellAwareMomentKernel(const int* __restrict__ cell_start_offsets, int num_cells,
-                      uint32_t num_to_sort, particleArrayCUDA* pclsArray,
+                      uint32_t num_to_sort, ParticleSoADevice* pclsArray,
                       const KERNEL_CONSTANT grid3DCUDA grid,
                       cudaTypeArray1<cudaMomentType> moments);
 
@@ -80,7 +80,7 @@ cellAwareMomentKernel(const int* __restrict__ cell_start_offsets, int num_cells,
  * @param rhoFloor Absolute charge-density floor for bulk-velocity division.
  */
 __global__ void
-heatFluxKernelUnsorted(particleArrayCUDA* pclsArray,
+heatFluxKernelUnsorted(ParticleSoADevice* pclsArray,
                        const KERNEL_CONSTANT grid3DCUDA grid,
                        const cudaTypeArray1<cudaMomentType> bulkMoments,
                        cudaTypeArray1<cudaMomentType> heatFlux,

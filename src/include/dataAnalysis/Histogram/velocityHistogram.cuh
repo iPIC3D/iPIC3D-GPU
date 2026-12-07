@@ -1,11 +1,11 @@
 #ifndef VELOCITY_HISTOGRAM_CUH
 #define VELOCITY_HISTOGRAM_CUH
 
+#include "ParticleSoADevice.cuh"
 #include "cudaTypeDef.cuh"
 #include "dataAnalysisConfig.cuh"
 #include "macrocellPartition.cuh"
 #include "outputPrepare.h"
-#include "particleArraySoAView.cuh"
 #include "sparseBins.cuh"
 
 #include <cstddef>
@@ -218,8 +218,6 @@ using histogramTypeOut = cudaTypeSingle;
 
 using velocityHistogramCUDA2D =
     histogram::histogramCUDA<histogramTypeIn, 2, histogramTypeOut>;
-
-using velocitySoA = particleArraySoAView<histogramTypeIn, 4>;
 
 /** Bin geometry of a region in an init(), passed by value to the kernels:
  *  the bins along each axis, the range, the resolution (max - min) / bins and
@@ -434,7 +432,7 @@ private:
   /** The histogram of the particles over the grid into the float histogram:
    *  fixed-point weights, tiles summed in shared memory, no global
    *  atomics. */
-  void accumulate(velocitySoA* pclArray, cudaStream_t stream);
+  void accumulate(const ParticleSoADevice& particles, cudaStream_t stream);
 
 public:
   /**
@@ -448,12 +446,12 @@ public:
   /**
    * @brief Launch the histogram kernels for one species (synchronous, for
    * the grid).
-   * @param pclArray Borrowed velocity SoA view for one species.
+   * @param particles Device particle fields for one species.
    * @param vmin, vmax The range of the three axes (binGridOf).
    * @param stream CUDA stream used by the histogram kernels.
    */
-  void init(velocitySoA* pclArray, histogramTypeIn vmin, histogramTypeIn vmax,
-            cudaStream_t stream);
+  void init(const ParticleSoADevice& particles, histogramTypeIn vmin,
+            histogramTypeIn vmax, cudaStream_t stream);
 };
 
 /**
@@ -483,14 +481,15 @@ public:
    * whose particles are sorted by cell (synchronous, for the grids); a
    * species without particles has empty bins and the fixed range, whatever
    * the cells say.
-   * @param pclArray Borrowed velocity SoA view for the species.
+   * @param particles Device particle fields for the species.
    * @param cellStart, cellCount The first particle and the particles of each
    * cell of the guarded grid (the cell sort of the species).
    * @param vmin, vmax The range of the three axes (binGridOf).
    * @param stream CUDA stream used by the histogram kernels.
    */
-  void init(velocitySoA* pclArray, const int* cellStart, const int* cellCount,
-            histogramTypeIn vmin, histogramTypeIn vmax, cudaStream_t stream);
+  void init(const ParticleSoADevice& particles, const int* cellStart,
+            const int* cellCount, histogramTypeIn vmin, histogramTypeIn vmax,
+            cudaStream_t stream);
 
   ~macrocellHistogram3D() override;
 

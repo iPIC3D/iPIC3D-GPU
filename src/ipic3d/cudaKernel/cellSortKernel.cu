@@ -13,39 +13,11 @@
 //   enqueueSortAsync() -> launch GPU stages 1-3
 //   finishSort()       -> wait, then launch/complete GPU stage 4
 //
-// All kernels use grid-stride loops and handle arbitrary particle/cell counts.
 // Partial sort: only particles[0 .. num_to_sort) are sorted; the tail
 // [num_to_sort .. nop) is copied as-is by the scatter kernel.
 
 #include "cellSortBuffers.cuh"
 #include <cstdio>
-
-// ======= Warp-aggregated histogram helper =======
-
-/**
- * @brief Aggregate equal-cell contributions within a warp before issuing
- * atomics.
- *
- * Threads in the active warp are partitioned by `cell`. One leader per group
- * performs a single `atomicAdd()` carrying the population count of that group.
- * `WARP_SIZE` and `warp_mask_t` come from `cudaTypeDef.cuh`.
- */
-__device__ __forceinline__ void warp_aggregated_atomic_inc(int* histogram,
-                                                           int cell) {
-  const warp_mask_t active = __activemask();
-  const int lane = threadIdx.x & (WARP_SIZE - 1);
-  warp_mask_t remaining = active;
-
-  while (remaining != 0) {
-    int leader = __ffs(remaining) - 1;
-    int leader_cell = __shfl_sync(active, cell, leader);
-    warp_mask_t match = __ballot_sync(active, cell == leader_cell) & remaining;
-    if (lane == leader) {
-      atomicAdd(&histogram[leader_cell], __popc(match));
-    }
-    remaining &= ~match;
-  }
-}
 
 // ======= Stage 1: Histogram =======
 
@@ -66,18 +38,15 @@ __global__ void cell_sort_histogram_small_kernel(
     uint32_t num_to_sort) {
   extern __shared__ int shmem_hist[];
 
-  const size_t stride = size_t(gridDim.x) * blockDim.x;
-
   // Collaborative zero of shared histogram
   for (int i = threadIdx.x; i < num_cells; i += blockDim.x)
     shmem_hist[i] = 0;
   __syncthreads();
 
-  // Grid-stride loop over particles to sort
-  for (size_t tid = blockIdx.x * blockDim.x + threadIdx.x; tid < num_to_sort;
-       tid += stride) {
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid < num_to_sort) {
     int cell = grid.get_safe_cell_index(x[tid], y[tid], z[tid]);
-    warp_aggregated_atomic_inc(shmem_hist, cell);
+    warpGroupIncrement<false>(shmem_hist, cell);
   }
   __syncthreads();
 
@@ -94,17 +63,15 @@ __global__ void cell_sort_histogram_warp_agg_kernel(
     const cudaPclType_X* __restrict__ x, const cudaPclType_Y* __restrict__ y,
     const cudaPclType_Z* __restrict__ z, int* __restrict__ cell_counts,
     const KERNEL_CONSTANT grid3DCUDA grid, uint32_t num_to_sort) {
-  const size_t stride = size_t(gridDim.x) * blockDim.x;
-
-  for (size_t tid = blockIdx.x * blockDim.x + threadIdx.x; tid < num_to_sort;
-       tid += stride) {
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid < num_to_sort) {
     int cell = grid.get_safe_cell_index(x[tid], y[tid], z[tid]);
-    warp_aggregated_atomic_inc(cell_counts, cell);
+    warpGroupIncrement<false>(cell_counts, cell);
   }
 }
 
 /**
- * @brief Launch the Stage 1 histogram kernel variant selected by grid size.
+ * @brief Launch one thread per particle in the histogram selected by grid size.
  */
 __host__ inline void
 launch_cell_sort_histogram(const cudaPclType_X* x, const cudaPclType_Y* y,
@@ -336,8 +303,7 @@ __host__ inline void launch_cell_sort_prefix_sum(int* cell_offsets,
   }
 
   // ======= Phase 1: Scan each tile and record tile totals =======
-  int nblocks = (num_cells + SORT_SCAN_ELEMENTS_PER_BLOCK - 1) /
-                SORT_SCAN_ELEMENTS_PER_BLOCK;
+  const int nblocks = getGridSize(num_cells, SORT_SCAN_ELEMENTS_PER_BLOCK);
   size_t phase1_shmem = SORT_SCAN_ELEMENTS_PER_BLOCK * sizeof(int);
 
   cell_sort_prefix_sum_phase1_kernel<<<nblocks, SORT_SCAN_BLOCK_SIZE,
@@ -357,15 +323,7 @@ __host__ inline void launch_cell_sort_prefix_sum(int* cell_offsets,
 #endif
 
   // ======= Phase 2: Scan the tile totals in one block =======
-  int phase2_padded = next_power_of_2(nblocks);
-  constexpr int MAX_PHASE2_SINGLE_BLOCK = 8192;
-  if (phase2_padded > MAX_PHASE2_SINGLE_BLOCK) {
-    fprintf(stderr,
-            "FATAL: cell_sort prefix_sum phase2 requires %d blocks (max %d). "
-            "Grid has %d cells — reduce subdomain size.\n",
-            nblocks, MAX_PHASE2_SINGLE_BLOCK, num_cells);
-    abort();
-  }
+  const int phase2_padded = next_power_of_2(nblocks);
   size_t phase2_shmem = phase2_padded * sizeof(int);
   cell_sort_prefix_sum_phase2_kernel<<<1, SORT_SCAN_BLOCK_SIZE, phase2_shmem,
                                        stream>>>(block_sums, nblocks,
@@ -621,7 +579,7 @@ __host__ int CellSorter::diagnosticEnqueuePointerMutationMask(
     return 0;
   if (!diagnostic_enqueue_snapshot_valid)
     return 1 << 14;
-  const ParticleSoADevice* soa = particles.getSoA();
+  const ParticleSoADevice* soa = &particles;
   const void* current[CELL_SORT_DIAGNOSTIC_MAX_FIELDS] = {
       soa->u, soa->v, soa->w, soa->q, soa->x, soa->y, soa->z, soa->id};
   const int currentFieldCount = soa->trackParticleID ? 8 : 7;
@@ -634,7 +592,7 @@ __host__ int CellSorter::diagnosticEnqueuePointerMutationMask(
     if (reinterpret_cast<std::uintptr_t>(current[field]) !=
         diagnostic_enqueue_pointers[field])
       mask |= 1 << field;
-  if (reinterpret_cast<std::uintptr_t>(scratch.ptr) !=
+  if (reinterpret_cast<std::uintptr_t>(scratch.devPtr()) !=
       diagnostic_enqueue_scratch)
     mask |= 1 << 8;
   return mask;
@@ -646,9 +604,12 @@ __host__ int CellSorter::diagnosticEnqueueSortBufferMutationMask() const {
   if (!diagnostic_enqueue_snapshot_valid)
     return 1 << 14;
   const void* current[CELL_SORT_DIAGNOSTIC_SORT_BUFFER_COUNT] = {
-      buffers.cell_counts,        buffers.cell_offsets,
-      buffers.cell_start_offsets, buffers.sorted_indices,
-      buffers.block_sums,         buffers.diagnostic_phase1_block_sums};
+      buffers.cell_counts.devPtr(),
+      buffers.cell_offsets.devPtr(),
+      buffers.cell_start_offsets.devPtr(),
+      buffers.sorted_indices.devPtr(),
+      buffers.block_sums.devPtr(),
+      buffers.diagnostic_phase1_block_sums.devPtr()};
   int mask = 0;
   for (int buffer = 0; buffer < CELL_SORT_DIAGNOSTIC_SORT_BUFFER_COUNT;
        ++buffer)
@@ -662,11 +623,11 @@ __host__ std::uint64_t CellSorter::diagnosticCurrentAllocationMetadata(
     int field, const particleArrayCUDA& particles) const {
   const std::uint64_t current[CELL_SORT_DIAGNOSTIC_ALLOCATION_METADATA_COUNT] =
       {particles.getCapacity(),
-       scratch.capacity_bytes,
-       buffers.max_particles,
+       scratch.size(),
+       buffers.sorted_indices.size(),
        static_cast<std::uint64_t>(num_cells),
-       static_cast<std::uint64_t>(buffers.num_cells),
-       static_cast<std::uint64_t>(buffers.num_scan_blocks)};
+       static_cast<std::uint64_t>(buffers.cell_counts.size()),
+       static_cast<std::uint64_t>(buffers.block_sums.size())};
   return current[field];
 }
 
@@ -688,22 +649,15 @@ __host__ int CellSorter::diagnosticEnqueueAllocationMetadataMutationMask(
 #endif // IPIC3D_GPU_CYCLE_DIAGNOSTICS
 
 /** Host phase A (see cellSortBuffers.cuh). */
-__host__ void CellSorter::prepareBuffers(particleArrayCUDA* hostPtr,
-                                         cudaStream_t s) {
-  if (!initialized)
-    return;
-  const uint32_t nop = hostPtr->getNOP();
-  if (nop == 0)
+__host__ void CellSorter::prepareBuffers(particleArrayCUDA* hostPtr) {
+  if (!initialized || hostPtr->getNOP() == 0)
     return;
 
-  // Grow sorted_indices if needed (may cudaMalloc/cudaFree)
-  buffers.ensure_capacity(nop, s);
-
-  // Scratch must hold capacity (not nop) because after the pointer-swap
-  // cycle scratch.ptr becomes a SoA field buffer.  All SoA fields must
-  // hold up to soa.capacity elements for future particle additions.
+  // Grow once per SoA allocation. The scratch becomes a live field after
+  // sorting.
   const uint32_t cap = hostPtr->getCapacity();
-  scratch.ensure_capacity(cap * sizeof(double));
+  buffers.sorted_indices.reserveDiscard(cap);
+  scratch.reserveDiscard(cap * sizeof(cudaPclType_U));
 }
 
 // ======= CellSorter staging =======
@@ -739,7 +693,7 @@ __host__ void CellSorter::enqueueSortAsync(particleArrayCUDA* hostPtr,
   pending_hostPtr = hostPtr;
   sort_pending = true;
 
-  ParticleSoADevice* soa = hostPtr->getSoA();
+  ParticleSoADevice* soa = hostPtr;
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
   const void* enqueuePointers[CELL_SORT_DIAGNOSTIC_MAX_FIELDS] = {
@@ -748,11 +702,15 @@ __host__ void CellSorter::enqueueSortAsync(particleArrayCUDA* hostPtr,
   for (int field = 0; field < diagnostic_enqueue_field_count; ++field)
     diagnostic_enqueue_pointers[field] =
         reinterpret_cast<std::uintptr_t>(enqueuePointers[field]);
-  diagnostic_enqueue_scratch = reinterpret_cast<std::uintptr_t>(scratch.ptr);
+  diagnostic_enqueue_scratch =
+      reinterpret_cast<std::uintptr_t>(scratch.devPtr());
   const void* enqueueSortBuffers[CELL_SORT_DIAGNOSTIC_SORT_BUFFER_COUNT] = {
-      buffers.cell_counts,        buffers.cell_offsets,
-      buffers.cell_start_offsets, buffers.sorted_indices,
-      buffers.block_sums,         buffers.diagnostic_phase1_block_sums};
+      buffers.cell_counts.devPtr(),
+      buffers.cell_offsets.devPtr(),
+      buffers.cell_start_offsets.devPtr(),
+      buffers.sorted_indices.devPtr(),
+      buffers.block_sums.devPtr(),
+      buffers.diagnostic_phase1_block_sums.devPtr()};
   for (int buffer = 0; buffer < CELL_SORT_DIAGNOSTIC_SORT_BUFFER_COUNT;
        ++buffer)
     diagnostic_enqueue_sort_buffers[buffer] =
@@ -765,26 +723,29 @@ __host__ void CellSorter::enqueueSortAsync(particleArrayCUDA* hostPtr,
 #endif
 
   // ======= Stage 1: Histogram =======
-  buffers.zero_async(s);
-  launch_cell_sort_histogram(soa->x, soa->y, soa->z, buffers.cell_counts, grid,
-                             num_cells, num_to_sort, s);
+  buffers.cell_counts.setZero(s);
+  launch_cell_sort_histogram(soa->x, soa->y, soa->z,
+                             buffers.cell_counts.devPtr(), grid, num_cells,
+                             num_to_sort, s);
 
   // ======= Stage 2: Prefix sum =======
-  launch_cell_sort_prefix_sum(buffers.cell_offsets, buffers.cell_counts,
-                              buffers.block_sums,
+  launch_cell_sort_prefix_sum(buffers.cell_offsets.devPtr(),
+                              buffers.cell_counts.devPtr(),
+                              buffers.block_sums.devPtr(),
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
-                              buffers.diagnostic_phase1_block_sums,
+                              buffers.diagnostic_phase1_block_sums.devPtr(),
 #endif
                               num_cells, s);
 
   // Preserve the Stage 2 output before Stage 3 mutates `cell_offsets`.
-  cudaErrChk(cudaMemcpyAsync(buffers.cell_start_offsets, buffers.cell_offsets,
-                             num_cells * sizeof(int), cudaMemcpyDeviceToDevice,
-                             s));
+  cudaErrChk(cudaMemcpyAsync(
+      buffers.cell_start_offsets.devPtr(), buffers.cell_offsets.devPtr(),
+      num_cells * sizeof(int), cudaMemcpyDeviceToDevice, s));
 
   // ======= Stage 3: Sorted indices =======
-  launch_cell_sort_sorted_indices(buffers.sorted_indices, buffers.cell_offsets,
-                                  soa->x, soa->y, soa->z, grid, num_to_sort, s);
+  launch_cell_sort_sorted_indices(buffers.sorted_indices.devPtr(),
+                                  buffers.cell_offsets.devPtr(), soa->x, soa->y,
+                                  soa->z, grid, num_to_sort, s);
 }
 
 // ======= CellSorter completion =======
@@ -797,14 +758,14 @@ __host__ void CellSorter::finishSort(cudaStream_t s) {
 
   const uint32_t num_to_sort = pending_num_to_sort;
   const uint32_t nop = pending_nop;
-  ParticleSoADevice* soa = pending_hostPtr->getSoA();
+  ParticleSoADevice* soa = pending_hostPtr;
 
   // ======= Required barrier =======
   // Stages 1-3 must complete on the GPU before we scatter.
   // Also protects against host-pinned DMA races.
   cudaErrChk(cudaStreamSynchronize(s));
 
-  const unsigned int* idx = buffers.sorted_indices;
+  const unsigned int* idx = buffers.sorted_indices.devPtr();
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
   int diagnostic_field = 0;
@@ -821,9 +782,10 @@ __host__ void CellSorter::finishSort(cudaStream_t s) {
   // scratch now points to the old (unsorted) allocation and field_ptr
   // points to the freshly-sorted data.
   auto scatter_and_swap = [&](auto*& field_ptr) {
-    using FT =
-        std::remove_pointer_t<std::remove_reference_t<decltype(*field_ptr)>>;
-    FT* const destination = static_cast<FT*>(scratch.ptr);
+    using FT = std::remove_reference_t<decltype(*field_ptr)>;
+    static_assert(sizeof(FT) == sizeof(cudaPclType_U),
+                  "Rotating sort scratch requires equal-width particle fields");
+    FT* const destination = reinterpret_cast<FT*>(scratch.devPtr());
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
     static_assert(sizeof(FT) == sizeof(std::uint64_t),
                   "Stage-4 poison diagnostics require 64-bit SoA fields");
@@ -844,8 +806,8 @@ __host__ void CellSorter::finishSort(cudaStream_t s) {
     ++diagnostic_field;
 #endif
     // Exchange: field_ptr <- scratch (sorted), scratch <- field_ptr (old)
-    field_ptr = static_cast<FT*>(
-        std::exchange(scratch.ptr, static_cast<void*>(field_ptr)));
+    field_ptr = reinterpret_cast<FT*>(scratch.exchangeAllocation(
+        reinterpret_cast<std::byte*>(field_ptr), soa->capacity * sizeof(FT)));
   };
 
   scatter_and_swap(soa->u);
@@ -871,7 +833,7 @@ __host__ void CellSorter::finishSort(cudaStream_t s) {
 __host__ void CellSorter::sort(particleArrayCUDA* hostPtr,
                                const grid3DCUDA& grid, uint32_t num_to_sort,
                                cudaStream_t s) {
-  prepareBuffers(hostPtr, s);
+  prepareBuffers(hostPtr);
   enqueueSortAsync(hostPtr, grid, num_to_sort, s);
   finishSort(s);
 }

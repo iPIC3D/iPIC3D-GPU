@@ -1,340 +1,86 @@
-/**
- * @file GPUFieldArray.cuh
- * @brief GPU-resident field array wrapper for the iPIC3D GPU field solver.
- *
- * Provides GPU-allocated 3D/4D arrays that mirror the host array3_double /
- * array4_double layout (row-major, contiguous) but live entirely in device
- * memory.  Host↔device transfers are explicit: initialisation, restart,
- * output and diagnostics.  The host side of every transfer is page-locked
- * memory (a pinned_array, a PinnedVector).
- *
- * All three wrapper types are parameterised on the element type T;
- * GPUFieldArray3, GPUFieldArray4 and GPUKrylovVector are the cudaSolverType
- * instantiations.
- */
-
 #ifndef GPU_FIELD_ARRAY_CUH
 #define GPU_FIELD_ARRAY_CUH
 
-#include "cudaTypeDef.cuh"
-#include <cstddef>
-#include <cstring>
-#include <stdexcept>
-#include <utility>
+#include "GPUBlas.cuh"
+#include "arrayCUDA.cuh"
+#include <array>
 
-// ---------------------------------------------------------------------------
-//  GPUFieldArray3Impl<T>  –  3-dimensional device array  (S3 × S2 × S1)
-// ---------------------------------------------------------------------------
-template <typename T> class GPUFieldArray3Impl {
+/** Zero-initialized solver storage with row-major extents, outermost first.
+ *  The shape stays fixed until the field is moved, swapped or freed. */
+template <typename T, size_t Rank>
+class GPUFieldArray : private DeviceArray<T> {
+  static_assert(Rank == 3 || Rank == 4);
+  using Storage = DeviceArray<T>;
+  std::array<size_t, Rank> dims_{};
+
 public:
-  // ---- construction / destruction ----
-
-  GPUFieldArray3Impl()
-      : d_ptr_(nullptr), S3_(0), S2_(0), S1_(0), size_(0), owning_(true) {}
-
-  GPUFieldArray3Impl(size_t s3, size_t s2, size_t s1)
-      : S3_(s3), S2_(s2), S1_(s1), size_(s3 * s2 * s1), owning_(true) {
-    cudaErrChk(cudaMalloc(&d_ptr_, size_ * sizeof(T)));
-    cudaErrChk(cudaMemset(d_ptr_, 0, size_ * sizeof(T)));
-  }
-
-  ~GPUFieldArray3Impl() { free(); }
-
-  // Not copyable (owns device memory)
-  GPUFieldArray3Impl(const GPUFieldArray3Impl&) = delete;
-  GPUFieldArray3Impl& operator=(const GPUFieldArray3Impl&) = delete;
-
-  // Movable
-  GPUFieldArray3Impl(GPUFieldArray3Impl&& o) noexcept
-      : d_ptr_(o.d_ptr_), S3_(o.S3_), S2_(o.S2_), S1_(o.S1_), size_(o.size_),
-        owning_(o.owning_) {
-    o.d_ptr_ = nullptr;
-    o.size_ = 0;
-  }
-
-  GPUFieldArray3Impl& operator=(GPUFieldArray3Impl&& o) noexcept {
-    if (this != &o) {
-      free();
-      d_ptr_ = o.d_ptr_;
-      S3_ = o.S3_;
-      S2_ = o.S2_;
-      S1_ = o.S1_;
-      size_ = o.size_;
-      owning_ = o.owning_;
-      o.d_ptr_ = nullptr;
-      o.size_ = 0;
+  GPUFieldArray() = default;
+  template <class... Sizes>
+  explicit GPUFieldArray(size_t outer, Sizes... inner)
+      : dims_{outer, static_cast<size_t>(inner)...} {
+    static_assert(sizeof...(inner) + 1 == Rank,
+                  "Expected one extent per dimension");
+    size_t count = 1;
+    for (size_t dim : dims_) {
+      if (dim && count > std::numeric_limits<size_t>::max() / dim)
+        throw std::length_error(
+            "GPU field dimensions exceed addressable memory");
+      count *= dim;
     }
-    return *this;
+    Storage::operator=(Storage::zeroed(count));
   }
 
-  /** Exchange the storage of two arrays (no device work). */
-  void swap(GPUFieldArray3Impl& o) noexcept {
-    std::swap(d_ptr_, o.d_ptr_);
-    std::swap(S3_, o.S3_);
-    std::swap(S2_, o.S2_);
-    std::swap(S1_, o.S1_);
-    std::swap(size_, o.size_);
-    std::swap(owning_, o.owning_);
-  }
-
-  /** Create a non-owning view that wraps an existing device pointer.
-   *  The view does NOT own the memory — free() and the destructor are no-ops.
-   *  Use this to pass per-species slices of GPUFieldArray4Impl to functions
-   *  that take GPUFieldArray3Impl& (e.g. GPU halo exchange wrappers). */
-  static GPUFieldArray3Impl wrapDevice(T* devPtr, size_t s3, size_t s2,
-                                       size_t s1) {
-    GPUFieldArray3Impl v;
-    v.d_ptr_ = devPtr;
-    v.S3_ = s3;
-    v.S2_ = s2;
-    v.S1_ = s1;
-    v.size_ = s3 * s2 * s1;
-    v.owning_ = false;
-    return v;
-  }
+  using Storage::copyFromHost;
+  using Storage::copyFromHostAsync;
+  using Storage::copyToHost;
+  using Storage::copyToHostAsync;
+  using Storage::devPtr;
+  using Storage::size;
 
   void free() {
-    if (d_ptr_ && owning_) {
-      cudaFree(d_ptr_);
-    }
-    d_ptr_ = nullptr;
-    size_ = 0;
+    Storage::free();
+    dims_ = {};
+  }
+  void swap(GPUFieldArray& other) noexcept { std::swap(*this, other); }
+  size_t dim1() const { return dims_[0]; }
+  size_t dim2() const { return dims_[1]; }
+  size_t dim3() const { return dims_[2]; }
+  size_t dim4() const {
+    static_assert(Rank >= 4);
+    return dims_[3];
   }
 
-  // ---- accessors ----
-
-  /** Raw device pointer (row-major, contiguous). */
-  T* devPtr() { return d_ptr_; }
-  const T* devPtr() const { return d_ptr_; }
-
-  size_t dim1() const { return S3_; } // outermost
-  size_t dim2() const { return S2_; }
-  size_t dim3() const { return S1_; }   // innermost (contiguous)
-  size_t size() const { return size_; } // total elements
-
-  // ---- device ↔ host transfers (synchronous) ----
-
-  /** Copy entire array from host (arr3_double flat buffer) to device. */
-  void copyFromHost(const T* h_ptr) {
-    cudaErrChk(
-        cudaMemcpy(d_ptr_, h_ptr, size_ * sizeof(T), cudaMemcpyHostToDevice));
+  T* speciesPtr(size_t species) {
+    static_assert(Rank == 4);
+    return this->devPtr() + species * dim2() * dim3() * dim4();
   }
-
-  /** Copy entire array from device to host (arr3_double flat buffer). */
-  void copyToHost(T* h_ptr) const {
-    cudaErrChk(
-        cudaMemcpy(h_ptr, d_ptr_, size_ * sizeof(T), cudaMemcpyDeviceToHost));
+  void setAll(T value, cudaStream_t stream = 0) {
+    gpuEqValue(this->devPtr(), value, this->size(), stream);
   }
-
-  // ---- async variants ----
-
-  void copyFromHostAsync(const T* h_ptr, cudaStream_t stream) {
-    cudaErrChk(cudaMemcpyAsync(d_ptr_, h_ptr, size_ * sizeof(T),
-                               cudaMemcpyHostToDevice, stream));
-  }
-
-  void copyToHostAsync(T* h_ptr, cudaStream_t stream) const {
-    cudaErrChk(cudaMemcpyAsync(h_ptr, d_ptr_, size_ * sizeof(T),
-                               cudaMemcpyDeviceToHost, stream));
-  }
-
-  // ---- device-side utilities ----
-
-  void setAll(T val, cudaStream_t stream = 0) {
-    if (val == T{})
-      cudaErrChk(cudaMemsetAsync(d_ptr_, 0, size_ * sizeof(T), stream));
-    else {
-      // For non-zero, we do a small kernel launch (defined in
-      // GPUFieldArray.cu).
-      fillKernelLaunch(d_ptr_, val, size_, stream);
-    }
-  }
-
-  // ---- 3D → device pointer to element [i3][i2][i1] (not used) ----
-  T* ptrAt(size_t i3, size_t i2, size_t i1) {
-    return d_ptr_ + (i3 * S2_ + i2) * S1_ + i1;
-  }
-
-  // helper: fill device array with a constant value
-  // (declared here, defined + explicitly instantiated in GPUFieldArray.cu)
-  static void fillKernelLaunch(T* d, T val, size_t n, cudaStream_t stream);
-
-private:
-  T* d_ptr_;
-  size_t S3_, S2_, S1_, size_;
-  bool owning_; ///< true = this object owns d_ptr_ (will cudaFree)
 };
 
-// ---------------------------------------------------------------------------
-//  GPUFieldArray4Impl<T>  –  4-dimensional device array  (S4 × S3 × S2 × S1)
-// ---------------------------------------------------------------------------
-template <typename T> class GPUFieldArray4Impl {
+using GPUFieldArray3 = GPUFieldArray<cudaSolverType, 3>;
+using GPUFieldArray4 = GPUFieldArray<cudaSolverType, 4>;
+
+/** Krylov transfers are stream-ordered, including on the default stream. */
+template <class T> class GPUKrylovVectorImpl : private DeviceArray<T> {
+  using Storage = DeviceArray<T>;
+
 public:
-  GPUFieldArray4Impl()
-      : d_ptr_(nullptr), S4_(0), S3_(0), S2_(0), S1_(0), size_(0) {}
+  GPUKrylovVectorImpl() = default;
+  explicit GPUKrylovVectorImpl(size_t n) : Storage(Storage::zeroed(n)) {}
+  using Storage::devPtr;
+  using Storage::free;
+  using Storage::setZero;
+  using Storage::size;
 
-  GPUFieldArray4Impl(size_t s4, size_t s3, size_t s2, size_t s1)
-      : S4_(s4), S3_(s3), S2_(s2), S1_(s1), size_(s4 * s3 * s2 * s1) {
-    cudaErrChk(cudaMalloc(&d_ptr_, size_ * sizeof(T)));
-    cudaErrChk(cudaMemset(d_ptr_, 0, size_ * sizeof(T)));
+  void copyFromHost(const T* host, cudaStream_t stream = 0) {
+    this->copyFromHostAsync(host, stream);
   }
-
-  ~GPUFieldArray4Impl() { free(); }
-
-  GPUFieldArray4Impl(const GPUFieldArray4Impl&) = delete;
-  GPUFieldArray4Impl& operator=(const GPUFieldArray4Impl&) = delete;
-
-  GPUFieldArray4Impl(GPUFieldArray4Impl&& o) noexcept
-      : d_ptr_(o.d_ptr_), S4_(o.S4_), S3_(o.S3_), S2_(o.S2_), S1_(o.S1_),
-        size_(o.size_) {
-    o.d_ptr_ = nullptr;
-    o.size_ = 0;
+  void copyToHost(T* host, cudaStream_t stream = 0) const {
+    this->copyToHostAsync(host, stream);
   }
-
-  GPUFieldArray4Impl& operator=(GPUFieldArray4Impl&& o) noexcept {
-    if (this != &o) {
-      free();
-      d_ptr_ = o.d_ptr_;
-      S4_ = o.S4_;
-      S3_ = o.S3_;
-      S2_ = o.S2_;
-      S1_ = o.S1_;
-      size_ = o.size_;
-      o.d_ptr_ = nullptr;
-      o.size_ = 0;
-    }
-    return *this;
-  }
-
-  void free() {
-    if (d_ptr_) {
-      cudaFree(d_ptr_);
-      d_ptr_ = nullptr;
-      size_ = 0;
-    }
-  }
-
-  T* devPtr() { return d_ptr_; }
-  const T* devPtr() const { return d_ptr_; }
-
-  size_t dim1() const { return S4_; }
-  size_t dim2() const { return S3_; }
-  size_t dim3() const { return S2_; }
-  size_t dim4() const { return S1_; }
-  size_t size() const { return size_; }
-
-  /** Pointer to the start of species-slice [is], i.e. element [is][0][0][0]. */
-  T* speciesPtr(size_t is) { return d_ptr_ + is * S3_ * S2_ * S1_; }
-
-  void copyFromHost(const T* h_ptr) {
-    cudaErrChk(
-        cudaMemcpy(d_ptr_, h_ptr, size_ * sizeof(T), cudaMemcpyHostToDevice));
-  }
-
-  void copyToHost(T* h_ptr) const {
-    cudaErrChk(
-        cudaMemcpy(h_ptr, d_ptr_, size_ * sizeof(T), cudaMemcpyDeviceToHost));
-  }
-
-  void copyFromHostAsync(const T* h_ptr, cudaStream_t stream) {
-    cudaErrChk(cudaMemcpyAsync(d_ptr_, h_ptr, size_ * sizeof(T),
-                               cudaMemcpyHostToDevice, stream));
-  }
-
-  void copyToHostAsync(T* h_ptr, cudaStream_t stream) const {
-    cudaErrChk(cudaMemcpyAsync(h_ptr, d_ptr_, size_ * sizeof(T),
-                               cudaMemcpyDeviceToHost, stream));
-  }
-
-  void setAll(T val, cudaStream_t stream = 0) {
-    if (val == T{})
-      cudaErrChk(cudaMemsetAsync(d_ptr_, 0, size_ * sizeof(T), stream));
-    else
-      GPUFieldArray3Impl<T>::fillKernelLaunch(d_ptr_, val, size_, stream);
-  }
-
-  // For MPI: pointer at [is][i3][i2][i1]
-  T* ptrAt(size_t is, size_t i3, size_t i2, size_t i1) {
-    return d_ptr_ + ((is * S3_ + i3) * S2_ + i2) * S1_ + i1;
-  }
-
-private:
-  T* d_ptr_;
-  size_t S4_, S3_, S2_, S1_, size_;
 };
-
-// ---------------------------------------------------------------------------
-//  GPUKrylovVectorImpl<T> – 1-D device array for Krylov solver vectors
-// ---------------------------------------------------------------------------
-template <typename T> class GPUKrylovVectorImpl {
-public:
-  GPUKrylovVectorImpl() : d_ptr_(nullptr), size_(0) {}
-
-  explicit GPUKrylovVectorImpl(size_t n) : size_(n) {
-    cudaErrChk(cudaMalloc(&d_ptr_, n * sizeof(T)));
-    cudaErrChk(cudaMemset(d_ptr_, 0, n * sizeof(T)));
-  }
-
-  ~GPUKrylovVectorImpl() { free(); }
-
-  GPUKrylovVectorImpl(const GPUKrylovVectorImpl&) = delete;
-  GPUKrylovVectorImpl& operator=(const GPUKrylovVectorImpl&) = delete;
-
-  GPUKrylovVectorImpl(GPUKrylovVectorImpl&& o) noexcept
-      : d_ptr_(o.d_ptr_), size_(o.size_) {
-    o.d_ptr_ = nullptr;
-    o.size_ = 0;
-  }
-
-  GPUKrylovVectorImpl& operator=(GPUKrylovVectorImpl&& o) noexcept {
-    if (this != &o) {
-      free();
-      d_ptr_ = o.d_ptr_;
-      size_ = o.size_;
-      o.d_ptr_ = nullptr;
-      o.size_ = 0;
-    }
-    return *this;
-  }
-
-  void free() {
-    if (d_ptr_) {
-      cudaFree(d_ptr_);
-      d_ptr_ = nullptr;
-      size_ = 0;
-    }
-  }
-
-  T* devPtr() { return d_ptr_; }
-  const T* devPtr() const { return d_ptr_; }
-  size_t size() const { return size_; }
-
-  void setZero(cudaStream_t stream = 0) {
-    cudaErrChk(cudaMemsetAsync(d_ptr_, 0, size_ * sizeof(T), stream));
-  }
-
-  // The two copies are asynchronous (h is page-locked): h stays as it is
-  // until s has run the copy, and is read after s is synchronised.
-  void copyFromHost(const T* h, cudaStream_t s = 0) {
-    cudaErrChk(cudaMemcpyAsync(d_ptr_, h, size_ * sizeof(T),
-                               cudaMemcpyHostToDevice, s));
-  }
-
-  void copyToHost(T* h, cudaStream_t s = 0) const {
-    cudaErrChk(cudaMemcpyAsync(h, d_ptr_, size_ * sizeof(T),
-                               cudaMemcpyDeviceToHost, s));
-  }
-
-private:
-  T* d_ptr_;
-  size_t size_;
-};
-
-// ---------------------------------------------------------------------------
-//  cudaSolverType instantiations
-// ---------------------------------------------------------------------------
-using GPUFieldArray3 = GPUFieldArray3Impl<cudaSolverType>;
-using GPUFieldArray4 = GPUFieldArray4Impl<cudaSolverType>;
 using GPUKrylovVector = GPUKrylovVectorImpl<cudaSolverType>;
 
-#endif // GPU_FIELD_ARRAY_CUH
+#endif

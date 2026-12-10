@@ -10,7 +10,7 @@ Every face has a field code (`bcEMface*`, required, also on periodic faces, wher
 |---|---|
 | `0` | Perfect electric conductor at rest, a *conductor* in these pages |
 | `1` | First-order perfect magnetic conductor: ghost E_n = B_t = 0, ghost E_t and B_n copy the face node (cell B_n: the first cell), no boundary rows |
-| `2` | Open face (inflow, outflow or lateral) |
+| `2` | Open face: inflow, outflow or lateral, from its `bcPface*` (below) |
 
 | `bcPface*` | Particle boundary |
 |---|---|
@@ -21,17 +21,25 @@ Every face has a field code (`bcEMface*`, required, also on periodic faces, wher
 
 Any other field or particle code stops the run at startup.
 
-An **open inflow face** is a face with `bcPface* = 2`. If it is also open for the fields (`bcEMface* = 2`) and is not X-right, it is a **field inflow face**: its fields are tied to E0 = −(u0×B0)/c, with `u0` the drift of species 0, the field in which the inflowing plasma drifts. The field rules below that name E0 apply to field inflow faces only.
+The fields of an open face (`bcEMface* = 2`) follow its particle code, by the same rule on every face:
+
+| `bcPface*` | Open face for the fields |
+|---|---|
+| `2` | **Field inflow face**: its fields are tied to E0 = −(u0×B0)/c, with `u0` the drift of species 0, the field in which the inflowing plasma drifts. The field rules below that name E0 apply to field inflow faces only |
+| `3` | **Outflow face**: the [outflow closure](#open-outflow-faces) |
+| `0`, `1` | **Lateral face**: no rows of its own and no closure; B as in the [absorbing layer](#absorbing-layer-on-open-faces) section |
+
+An **open inflow face** is a face with `bcPface* = 2`, whatever its `bcEMface*`.
 
 ## Boundary keys
 
 | Key | Default | Description |
 |---|---|---|
 | `yes_sal` | `1` | [Absorbing layer](#absorbing-layer-on-open-faces) on open faces |
-| `n_layers_sal` | `3` | Layers of the absorbing layer, or, with `yes_sal = 0`, of the fixed and copied layers. At least 1 with the layer on; a count that does not fit in the ranks on an open face (about their cells along the normal) stops the run |
+| `n_layers_sal` | `3` | Layers of the absorbing layer, or, with `yes_sal = 0`, of the fixed and copied layers. At least 1 with the layer on; a count that does not fit in the ranks on an open face (about their cells along the normal) stops the run. With several ranks along the normal of a field inflow face, the ranks on the face need at least `n_layers_sal` + 1 cells along it, so that the E layers end before the nodes they share with the next rank |
 | `sal_tangential_B` | `1` | `1`: blend only the tangential B. `0`: all three components |
 | `ApplyInflowBcsEImage` | `1` | Rows of the field inflow faces in the Maxwell image, see [below](#boundary-rows-of-the-implicit-solve) |
-| `OutflowLayerFields` | `solved` | Fields on the [X-right outflow layer](#open-outflow-faces): `solved` or `copy` |
+| `OutflowLayerFields` | `solved` | Fields on the [outflow layers](#open-outflow-faces): `solved` or `copy` |
 | `ForceWallB` | `0` | [GEM and ForceFree wall forcing](cases.md#wall-forcing) |
 
 ## Boundary rows of the implicit solve
@@ -47,9 +55,11 @@ Each boundary condition is split into a linear part in the image row and a const
 
 Where a field inflow face meets a conductor, the inflow rows win.
 
+GMRES meets the identity rows only to `GMREStol`. The solved E(n+θ) and the initial E are therefore set to the right-hand-side values on those nodes: E0 on the inflow rows, E_t = 0 on the conductor rows.
+
 ## Fields on a conductor
 
-The tangential E on a conductor at rest is zero. The identity rows impose E_t = 0 on the face nodes; where conductor faces meet, every component is tangential to one of them, so all three are 0. Since GMRES meets them only to `GMREStol`, the solved E(n+θ) and the initial E are set to E_t = 0 there. The wall E is not E0: a wall at rest does not carry the drift field of the plasma.
+The tangential E on a conductor at rest is zero. The identity rows impose E_t = 0 on the face nodes; where conductor faces meet, every component is tangential to one of them, so all three are 0. The wall E is not E0: a wall at rest does not carry the drift field of the plasma.
 
 Beyond the wall the fields are their image in the conductor, which keeps E_t = 0 and reverses the charges and tangential currents:
 
@@ -88,17 +98,19 @@ A step takes at most 10 pushes. After them, the rest of the step is one free pus
 
 ## Open inflow faces
 
-With `bcPface* = 2` (any face, X-right included, whatever its `bcEMface*`), every particle of every species that ends a push in the last 3 cells before the face is deleted, so planetary species leave the domain there. For every species with `rhoINJECT > 0`, the GPU then refills those cells with a drifting Maxwellian (`rhoINJECT`, the species' drift and thermal speeds), every cycle, with the same particles per cell as the initial loading. A drawn velocity above c is drawn again.
+With `bcPface* = 2` (any face, whatever its `bcEMface*`), every particle of every species that ends a push in the last 3 cells before the face is deleted, so planetary species leave the domain there. For every species with `rhoINJECT > 0`, the GPU then refills those cells with a drifting Maxwellian (`rhoINJECT`, the species' drift and thermal speeds), every cycle, with the same particles per cell as the initial loading. A drawn velocity at or above c is drawn again. Injecting species need nonzero charge-to-mass ratio and a drift and thermal spread that admit a velocity below c.
+
+Each rank refills the part of each global inflow band that it owns. Where bands overlap, including opposite faces of a thin domain, each cell is refilled once in face order (X-left through Z-right).
 
 Each injected particle has its own Philox stream, set by the cycle, species, global cell and sub-cell, so ranks inject different plasma, the injection does not depend on `XLEN`, `YLEN` or `ZLEN`, and a restart repeats it.
 
 ## Open outflow faces
 
-**Fields (X-right).** With `bcEMfaceXright = 2`, `bcPfaceXright = 3` and `PERIODICX = 0`, the last L = max(3, `n_layers_sal`) cells before the X-right face form the outflow layer, beyond the reference plane x_s, L cells inside the face. The solve sees the layer as neutral, with the current and pressure of x_s. This is always on.
+**Fields.** On every face with `bcEMface* = 2` and `bcPface* = 3` on a non-periodic axis, the last L = max(3, `n_layers_sal`) cells before the face form its outflow layer, beyond the reference plane x_s, L cells inside the face. The solve sees the layer as neutral, with the current and pressure of x_s. The reference must be an interior node outside both outflow copies on that axis. A magnetic layer copy likewise needs an interior reference cell. The run reports the face and stops at startup if its local extent cannot supply the reference.
 
 - `OutflowLayerFields` sets the fields on the layer after each solve:
   - `solved` (default): the solver's E and B are kept, so they satisfy Faraday's and Ampère's laws as inside, with the layer's neutral charge and copied current. Only the ghost node and ghost cell beyond the face are copied from the face, the zero-gradient continuation the solver assumes.
-  - `copy`: E and B are copied from x_s, a flat continuation. This holds the field at the face at its x_s value, removing the outward push of a tangential field that weakens toward the face. Where slow plasma drains through the face along field lines tied elsewhere, the flux then piles up behind x_s.
+  - `copy`: E and B are copied from x_s, a flat continuation. This holds the field at the face at its x_s value, removing the outward push of a tangential field that weakens toward the face. Where slow plasma drains through the face along field lines tied elsewhere, the flux then piles up behind x_s. With several ranks along the normal, the ranks on the face need at least L + 1 cells along it, so that the E copy ends before the nodes they share with the next rank.
 - Before each solve, the species densities on the layer are set to the x_s values, rescaled to equal positive and negative charge, (ρ₊ + |ρ₋|)/2 each. Where a node of x_s holds charge of one sign only, the layer nodes in its line are emptied. J_s and the pressure tensors are copied from x_s.
 - The predicted charge ρ̂ is zero on every cell beyond x_s, including the cell between x_s and the first layer node.
 - Inside the solver, the face is closed with a zero-gradient ghost node.
@@ -108,11 +120,11 @@ The written `rho`, `J` and pressure on the layer are these neutralised or copied
 
 **Particles (every face with `bcPface* = 3`).** A particle ending a push beyond the face is deleted. The plasma beyond the face is the last 3 cells shifted 3 cells outward, moving as its sources, so a particle that crosses the plane 3 cells inside the face inward during the push re-enters: a copy with its new velocity and charge is appended at its end position shifted 3 cells outward, and pushed from the next cycle.
 
-Beyond an edge or corner between such faces the plasma is shifted across each of them, so a particle crossing these planes of two faces in one push gives three copies, and of three faces seven. A copy is kept if it lies inside the domain and outside the injection layers of the open inflow faces. A copy beyond a periodic boundary is wrapped by the particle exchange.
+Beyond an edge or corner between such faces the plasma is shifted across each of them, so a particle crossing these planes of two faces in one push gives three copies, and of three faces seven. A copy is kept if it lies inside the domain and outside the injection layers of the open inflow faces. A copy beyond a periodic boundary is wrapped like any particle: by the mover when the rank is alone along that axis, otherwise by the particle exchange.
 
 ## Absorbing layer on open faces
 
-With `yes_sal = 1` (the *SAL* of the run log), every cycle blends B toward B0 on the cell layers 0…`n_layers_sal` of every open face but X-right, after Faraday's law and before B is interpolated to the nodes; an open X-right face copies its B layers from the next layer inward instead (on an [outflow face](#open-outflow-faces), as `OutflowLayerFields` sets). Field inflow faces also blend E toward E0 on their node layers 0…`n_layers_sal`, after the solve. The weight s rises linearly from 0 on the ghost layer by 1/`n_layers_sal` per layer to 1 inside, so the face node of E and the first cell of B get 1/`n_layers_sal`.
+With `yes_sal = 1` (the *SAL* of the run log), every cycle blends B toward B0 on the cell layers 0…`n_layers_sal` of every field inflow and lateral face, after Faraday's law and before B is interpolated to the nodes; an [outflow face](#open-outflow-faces) takes its E and B as `OutflowLayerFields` sets. Field inflow faces also blend E toward E0 on their node layers 0…`n_layers_sal`, after the solve. The weight s rises linearly from 0 on the ghost layer by 1/`n_layers_sal` per layer to 1 inside, so the face node of E and the first cell of B get 1/`n_layers_sal`.
 
 - `sal_tangential_B = 1`: only B_t is blended; B_n follows Faraday's law. Blending B_n would create ∇·B of about (B_n − B0_n)/(`n_layers_sal` Δx) every cycle; the B_t blend creates only (1 − s) ∂_n B_n, which the [∇·B cleaning](field-solver.md#b-cleaning) removes.
 - `sal_tangential_B = 0`: all three components are blended.
@@ -120,10 +132,10 @@ With `yes_sal = 1` (the *SAL* of the run log), every cycle blends B toward B0 on
 Without the layer (`yes_sal = 0`):
 
 - Every field inflow face holds E0 on its node layers 0…`n_layers_sal` after the solve and B0 (all components) on its cell layers after Faraday's law.
-- An open X-left face gets B0 whatever its `bcPface*`.
-- On other open faces, E is left as solved (on the X-right outflow face, as `OutflowLayerFields` sets) and B on those layers is copied from the next cell layer inward.
+- On a lateral face, E is left as solved and B on those layers is copied from the next cell layer inward.
+- An outflow face takes its E and B as `OutflowLayerFields` sets.
 
-The B treatment of an open face runs only on the ranks on that face with at least 9 cells along its normal, a gate meant for the flat direction of a 2D run. On a thinner rank of any other direction it is skipped, and the code and `scripts/ipic_preflight.py` warn: use fewer ranks along that direction.
+The B treatment of an open face runs only on the ranks on that face with at least 9 cells along its normal, a gate meant for the flat direction of a 2D run. On a thinner rank of any other direction it is skipped, and the startup report warns (also with the [input check](tools.md#input-check)): use fewer ranks along that direction.
 
 ## Planet surface (`Dipole`, `Dipole2D`)
 

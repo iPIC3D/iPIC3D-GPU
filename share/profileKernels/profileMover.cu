@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
   mover.departureArray = departures.devPtr();
   if (mover.doReflect)
     fail("the input file has reflecting walls, whose pass "
-         "(moverSubcyclesWallsKernel) is not profiled: make the box periodic");
+         "is not profiled: make the box periodic");
 
   MoverInput input(profile);
   const int subcycles =
@@ -121,9 +121,8 @@ int main(int argc, char** argv) {
         departures.setZero(stream);
       },
       [&] {
-        moverSubcyclesKernel<<<getGridSize((int)n, kMoverBlockSize),
-                               kMoverBlockSize, 0, stream>>>(
-            mover, fieldForPcls.devPtr(), profile.gridCUDA());
+        launchMover(mover, fieldForPcls.devPtr(), profile.gridCUDA(), n, true,
+                    stream);
       });
 
   // the departures of the last launch: a particle the mover deleted had a

@@ -98,6 +98,10 @@ class dataAnalysisPipelineImpl;
 
 namespace iPic3D {
 
+/** Validate the input and restart arguments on an initialized MPI communicator.
+ */
+void checkInput(int argc, char** argv);
+
 /**
  * @brief Top-level iPIC3D solver orchestrator.
  *

@@ -24,7 +24,10 @@
 
 #include "FieldBoundary.h"
 #include "GPUFieldArray.cuh"
+#include "GPUPointLaunch.cuh"
 #include "cudaTypeDef.cuh"
+
+#include <vector>
 
 // =========================================================================
 //  Kernel launchers
@@ -35,9 +38,11 @@ FaceSlabs ghostShell(const int n[3], const bool active[kFaces]);
 /** Face node planes (index 1, n-2, interior [1, n-2]) of active faces. */
 FaceSlabs nodePlanes(const int n[3], const bool active[kFaces]);
 
-/** Fill the ghost points of shell for the arrays of batch. */
+/** Fill the ghost points of shell for the arrays of batch.  singleSource:
+ *  every rule of the batch is 0 or a signed copy of one point, the fill
+ *  without the expression tables. */
 void gpuFillGhosts(const GhostBatch& batch, const FaceSlabs& shell,
-                   cudaStream_t stream);
+                   cudaStream_t stream, bool singleSource);
 /** The identity rows of the face nodes into the Krylov image im: im = v for
  *  the components of a conductor's E_t and of an inflow face (node extents
  *  of rows.planes).  A conductor's normal row is left as the operator wrote
@@ -46,12 +51,18 @@ void gpuBoundaryImageRows(const RowFaces& rows, cudaSolverType* im,
                           const cudaSolverType* const v[3],
                           cudaStream_t stream);
 /** Values on the face planes of the node vector v: E0 on the inflow faces
- *  (with inflow), then 0 for the components tangential to a conductor. */
+ *  (with inflow), 0 on the remaining conductor tangential rows. */
 void gpuBoundaryFaceValues(const RowFaces& rows, cudaSolverType* const v[3],
                            bool inflow, cudaStream_t stream);
-/** Apply op to the node or cell arrays X, Y, Z of extents n. */
-void gpuLayerOp(const LayerOp& op, cudaSolverType* X, cudaSolverType* Y,
-                cudaSolverType* Z, const int n[3], cudaStream_t stream);
+// A compact, k-fastest slab of field points. Only selected components get
+// blocks. The two divisors map a point back to its full-array index.
+struct PlannedLayer : LayerOp {
+  PlannedLayer(const LayerOp& op, const int n[3]);
+  FastDiv stride, slabWidth;
+  int points, gap, component[3] = {}, components = 0;
+};
+void gpuLayerOp(const PlannedLayer& op, cudaSolverType* X, cudaSolverType* Y,
+                cudaSolverType* Z, cudaStream_t stream);
 /** Multiply the moments on the face node planes of the particle-physical
  *  faces by 2 per face (the image of the deposit): d_ptrs holds nFields
  *  device pointers. */
@@ -62,18 +73,19 @@ void gpuFoldMoments(const FaceSlabs& planes, cudaSolverType* const* d_ptrs,
  *  node extents nodes). */
 void gpuConductorWallSum(cudaSolverType* sum, const cudaSolverType* Bn,
                          const int nodes[3], int f, cudaStream_t stream);
-/** Neutral species densities on the X layers [first, last] (the X-right
- *  outflow layer): every layer takes the densities of plane ref, with the
- *  positive and negative species rescaled to the same magnitude. */
-void gpuNeutralizeLayersX(cudaSolverType* rhons, const cudaSolverType* qom,
-                          int ns, int first, int last, int ref, int nx, int ny,
-                          int nz, cudaStream_t stream);
-/** Fill the y and z ghost rows of the X-right ghost cell plane i = nxc-1 of
- *  the cell arrays of batch (its rules unused; GhostRowRule rule[0..3] =
- *  y-left, y-right, z-left, z-right).  The y rows first, then the z rows
- *  over the full y range. */
-void gpuGhostRowsXright(const GhostBatch& batch, int nxc, int nyc, int nzc,
-                        const int rule[4], cudaStream_t stream);
+/** Neutral species densities on the node layers [op.first, op.last] along
+ *  op.axis (an outflow layer): every layer takes the densities of plane
+ *  op.ref, with the positive and negative species rescaled to the same
+ *  magnitude (node extents n). */
+void gpuNeutralizeLayers(cudaSolverType* rhons, const cudaSolverType* qom,
+                         int ns, const LayerOp& op, const int n[3],
+                         cudaStream_t stream);
+// Paired low/high ghost rows of one outflow plane, in application order.
+struct GhostRows {
+  int stride, count, rows = 0, dst[2] = {}, src[2] = {};
+};
+void gpuGhostRows(const GhostBatch& batch, const GhostRows& rows,
+                  cudaStream_t stream);
 
 // =========================================================================
 //  The plan
@@ -82,10 +94,10 @@ void gpuGhostRowsXright(const GhostBatch& batch, int nxc, int nyc, int nzc,
 /** The GPU plan of the field boundary conditions: the rules of every ghost
  *  set, the rows and the layer lists, derived once from the spec, and the
  *  calls that apply them.  Every boundary treatment of the field solver is
- *  one of these calls, the case walls and the X-right outflow face
- *  included; EMfields3D adds the halo exchange before a fill
- *  (exchangeAndFill, finishE in GPUHaloComm.cu).  The face rows of the
- *  cleaning operators (lap27Op) are built from the spec. */
+ *  one of these calls, the case walls and the outflow faces included;
+ *  EMfields3D adds the halo exchange before a fill (exchangeAndFill, finishE
+ *  in GPUHaloComm.cu).  The face rows of the cleaning operators (lap27Op)
+ *  are built from the spec. */
 class FieldBoundary {
 public:
   FieldBoundary() = default;
@@ -94,7 +106,11 @@ public:
   FieldBoundary& operator=(const FieldBoundary&) = delete;
 
   /** The spec, at construction of the fields (host only). */
-  void setSpec(const FieldBoundarySpec& spec) { spec_ = spec; }
+  void setSpec(const FieldBoundarySpec& spec) {
+    if (planned_)
+      releaseDevice();
+    spec_ = spec;
+  }
   const FieldBoundarySpec& spec() const { return spec_; }
 
   /** The GPU plan, once: the rules, rows and layer lists. */
@@ -125,11 +141,11 @@ public:
                  cudaStream_t stream) const;
   /** The values of those rows written into the node field E: E0 on the
    *  inflow faces, 0 for the components tangential to a conductor (the
-   *  right-hand side, every smoothing pass of E, E^n after the div(E)
-   *  correction). */
+   *  right-hand side, the solved E, every smoothing pass of E, E^n at
+   *  start-up and after the div(E) correction). */
   void rowValues(cudaSolverType* const E[3], cudaStream_t stream) const;
   /** The conductor image of the polar node vector v on the face planes: its
-   *  components tangential to a conductor 0 (E, the solved E, Jhat).  No-op
+   *  components tangential to a conductor 0 (e.g. Jhat). No-op
    *  without a conductor. */
   void zeroTangential(cudaSolverType* const v[3], cudaStream_t stream) const;
 
@@ -154,15 +170,16 @@ public:
    *  pointers of node arrays). */
   void foldMoments(cudaSolverType* const* d_ptrs, int nFields,
                    cudaStream_t stream) const;
-  /** X-right outflow face: the ghost rows of the operator's cell arrays. */
+  /** Outflow faces: the ghost rows of the operator's cell arrays. */
   void outflowGhostRows(cudaSolverType* const* p, int n,
                         cudaStream_t stream) const;
-  /** X-right outflow face: neutral species densities rhons (ns species, qom
+  /** Outflow faces: neutral species densities rhons (ns species, qom
    *  on the device) on the layers of LayerSet::OutflowMoments. */
   void neutralizeOutflow(cudaSolverType* rhons, const cudaSolverType* qom,
                          int ns, cudaStream_t stream) const;
-  /** X-right outflow face: rhohat = 0 on every cell beyond the reference
-   *  node x_s (the cell straddling it, the layer cells and the ghost cell),
+  /** Outflow faces: rhohat = 0 on every cell beyond the reference node x_s
+   *  (the cell straddling it, the layer cells and the ghost cell;
+   *  LayerSet::OutflowCharge),
    *  so that the charge the solve sees ends at x_s like the post-solve field
    *  copy (LayerSet::E).  Without it the solve builds the field of the
    *  straddling half cell, the copy removes it every cycle, and the Gauss
@@ -175,7 +192,7 @@ public:
    *  the moment fold. */
   int slots(GhostSet s) const { return set(s).slots; }
   const GhostRuleDev& rule(GhostSet s, int slot, int f) const {
-    return set(s).rule[slot * kFaces + f];
+    return set(s).rule[slot].face[f];
   }
   const FaceSlabs& shell(GhostSet s) const { return set(s).shell; }
   const FaceSlabs& momentPlanes() const { return momentPlanes_; }
@@ -188,27 +205,22 @@ public:
 private:
   struct SetPlan {
     bool cells = false, particle = false;
+    bool singleSource = false; // zero or a signed copy on every active face
     int slots = 1;
-    GhostRuleDev* rule = nullptr; // [slot][face]: its part of rules_ (host)
-    const GhostRuleDev* d_rule = nullptr; // the same, on the device
+    GhostSlot* rule = nullptr;         // this set's slots in rules_ (host)
+    const GhostSlot* d_rule = nullptr; // the same, on the device
     FaceSlabs shell;
   };
-  struct LayerList {
-    /** At most one operation per face; a case wall has two per y face. */
-    static constexpr int kMaxOps = kFaces;
-    bool cells = false;
-    int n = 0;
-    LayerOp op[kMaxOps];
-  };
-
   FieldBoundarySpec spec_;
   bool planned_ = false;
   SetPlan sets_[static_cast<int>(GhostSet::Count)];
-  // the rule tables of all sets, [kGhostBatchMax][kFaces] each: on the host,
-  // page-locked (copied to the device), and on the device
-  PinnedVector<GhostRuleDev> rules_;
-  GhostRuleDev* d_rules_ = nullptr;
-  LayerList layers_[static_cast<int>(LayerSet::Count)];
+  // One slot per distinct component rule, in matching host and device tables.
+  PinnedVector<GhostSlot> rules_;
+  DeviceArray<GhostSlot> d_rules_;
+  DeviceArray<GhostRead> d_reads_;
+  DeviceArray<GhostDifference> d_differences_;
+  std::vector<GhostRows> outflowRows_;
+  std::vector<PlannedLayer> layers_[static_cast<int>(LayerSet::Count)];
   RowFaces rows_;                         // conductor and inflow rows
   FaceSlabs momentPlanes_;                // particle-physical face node planes
   ImageWalls imageWalls_;                 // the wall cells of the conductors
@@ -220,7 +232,7 @@ private:
     requirePlan("a ghost set");
     return sets_[static_cast<int>(s)];
   }
-  const LayerList& list(LayerSet s) const {
+  const std::vector<PlannedLayer>& list(LayerSet s) const {
     requirePlan("a layer set");
     return layers_[static_cast<int>(s)];
   }

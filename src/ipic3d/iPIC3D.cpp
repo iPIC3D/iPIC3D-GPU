@@ -25,7 +25,9 @@
 #include "Profiler.h"
 #include "Timing.h"
 #include "debug.h"
+#include <algorithm>
 #include <stdio.h>
+#include <string_view>
 
 #if IPIC3D_COMPILE_DIAGNOSTIC_CALCULATIONS
 #include "dataAnalysis.cuh"
@@ -152,6 +154,13 @@ static void runLoop(c_Solver& KCode, Timing& timing) {
 }
 
 static int runSimulation(int argc, char** argv) {
+  char** end = std::remove(argv + 1, argv + argc, std::string_view("--check"));
+  if (end != argv + argc) {
+    *end = nullptr;
+    checkInput(static_cast<int>(end - argv), argv);
+    return 0;
+  }
+
   Timing timing;
   timing.markProgramStart();
 

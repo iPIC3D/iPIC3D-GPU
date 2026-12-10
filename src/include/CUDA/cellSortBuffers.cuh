@@ -4,9 +4,9 @@
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
 #include "particleArrayCUDA.cuh"
+#include <cstdint>
 #include <stdexcept>
 #include <string>
-#include <cstdint>
 
 // ======= Cell-sort buffers and host orchestration =======
 //
@@ -144,7 +144,8 @@ struct CellSorter {
     for (int extent : {grid.nxc, grid.nyc, grid.nzc}) {
       if (extent < 0 || (extent && cells > maxCells / extent))
         throw std::length_error("Cell sort requires nonnegative extents and at "
-                                "most " + std::to_string(maxCells) +
+                                "most " +
+                                std::to_string(maxCells) +
                                 " guarded cells per MPI rank");
       cells *= extent;
     }

@@ -73,7 +73,7 @@ Either guard prints the reason on rank 0 and calls `MPI_Abort` before the failed
 
 Because it keeps B_n on a conductor, the projection is orthogonal only where B does not cross the conductor. The B energy changes by −‖gradN2C ψ‖² − 2∮ψ B_n, so where the initial B crosses a wall it can rise (by a few percent in a cold test with y walls).
 
-Use the cleaning with the [absorbing layer](boundary-conditions.md#absorbing-layer-on-open-faces) and `sal_tangential_B = 1`. With `sal_tangential_B = 0`, or without the layer on an open X-left face or a field inflow face, those faces hold B_n at B0_n, the cleaning carries that flux into the whole box, and the code warns.
+Use the cleaning with the [absorbing layer](boundary-conditions.md#absorbing-layer-on-open-faces) and `sal_tangential_B = 1`. With `sal_tangential_B = 0`, or without the layer on a field inflow face, those faces hold B_n at B0_n, the cleaning carries that flux into the whole box, and the code warns.
 
 ## ∇·E correction
 

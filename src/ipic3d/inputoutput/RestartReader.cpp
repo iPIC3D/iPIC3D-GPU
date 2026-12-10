@@ -9,7 +9,7 @@
 #include "RestartReader.h"
 #include "BuildInfo.h"
 
-#include "CUDA/cudaTypeDef.cuh" // cudaCommonType, cudaPclType_ID
+#include "CUDA/cudaTypeDef.cuh"  // cudaCommonType, cudaPclType_ID
 #include "CUDA/planetKernel.cuh" // PlanetCharge
 #include "Grid3DCU.h"
 #include "MPIdata.h"

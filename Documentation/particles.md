@@ -29,7 +29,7 @@ On a sorting cycle the moments of the sorted particles use a cell-aware deposit 
 
 ## MPI exchange
 
-After the mover, departing particles are collected into buffers and exchanged with the neighbouring ranks until none remain in flight. Particles still in flight after the first two rounds and 2(`XLEN` + `YLEN` + `ZLEN`) more stop the run. The device arrays grow as described in [Architecture](architecture.md#memory).
+After the mover, departing particles are collected into buffers and exchanged with the neighbouring ranks until none remain in flight. On a periodic axis with a single rank along it, the mover wraps a particle that crosses a face of that axis on the GPU, so it stays out of the exchange; across a periodic axis split over several ranks, the receiving rank wraps it. Particles still in flight after the first two rounds and 2(`XLEN` + `YLEN` + `ZLEN`) more stop the run. The device arrays grow as described in [Architecture](architecture.md#memory).
 
 ## Particle IDs
 

@@ -44,6 +44,7 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `maxwell_closed_box` | 8 | Closed box, conductor edges |
 | `maxwell_conductor_modes` | 8 | Energy conservation of a vacuum standing wave between walls |
 | `maxwell_ghost_fill` | 8 | Ghost fills |
+| `particle_faces` | 8 | Particle faces: the inflow bands injected once, the host exchange (outflow, periodic wrap), the outflow copies and the wrap in the mover |
 | `halo_distributed` | 8 | CPU and GPU halo exchange, exact values |
 | `halo_self` | 1 | Halo exchange of a rank with itself |
 | `halo_distributed27` | 27 | The same on 27 ranks, registered only when `MPIEXEC_MAX_NUMPROCS` is at least 27 at configure time |

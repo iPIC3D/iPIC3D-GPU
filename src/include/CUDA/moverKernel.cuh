@@ -34,7 +34,7 @@ struct MoverCounters {
  * take by value (KERNEL_CONSTANT): device buffers, scalar species constants
  * and boundary-condition flags.
  */
-class moverParameter {
+class moverParameter : public MoverBoundaries {
 
 public:
   // device buffers
@@ -55,20 +55,7 @@ public:
   cudaParticleType invc; // 1 / c
   int NiterMover;
 
-  // The per-face arrays [6] below are in the order XLeft, XRight, YLeft,
-  // YRight, ZLeft, ZRight.
-
-  // open boundaries (OpenBC)
-  bool doOpenBC = false; // a OR of applyOpenBC
-  bool applyOpenBC[6] = {};
-  cudaCommonType deleteBoundary[6] = {};
-  cudaCommonType openBoundary[6] = {};
   ParticleIDGenerator particleIDGenerator;
-
-  // Repopulation layers of the open-inflow faces (deleteRepopulateInjection)
-  bool doRepopulateInjection = false;
-  bool doRepopulateInjectionSide[6] = {};
-  cudaCommonType repopulateBoundary[6] = {};
 
   // For sphere
   int doSphere = 0; // 0: no sphere, 1: sphere, 2: sphere2D(XZ)
@@ -77,7 +64,7 @@ public:
 
   /** The surface itself is outside the absorbing region. */
   __host__ __device__ bool insidePlanet(cudaCommonType x, cudaCommonType y,
-                                         cudaCommonType z) const {
+                                        cudaCommonType z) const {
     if (doSphere == 0)
       return false;
     const auto dx = x - sphereOrigin[0];
@@ -86,16 +73,8 @@ public:
     return dx * dx + dy * dy + dz * dz < sphereRadius * sphereRadius;
   }
 
-  // Per-face EXIT BC flags (boundary ranks only): if true, particles exiting
-  // this face are deleted on the GPU (dest=DELETE) instead of being sent via
-  // MPI
-  bool isExitBC[6] = {};
-
-  // Reflecting walls (bcPface = 1) of this rank: per axis its low and high
-  // boundary where the face reflects, -/+ infinity where it does not, and
-  // the landing tolerance of a push on a wall (pushWithWalls)
-  bool doReflect = false; // any wall
-  cudaCommonType reflectLo[3] = {}, reflectHi[3] = {};
+  // Landing tolerance of a push on a reflecting wall (pushWithWalls); the
+  // walls are MoverBoundaries::reflectLo and reflectHi
   cudaCommonType reflectTol = 0;
 
   /**
@@ -109,19 +88,14 @@ public:
                           ParticleSoADevice* pclsArrayCUDAPtr,
                           hashedSum* hashedSumArrayCUDAPtr,
                           MoverCounters* countersCUDAPtr)
-      : pclsArray(pclsArrayCUDAPtr), hashedSumArray(hashedSumArrayCUDAPtr),
+      : MoverBoundaries(pclHost->moverBoundaries()),
+        pclsArray(pclsArrayCUDAPtr), hashedSumArray(hashedSumArrayCUDAPtr),
         counters(countersCUDAPtr), dt(pclHost->timeStep_),
         qom(pclHost->chargeOverMass_), c(pclHost->speedOfLight_),
         invc(1.0 / pclHost->speedOfLight_),
         NiterMover(pclHost->numMoverIterations_) {
     if (pclHost->tracksParticleID())
       particleIDGenerator = pclHost->getParticleIDGenerator();
-    pclHost->openbc_particles_outflowInfo(&doOpenBC, applyOpenBC,
-                                          deleteBoundary, openBoundary);
-    pclHost->fillExitBCFlags(isExitBC);
-    pclHost->reflectingWalls(&doReflect, reflectLo, reflectHi);
-    pclHost->repopulate_particlesInfo(
-        &doRepopulateInjection, doRepopulateInjectionSide, repopulateBoundary);
   }
 };
 static_assert(std::is_trivially_copyable_v<moverParameter>,
@@ -138,46 +112,10 @@ static_assert(std::is_trivially_copyable_v<moverParameter>,
 #define MOVER_LAUNCH_BOUNDS
 #endif
 
-/**
- * @brief Advance one species with the standard predictor-corrector mover.
- *
- * @param moverParam The mover parameters of the species.
- * @param fieldForPcls Packed mover field buffer sampled from the grid.
- * @param grid The grid descriptor.
- */
-__global__ void MOVER_LAUNCH_BOUNDS
-moverKernel(const KERNEL_CONSTANT moverParameter moverParam,
-            cudaTypeArray1<cudaFieldType> fieldForPcls,
-            const KERNEL_CONSTANT grid3DCUDA grid);
-
-/**
- * @brief Advance one species with the adaptive-subcycling mover used for planet
- * cases.
- *
- * The timestep is split into subcycles based on the local gyroperiod and the
- * velocity update is performed in relativistic form.  Parameters as
- * moverKernel.
- */
-__global__ void MOVER_LAUNCH_BOUNDS
-moverSubcyclesKernel(const KERNEL_CONSTANT moverParameter moverParam,
-                     cudaTypeArray1<cudaFieldType> fieldForPcls,
-                     const KERNEL_CONSTANT grid3DCUDA grid);
-
-/**
- * @brief The wall pass of moverKernel: the particles it left at a reflecting
- * wall (moverParameter::wallList), pushed with the walls.  Launched over the
- * capacity of the list, after moverKernel on its stream.  Parameters as
- * moverKernel.
- */
-__global__ void
-moverWallsKernel(const KERNEL_CONSTANT moverParameter moverParam,
-                 cudaTypeArray1<cudaFieldType> fieldForPcls,
-                 const KERNEL_CONSTANT grid3DCUDA grid);
-
-/** The wall pass of moverSubcyclesKernel (see moverWallsKernel). */
-__global__ void
-moverSubcyclesWallsKernel(const KERNEL_CONSTANT moverParameter moverParam,
-                          cudaTypeArray1<cudaFieldType> fieldForPcls,
-                          const KERNEL_CONSTANT grid3DCUDA grid);
+/** Advance this species and finish the particles on its wall list. Outflow
+ *  and relativistic policies select the kernels once per launch. */
+void launchMover(const moverParameter& mover,
+                 cudaTypeArray1<cudaFieldType> fields, const grid3DCUDA& grid,
+                 uint32_t nop, bool relativistic, cudaStream_t stream);
 
 #endif // MOVER_KERNEL_CUH

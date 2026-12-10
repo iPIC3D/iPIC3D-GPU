@@ -1,14 +1,15 @@
 #ifndef INJECTION_KERNEL_CUH
 #define INJECTION_KERNEL_CUH
 
+#include "BoundaryFaces.h"
 #include "ParticleIDGenerator.cuh"
 #include "cudaTypeDef.cuh"
 #include "particleArrayCUDA.cuh"
 
 /**
  * @brief The cells of one of the 6 boundary faces
- * (ParticleCommInjection::injectionFaces): nCells cells from (ixBeg, iyBeg,
- * izBeg), z fastest.
+ * (ParticleCommInjection::makeInjectionParameter): nCells cells from (ixBeg,
+ * iyBeg, izBeg), z fastest.
  */
 struct InjectionFaceRange {
   int ixBeg, iyBeg, izBeg; // the first cell
@@ -51,11 +52,10 @@ struct injectionParameter {
   long long globalCellOffX, globalCellOffY, globalCellOffZ;
   long long globalNumCellsY, globalNumCellsZ;
 
-  // --- 6 face ranges with cumulative particle offsets ---
-  // Order: Xleft(0), Xright(1), Yleft(2), Yright(3), Zleft(4), Zright(5)
-  InjectionFaceRange faces[6];
-  int pclOffset[6];  // pclOffset[f] = sum of faces[0..f-1].nCells * nppc
-  int totalInjected; // total particles across all 6 faces
+  // --- the face ranges (Face order) with cumulative particle offsets ---
+  InjectionFaceRange faces[kFaces];
+  int pclOffset[kFaces]; // pclOffset[f] = sum of faces[0..f-1].nCells * nppc
+  int totalInjected;     // total particles across all faces
 
   ParticleIDGenerator particleIDGenerator;
 };

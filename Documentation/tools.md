@@ -4,9 +4,19 @@
 
 ## Input check
 
-`python3 scripts/ipic_preflight.py <input file>` prints most of the startup report of a run (parameters, memory estimate, warnings) without MPI or a GPU, and stops at the first error among the checks it shares with the run. It does not check the write-method, particle-selection, `AsyncOutput` and data-analysis keys, nor whether the build has the backend asked for. Its memory estimate assumes the default [`PARTICLE_ARRAY_HEADROOM`](building.md#cmake-options).
+`./iPIC3D <input file> --check` checks an input file and stops: one process, without `mpirun` and without a GPU, so it also works on a login node. It runs the checks a run makes before it builds anything, with the run's own code: the keys and their values, and the layer widths of the open faces on every rank of the decomposition, with the warning for open faces too thin for their B layers. It then prints the startup report of the run (build, topology, parameters, boundaries, constraints, memory estimate per rank) and ends with `Input check passed for N ranks`. At the first error it stops with the run's own message (exit status 1). It writes nothing and leaves the output and restart folders alone; with `restart` it also checks that a usable checkpoint exists.
 
-`scripts/` also holds unmaintained helpers of the original iPIC3D (`ipic`, `ipic-setinp`, `ipic-setjob`, ...), written for its old build.
+These checks come later in the start-up and stop only a run:
+
+- the drift of the initial particles below c: `u0`, `v0`, `w0` of each species, and the drift fields of the cases;
+- the current check of `GEMHarris` (`currentFromAmpere = 1` with a perturbation needs a drifting electron species);
+- the size of a rank for the field solver (at most 2^31 points);
+- that a restart checkpoint matches the input, for example its species;
+- that the run fits the GPU memory: compare the estimate with the GPU.
+
+If the MPI library refuses to start without its launcher, run it as one rank: `mpirun -np 1 ./iPIC3D input.inp --check` (or `srun -n 1`).
+
+The `scripts/` folder holds only unmaintained helpers of the original iPIC3D (`ipic`, `ipic-setinp`, `ipic-setjob`, ...), written for its old build.
 
 ## Benchmarks and scaling
 

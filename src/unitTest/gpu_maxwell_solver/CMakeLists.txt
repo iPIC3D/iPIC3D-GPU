@@ -108,3 +108,6 @@ add_solver_test(conductor_wall conductor-wall 120)
 add_solver_test(closed_box closed-box 90)
 add_solver_test(conductor_modes conductor-modes 120)
 add_solver_test(ghost_fill ghost-fill 90)
+
+add_unit_test(particle_faces TARGET gpuMaxwellSolverTest TIMEOUT 60
+              RANKS ${GPU_MAXWELL_MPI_PROCS} GPU ARGS --case particle-faces)

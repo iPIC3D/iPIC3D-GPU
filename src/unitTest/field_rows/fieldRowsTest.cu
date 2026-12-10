@@ -6,7 +6,8 @@
  *                          an inflow face's identity rows and E0 values, a
  *                          conductor's E_t = 0 and identity rows with its
  *                          normal row left to the operator, on the face rows
- *                          only.
+ *                          only.  Also the neutral layers of an outflow face
+ *                          (gpuNeutralizeLayers) on each of the six faces.
  *   --case layer-blend     gpuLayerOp (LAYER_BLEND), the B absorbing layer: the
  *                          normal component, left out of the mask,
  *                          bit-identical, the tangential ones blended,
@@ -24,8 +25,8 @@
  *                          enumeration on the device equal to PointList::at
  *                          on the host, empty boxes left out.
  *   --case image-boxes     maxwellImageBoxes on subdomains of 1-5 and 9
- *                          interior cells per axis, flat axes and an outflow
- *                          face: the split condition and one node shell box
+ *                          interior cells per axis, flat axes and outflow
+ *                          faces: the split condition and one node shell box
  *                          per split axis; shells and interior cover the
  *                          whole operator, each point once; the interiors
  *                          read no ghost cell and write no cell the exchange
@@ -100,6 +101,9 @@ static Vec randomVec(size_t n, std::mt19937_64& g, double lo = -1,
 // grid and constants of the tests
 constexpr int NX = 9, NY = 8, NZ = 7;
 constexpr size_t N = (size_t)NX * NY * NZ;
+// image-boxes: the outflow faces (bit f: face f, X-left first): none,
+// X-right, X-left, Y-left and Z-right, all six
+constexpr int kOutflowMasks[] = {0, 2, 1, 4 | 32, 63};
 const T kDt = 0.3, kC = 1.0, kTh = 1.0, kFourPI = 16.0 * std::atan(1.0),
         kDelt = kC * kTh * kDt;
 const T kEbc[3] = {0.11, -0.07, 0.05}; // an inflow face's E0 (open-rows)
@@ -275,7 +279,7 @@ static void testLayerBlend() {
         op.mask = skip >= 0 ? 7 & ~(1 << skip) : 7;
         op.invLayers = invNL;
         op.ascending = asc;
-        gpuLayerOp(op, d0.p, d1.p, d2.p, n, 0);
+        gpuLayerOp(PlannedLayer(op, n), d0.p, d1.p, d2.p, 0);
         const Vec r[3] = {d0.get(), d1.get(), d2.get()};
         double errBlend = 0, errNormal = 0, errOutside = 0;
         for (int i = 0; i < n[0]; i++)
@@ -619,20 +623,23 @@ static void testImageBoxes() {
   for (const int nx : sizes)
     for (const int ny : sizes)
       for (const int nz : sizes)
-        for (int outflow = 0; outflow < 2; outflow++)
+        for (const int outflow : kOutflowMasks)
           for (int flatMask = 0; flatMask < 8; flatMask++) {
             const int nc[3] = {nx, ny, nz};
             const int nn[3] = {nx + 1, ny + 1, nz + 1};
             bool flat[3], skip = false;
+            int cellStart[3], cellEnd[3];
             for (int a = 0; a < 3; a++) {
               flat[a] = (flatMask >> a) & 1;
-              skip = skip || (flat[a] && nc[a] != 3); // single cell only
+              skip = skip || (flat[a] && nc[a] != 3) || // single cell only
+                     (flat[a] && ((outflow >> (2 * a)) & 3)); // no outflow
+              cellStart[a] = (outflow >> (2 * a)) & 1 ? 0 : 1;
+              cellEnd[a] = (outflow >> (2 * a + 1)) & 1 ? nc[a] - 1 : nc[a] - 2;
             }
-            if (skip || (outflow && flat[0]))
+            if (skip)
               continue;
-            const int cellEnd[3] = {outflow ? nx - 1 : nx - 2, ny - 2, nz - 2};
             const MaxwellImageBoxes b =
-                maxwellImageBoxes(nc, cellEnd[0], flat, true);
+                maxwellImageBoxes(nc, cellStart, cellEnd, flat, true);
             configs++;
 
             int nSplit = 0;
@@ -661,7 +668,8 @@ static void testImageBoxes() {
               const PointSpan n[3] = {N.i, N.j, N.k};
               okWhole = okWhole && m[a].n == nn[a] - 2 && m[a].at(0) == 1 &&
                         m[a].at(m[a].n - 1) == nn[a] - 2 &&
-                        c[a].n == cellEnd[a] && c[a].at(0) == 1 &&
+                        c[a].n == cellEnd[a] - cellStart[a] + 1 &&
+                        c[a].at(0) == cellStart[a] &&
                         c[a].at(c[a].n - 1) == cellEnd[a] &&
                         n[a].n == nn[a] - 2 && n[a].at(0) == 1 &&
                         n[a].at(n[a].n - 1) == nn[a] - 2;
@@ -700,17 +708,21 @@ static void testImageBoxes() {
             forList(b.cellInterior, [&](int i, int j, int k) {
               const int p[3] = {i, j, k};
               for (int a = 0; a < 3; a++)
-                okSend = okSend && !flat[a] && p[a] != 1 && p[a] != nc[a] - 2 &&
-                         p[a] <= nc[a] - 2;
+                okSend = okSend && !flat[a] && p[a] >= 2 && p[a] <= nc[a] - 3;
             });
             // a shell cell reads the nodes (i..i+1)x(j..j+1)x(k..k+1): D of
-            // a MUdot shell, or the outflow ghost node plane nxn-1
+            // a MUdot shell, or an outflow face's ghost node plane (0 or
+            // n-1)
             forList(b.cellShells, [&](int i, int j, int k) {
               for (int di = 0; di < 2; di++)
                 for (int dj = 0; dj < 2; dj++)
                   for (int dk = 0; dk < 2; dk++) {
                     const int q[3] = {i + di, j + dj, k + dk};
-                    if (outflow && q[0] == nn[0] - 1)
+                    bool ghost = false;
+                    for (int a = 0; a < 3; a++)
+                      ghost = ghost || (cellStart[a] == 0 && q[a] == 0) ||
+                              (cellEnd[a] == nc[a] - 1 && q[a] == nn[a] - 1);
+                    if (ghost)
                       continue;
                     okDep = okDep && inList(b.mudotShells, q[0], q[1], q[2]);
                   }
@@ -762,8 +774,10 @@ static void testImageKernels() {
     const int nxn = nxc + 1, nyn = nyc + 1, nzn = nzc + 1;
     const size_t nC = (size_t)nxc * nyc * nzc, nN = (size_t)nxn * nyn * nzn;
     const size_t nK = 3 * (size_t)(nxn - 2) * (nyn - 2) * (nzn - 2);
+    const int cellStart[3] = {1, 1, 1};
+    const int cellEnd[3] = {sh.outflow ? nxc - 1 : nxc - 2, nyc - 2, nzc - 2};
     const MaxwellImageBoxes b =
-        maxwellImageBoxes(sh.nc, sh.outflow ? nxc - 1 : nxc - 2, sh.flat, true);
+        maxwellImageBoxes(sh.nc, cellStart, cellEnd, sh.flat, true);
     if (!b.split) {
       check(false, "shape expected to split", 1);
       continue;
@@ -875,13 +889,54 @@ static void testImageKernels() {
         okNodes ? 0 : 1);
 }
 
+// Signed species with a 1:3 density ratio on each reference line. One
+// line has no negative density and must empty. Check the untouched interior
+// too.
+static void testNeutralOutflow() {
+  const int n[3] = {NX, NY, NZ};
+  Dev qom(Vec{1., -1.});
+  for (int f = 0; f < kFaces; ++f) {
+    const int axis = faceAxis(f);
+    LayerOp op;
+    op.axis = axis;
+    op.first = faceHigh(f) ? n[axis] - 3 : 0;
+    op.last = op.first + 2;
+    op.ref = faceHigh(f) ? op.first - 1 : op.last + 1;
+    Vec rho(2 * N);
+    for (size_t q = 0; q < N; ++q) {
+      rho[q] = 1 + q;
+      rho[N + q] = -3 * rho[q];
+    }
+    int empty[3] = {};
+    empty[axis] = op.ref;
+    rho[N + at(empty[0], empty[1], empty[2])] = 0;
+    Dev device(rho);
+    gpuNeutralizeLayers(device.p, qom.p, 2, op, n, 0);
+    const Vec got = device.get();
+    for (int i = 0; i < NX; ++i)
+      for (int j = 0; j < NY; ++j)
+        for (int k = 0; k < NZ; ++k) {
+          int p[3] = {i, j, k};
+          if (p[axis] < op.first || p[axis] > op.last)
+            continue;
+          p[axis] = op.ref;
+          const size_t ref = at(p[0], p[1], p[2]), q = at(i, j, k);
+          rho[q] = rho[N + ref] == 0 ? 0 : 2 * rho[ref];
+          rho[N + q] = -rho[q];
+        }
+    check(got == rho, kFaceNames[f], got == rho ? 0 : 1);
+  }
+}
+
 int main(int argc, char** argv) {
   std::string which = "all";
   for (int a = 1; a + 1 < argc; a++)
     if (std::strcmp(argv[a], "--case") == 0)
       which = argv[a + 1];
-  if (which == "all" || which == "open-rows")
+  if (which == "all" || which == "open-rows") {
     testOpenRows();
+    testNeutralOutflow();
+  }
   if (which == "all" || which == "layer-blend")
     testLayerBlend();
   if (which == "all" || which == "mudot")

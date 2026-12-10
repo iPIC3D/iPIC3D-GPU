@@ -25,7 +25,7 @@ Every job runs one MPI rank per GPU (per GCD on the MI250X).
 At full load a rank owns 64 x 64 x 64 cells of a 10 x 10 x 10 domain, with four
 species. The A100 decks keep the grid and reduce the particles per cell, so
 both systems fill a similar fraction of their GPU memory. The memory is the
-estimate of `scripts/ipic_preflight.py`.
+estimate of the startup report (`./iPIC3D <deck> --check`).
 
 | | `mi250x` | `a100` |
 |---|---|---|
@@ -198,5 +198,5 @@ Add a folder with:
   existing ones.
 - `strong/` and `weak/` with the decks. A system with four GPUs per node can
   copy the `a100` decks, and one with eight the `mi250x` decks. Set `npcelz` so
-  that `python3 ../../scripts/ipic_preflight.py <deck>` fits the GPU memory on
+  that the memory estimate of `./iPIC3D <deck> --check` fits the GPU memory on
   the full-load decks.

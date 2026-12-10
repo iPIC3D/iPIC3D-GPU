@@ -387,44 +387,15 @@ public:
       this->output_adaptor.write("/collective/c", _col->getC());
       this->output_adaptor.write("/collective/Smooth", _col->getSmooth());
 
-      this->output_adaptor.write("/collective/bc/PfaceXright",
-                                 _col->getBcPfaceXright());
-      this->output_adaptor.write("/collective/bc/PfaceXleft",
-                                 _col->getBcPfaceXleft());
-      this->output_adaptor.write("/collective/bc/PfaceYright",
-                                 _col->getBcPfaceYright());
-      this->output_adaptor.write("/collective/bc/PfaceYleft",
-                                 _col->getBcPfaceYleft());
-      this->output_adaptor.write("/collective/bc/PfaceZright",
-                                 _col->getBcPfaceZright());
-      this->output_adaptor.write("/collective/bc/PfaceZleft",
-                                 _col->getBcPfaceZleft());
-
-      this->output_adaptor.write("/collective/bc/PHIfaceXright",
-                                 _col->getBcPHIfaceXright());
-      this->output_adaptor.write("/collective/bc/PHIfaceXleft",
-                                 _col->getBcPHIfaceXleft());
-      this->output_adaptor.write("/collective/bc/PHIfaceYright",
-                                 _col->getBcPHIfaceYright());
-      this->output_adaptor.write("/collective/bc/PHIfaceYleft",
-                                 _col->getBcPHIfaceYleft());
-      this->output_adaptor.write("/collective/bc/PHIfaceZright",
-                                 _col->getBcPHIfaceZright());
-      this->output_adaptor.write("/collective/bc/PHIfaceZleft",
-                                 _col->getBcPHIfaceZleft());
-
-      this->output_adaptor.write("/collective/bc/EMfaceXright",
-                                 _col->getBcEMfaceXright());
-      this->output_adaptor.write("/collective/bc/EMfaceXleft",
-                                 _col->getBcEMfaceXleft());
-      this->output_adaptor.write("/collective/bc/EMfaceYright",
-                                 _col->getBcEMfaceYright());
-      this->output_adaptor.write("/collective/bc/EMfaceYleft",
-                                 _col->getBcEMfaceYleft());
-      this->output_adaptor.write("/collective/bc/EMfaceZright",
-                                 _col->getBcEMfaceZright());
-      this->output_adaptor.write("/collective/bc/EMfaceZleft",
-                                 _col->getBcEMfaceZleft());
+      for (int f = 0; f < kFaces; f++) {
+        const std::string name = kFaceNames[f];
+        this->output_adaptor.write("/collective/bc/Pface" + name,
+                                   _col->getBcPface(f));
+        this->output_adaptor.write("/collective/bc/PHIface" + name,
+                                   _col->getBcPHIface(f));
+        this->output_adaptor.write("/collective/bc/EMface" + name,
+                                   _col->getBcEMface(f));
+      }
 
       for (int i = 0; i < ns; ++i) {
         const auto species = std::to_string(i);

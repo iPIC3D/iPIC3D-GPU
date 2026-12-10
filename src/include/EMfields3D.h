@@ -210,7 +210,8 @@ public:
    *        set to planetChargeDensity on the nodes of planetNodes.
    */
   void ConstantChargePlanet();
-  /** @brief Impose a constant charge in the open-boundary layers. */
+  /** @brief Impose a constant charge, sign(q) rhoINIT / 4pi, on the four
+   *  outer node planes of every open face (FieldBoundarySpec). */
   void ConstantChargeOpenBC();
   /** @brief Zero all density-related fields (used by the unit tests only). */
   void setZeroDensities();
@@ -521,7 +522,7 @@ public:
   /** The boundary of a solved node E (n arrays, triples of components): the
    *  ghost nodes (exchangeAndFill of GhostSet::ENode), then the layers of
    *  the open faces (LayerSet::E: inflow E0 or the absorbing blend, the
-   *  X-right copy).  E(n+theta) after the solve, E^n after the div(E)
+   *  outflow copy).  E(n+theta) after the solve, E^n after the div(E)
    *  correction. */
   void finishE(cudaSolverType* const* E, int n);
 
@@ -581,7 +582,7 @@ public:
   /** Maxwell operator, communication-free: A*x for use as
    * preconditioner (the Richardson sweeps of gpuBlockJacobiPrecond, run when
    * BlockJacobiSweeps > 1). Ghost cells are treated as zero, apart from the
-   * X-right ghost cell plane on an outflow face and the image ghost cells of
+   * ghost cell planes of the outflow faces and the image ghost cells of
    * the conductor faces (GhostSet::OpCellsLocal), and the boundary rows are
    * those of the full image, so the operator better matches the full
    * Maxwell image. */
@@ -724,7 +725,7 @@ public:
   void gpuSetZeroDerivedMoments();
 
   /**
-   * @brief Neutralize the species charge on the X-right open outflow layer.
+   * @brief Neutralize the species charge on the open outflow layers.
    *
    * The field solve sees the outflow layer (FieldBoundarySpec::outflowLayers)
    * as neutral. With
@@ -741,7 +742,7 @@ public:
   void gpuNeutralizeOutflowLayer();
 
   /**
-   * @brief Copy J_s and the second moments P_s over the X-right outflow layer
+   * @brief Copy J_s and the second moments P_s over the outflow layers
    * from the reference plane (zero-gradient continuation, in both
    * OutflowLayerFields modes), so the solver's current is flat across the
    * layer and the smoothing of J-hat does not carry the currents of the layer
@@ -962,17 +963,14 @@ private: // ideal drift field
    *  it. */
   void driftElectricField(double E0[3]) const;
 
-private: // X-right open boundary layer
-  // Maxwell-operator closure of the outflow face: the ghost node plane of
+private: // outflow faces
+  // Maxwell-operator closure of an outflow face: the ghost node plane of
   // the operator's node arrays copies the face (LayerSet::OutflowNodes), the
   // node-to-cell stencils evaluate the ghost cell plane (kept by the face's
-  // rule, GHOST_KEEP), and its ghost rows follow
-  // FieldBoundarySpec::outflowRows (FieldBoundary::outflowGhostRows).
-  /** Last cell plane of the operator's node-to-cell stencils: the ghost
-   *  plane nxc-1 on an outflow face, the interior nxc-2 elsewhere. */
-  int operatorCellEnd() const;
-  /** X-right outflow face: the ghost node plane of the operator's node
-   *  arrays a[0..2] := their face plane (LayerSet::OutflowNodes); no-op
+  // rule, GHOST_KEEP; FieldBoundarySpec::operatorCells), and its ghost rows
+  // follow FieldBoundarySpec::outflowRows (FieldBoundary::outflowGhostRows).
+  /** Outflow faces: the ghost node plane of the operator's node arrays
+   *  a[0..2] := their face plane (LayerSet::OutflowNodes); no-op
    *  elsewhere. */
   void outflowGhostNodes(GPUFieldArray3* const a[3]);
   /** The 10 cell arrays of the Maxwell operator (full and local image):
@@ -1167,14 +1165,6 @@ private:
   // (allocateHeatFlux)
   std::unique_ptr<pinned_array4_double> heatFlux;
 
-  // boundary conditions for EM field: 0 = perfect conductor, 1 = magnetic
-  // mirror, 2 = open
-  int bcEMfaceXright;
-  int bcEMfaceXleft;
-  int bcEMfaceYright;
-  int bcEMfaceYleft;
-  int bcEMfaceZright;
-  int bcEMfaceZleft;
   // The field boundary conditions: the spec (constructor) and the GPU plan
   // (gpuSolverAllocate), the one source of every boundary rule
   FieldBoundary bc_;

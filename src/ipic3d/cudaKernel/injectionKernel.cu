@@ -1,4 +1,5 @@
 #include "injectionKernel.cuh"
+#include "ipicmath.h" // subluminal
 
 #ifndef HIPIFLY
 #include <curand_kernel.h>
@@ -34,7 +35,7 @@ __global__ void injectionKernel(ParticleSoADevice* pclsArray,
   int localIdx = globalIdx;
   InjectionFaceRange fr = param.faces[0];
 #pragma unroll
-  for (int f = 1; f < 6; f++) {
+  for (int f = 1; f < kFaces; f++) {
     if (globalIdx >= param.pclOffset[f]) {
       localIdx = globalIdx - param.pclOffset[f];
       fr = param.faces[f];
@@ -103,7 +104,8 @@ __global__ void injectionKernel(ParticleSoADevice* pclsArray,
   } while (posX < 0.0 || posX > param.domainLengthX || posY < 0.0 ||
            posY > param.domainLengthY || posZ < 0.0 ||
            posZ > param.domainLengthZ ||
-           (velX * velX + velY * velY + velZ * velZ) > param.speedOfLightSq);
+           !subluminal(velX * velX + velY * velY + velZ * velZ,
+                       param.speedOfLightSq));
 
   // --- 6. Write 8 SoA fields (coalesced, non-overlapping with stayed prefix)
   // --- The ID field stores the particle identifier.

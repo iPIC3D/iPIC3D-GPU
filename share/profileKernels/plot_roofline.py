@@ -157,8 +157,10 @@ def read_counters(path, kernel):
     with Path(path).open(newline="") as f:
         rows = list(csv.reader(f))
     header, units = rows[0], dict(zip(rows[0], rows[1]))
+    # the function name: a kernel template is listed with its return type
+    # and template arguments, "void kernel<0>(...)"
     launches = [dict(zip(header, r)) for r in rows[2:]
-                if r[header.index("Kernel Name")].split("(")[0] == kernel]
+                if r[header.index("Kernel Name")].split("(")[0].split("<")[0].split()[-1] == kernel]
     if len(launches) != 1:
         raise ValueError(f"{path}: {len(launches)} launches of {kernel}, expected 1")
     launch = launches[0]

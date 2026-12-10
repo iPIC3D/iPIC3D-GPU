@@ -33,6 +33,7 @@
 #ifdef BATSRUS
 #include "InterfaceFluid.h"
 #endif
+#include "BoundaryFaces.h"
 #include "DataAnalysisInput.h"
 #include "Grid3DCU.h"
 #include "OutputTagConfig.h"
@@ -182,14 +183,14 @@ public:
             {XLEN, YLEN, ZLEN},
             coords,
             {Lx, Ly, Lz},
-            {PERIODICX, PERIODICY, PERIODICZ}};
+            periodicAxis};
   }
-  bool getPERIODICX() const { return (PERIODICX); }
-  bool getPERIODICY() const { return (PERIODICY); }
-  bool getPERIODICZ() const { return (PERIODICZ); }
-  bool getPERIODICX_P() const { return (PERIODICX_P); }
-  bool getPERIODICY_P() const { return (PERIODICY_P); }
-  bool getPERIODICZ_P() const { return (PERIODICZ_P); }
+  bool getPERIODICX() const { return periodicAxis[0]; }
+  bool getPERIODICY() const { return periodicAxis[1]; }
+  bool getPERIODICZ() const { return periodicAxis[2]; }
+  bool getPERIODICX_P() const { return periodicP[0]; }
+  bool getPERIODICY_P() const { return periodicP[1]; }
+  bool getPERIODICZ_P() const { return periodicP[2]; }
   double getDx() const { return (dx); }
   double getDy() const { return (dy); }
   double getDz() const { return (dz); }
@@ -235,27 +236,21 @@ public:
   double getEnergy(int nspecies) const { return (energy[nspecies]); }
   int getTestPartFlushCycle() const { return (testPartFlushCycle); }
 
-  int getBcPfaceXright() const { return (bcPfaceXright); }
-  int getBcPfaceXleft() const { return (bcPfaceXleft); }
-  int getBcPfaceYright() const { return (bcPfaceYright); }
-  int getBcPfaceYleft() const { return (bcPfaceYleft); }
-  int getBcPfaceZright() const { return (bcPfaceZright); }
-  int getBcPfaceZleft() const { return (bcPfaceZleft); }
+  /** The particle code of face f (Face order; BCparticles). */
+  int getBcPface(int f) const { return bcPface[f]; }
+  /** The field code of face f (Face order; BCfields). */
+  int getBcEMface(int f) const { return bcEMface[f]; }
+  /** The electrostatic-potential code of face f (only copied into the
+   *  output). */
+  int getBcPHIface(int f) const { return bcPHIface[f]; }
+  /** The field kind of face f where it is physical, from its two codes
+   *  (fieldKindOf: the same rule on every face). */
+  FaceKind getFieldKind(int f) const {
+    return fieldKindOf(bcEMface[f], bcPface[f]);
+  }
   bool getApplyInflowBcsEImage() const { return applyInflowBcsEImage; }
   bool getForceWallB() const { return forceWallB; }
   bool getOutflowLayerSolved() const { return outflowLayerSolved; }
-  int getBcPHIfaceXright() const { return (bcPHIfaceXright); }
-  int getBcPHIfaceXleft() const { return (bcPHIfaceXleft); }
-  int getBcPHIfaceYright() const { return (bcPHIfaceYright); }
-  int getBcPHIfaceYleft() const { return (bcPHIfaceYleft); }
-  int getBcPHIfaceZright() const { return (bcPHIfaceZright); }
-  int getBcPHIfaceZleft() const { return (bcPHIfaceZleft); }
-  int getBcEMfaceXright() const { return (bcEMfaceXright); }
-  int getBcEMfaceXleft() const { return (bcEMfaceXleft); }
-  int getBcEMfaceYright() const { return (bcEMfaceYright); }
-  int getBcEMfaceYleft() const { return (bcEMfaceYleft); }
-  int getBcEMfaceZright() const { return (bcEMfaceZright); }
-  int getBcEMfaceZleft() const { return (bcEMfaceZleft); }
   int getYes_sal() const { return (yes_sal); }
   int getN_layers_sal() const { return (n_layers_sal); }
   int getSal_tangential_B() const { return (sal_tangential_B); }
@@ -402,12 +397,6 @@ public:
   bool testparticle_output_is_off() const;
   bool field_output_is_off() const;
 
-  /*! Boundary condition selection for BCFace for the electric field components
-   */
-  int bcEx[6], bcEy[6], bcEz[6];
-  /*! Boundary condition selection for BCFace for the magnetic field components
-   */
-  int bcBx[6], bcBy[6], bcBz[6];
   string getParaviewScriptPath() const { return ParaviewScriptPath; }
 
 private:
@@ -521,13 +510,9 @@ private:
   int YLEN;
   int ZLEN;
   /*! periodicity in each direction */
-  bool PERIODICX;
-  bool PERIODICY;
-  bool PERIODICZ;
+  std::array<bool, 3> periodicAxis;
   /*! Particle periodicity in each direction */
-  bool PERIODICX_P;
-  bool PERIODICY_P;
-  bool PERIODICZ_P;
+  std::array<bool, 3> periodicP;
 
   /*! number of species */
   int ns;
@@ -613,23 +598,15 @@ private:
   /*! last cycle */
   int last_cycle;
 
-  // Particle boundary condition (BCparticles): 0 = exit, 1 = perfect mirror,
-  // 2 = open inflow, 3 = open outflow
-  /*! Boundary Condition Particles: FaceXright */
-  int bcPfaceXright;
-  /*! Boundary Condition Particles: FaceXleft */
-  int bcPfaceXleft;
-  /*! Boundary Condition Particles: FaceYright */
-  int bcPfaceYright;
-  /*! Boundary Condition Particles: FaceYleft */
-  int bcPfaceYleft;
-  /*! Boundary Condition Particles: FaceZright */
-  int bcPfaceZright;
-  /*! Boundary Condition Particles: FaceZleft */
-  int bcPfaceZleft;
+  // The boundary codes of the faces, in Face order (BoundaryFaces.h): field
+  // (BCfields), particle (BCparticles) and electrostatic potential (unused,
+  // only copied into the HDF5 output settings)
+  int bcEMface[kFaces];
+  int bcPface[kFaces];
+  int bcPHIface[kFaces];
 
-  /*! Inflow rows in the Maxwell image (default true), on the faces with
-   *  bcEMface = 2 and bcPface = 2 but X-right (FieldBoundarySpec::inflow) */
+  /*! Inflow rows in the Maxwell image (default true), on the field inflow
+   *  faces (FaceKind::Inflow) */
   bool applyInflowBcsEImage;
 
   /*! ForceWallB (default false): with Case GEM, GEMnoPert, GEMDoubleHarris or
@@ -638,41 +615,11 @@ private:
    *  boundary conditions only. */
   bool forceWallB;
 
-  /*! Fields on the X-right open outflow layer (OutflowLayerFields): true =
+  /*! Fields on the open outflow layers (OutflowLayerFields): true =
    *  "solved" (default), the solver's E and B kept, only the ghost node and
    *  ghost cell beyond the face copied from the face; false = "copy", E and B
    *  copied from the reference plane after every solve. */
   bool outflowLayerSolved;
-
-  // Electrostatic potential boundary condition: unused, only copied into the
-  // HDF5 output settings
-  /*! Boundary Condition Electrostatic Potential: FaceXright */
-  int bcPHIfaceXright;
-  /*! Boundary Condition Electrostatic Potential:FaceXleft */
-  int bcPHIfaceXleft;
-  /*! Boundary Condition Electrostatic Potential:FaceYright */
-  int bcPHIfaceYright;
-  /*! Boundary Condition Electrostatic Potential:FaceYleft */
-  int bcPHIfaceYleft;
-  /*! Boundary Condition Electrostatic Potential:FaceZright */
-  int bcPHIfaceZright;
-  /*! Boundary Condition Electrostatic Potential:FaceZleft */
-  int bcPHIfaceZleft;
-
-  // Field boundary condition: 0 = perfect conductor, 1 = perfect magnetic
-  // conductor, 2 = open
-  /*! Boundary Condition EM Field: FaceXright */
-  int bcEMfaceXright;
-  /*! Boundary Condition EM Field: FaceXleft */
-  int bcEMfaceXleft;
-  /*! Boundary Condition EM Field: FaceYright */
-  int bcEMfaceYright;
-  /*! Boundary Condition EM Field: FaceYleft */
-  int bcEMfaceYleft;
-  /*! Boundary Condition EM Field: FaceZright */
-  int bcEMfaceZright;
-  /*! Boundary Condition EM Field: FaceZleft */
-  int bcEMfaceZleft;
 
   /*! Absorbing Boundary Condition EM Field: yes or no */
   int yes_sal;

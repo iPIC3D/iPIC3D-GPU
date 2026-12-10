@@ -13,9 +13,11 @@
 
 #include "Collective.h"
 #include "GPUFieldBoundary.cuh"
+#include "RankSplit.h"
 #include "VCtopology3D.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -26,69 +28,107 @@
 //  The spec
 // =========================================================================
 
+namespace {
+
+FieldBoundarySpec checkedLayerLayout(const Collective& col,
+                                     const VirtualTopology3D& topology,
+                                     const int coords[3], const int cells[3],
+                                     int rank) {
+  FieldBoundarySpec s;
+  for (int a = 0; a < 3; ++a) {
+    s.cells[a] = cells[a];
+    s.nodes[a] = cells[a] + 1;
+    s.periodic[a] = topology.getPeriods(a);
+    if (!s.periodic[a]) {
+      if (coords[a] == 0)
+        s.face[2 * a].kind = col.getFieldKind(2 * a);
+      if (coords[a] == topology.getDims()[a] - 1)
+        s.face[2 * a + 1].kind = col.getFieldKind(2 * a + 1);
+    }
+  }
+  s.sal = col.getYes_sal() != 0;
+  s.salLayers = col.getN_layers_sal();
+  s.salTangentialB = col.getSal_tangential_B() != 0;
+  s.inflowRows = col.getApplyInflowBcsEImage() != 0;
+  s.outflowSolved = col.getOutflowLayerSolved();
+
+  // The open-face layer operations index their layer count directly
+  // (n_layers_sal, or outflowLayers on an outflow face): it has to fit the
+  // local extent, with one untouched reference layer beyond a copy
+  auto validate = [&](int f, int layers, int minLayers, int maxLayers,
+                      const char* field) {
+    if (layers >= minLayers && layers <= maxLayers)
+      return;
+    std::cerr << "ERROR: invalid layer count " << layers << " for " << field
+              << " at " << kFaceNames[f] << " on rank " << rank
+              << " (n_layers_sal=" << s.salLayers << ", valid local range ["
+              << minLayers << "," << maxLayers << "])" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+  };
+  for (int f = 0; f < kFaces; ++f) {
+    const int a = faceAxis(f), opposite = f ^ 1;
+    // The E layers run after the halo exchange (finishE).  With a neighbour
+    // rank across the axis they end before the nodes both ranks hold, the
+    // shared node and the neighbour's ghost beyond it, so that both ranks
+    // keep the same E there: at least layers + 1 cells per rank
+    const bool besideRank = s.face[opposite].kind == FaceKind::Neighbour;
+    const int eLayersMax = s.nodes[a] - (besideRank ? 4 : 1);
+    if (s.inflow(f))
+      validate(f, s.salLayers, int(s.sal), eLayersMax,
+               besideRank ? "electric inflow beside a neighbour rank"
+                          : "electric inflow");
+    if (s.outflow(f)) {
+      // The reference node must be interior and outside both moment copies.
+      const int other = s.outflow(opposite) ? s.outflowLayers() : 0;
+      validate(f, s.outflowLayers(), 0, s.nodes[a] - 3 - other,
+               "outflow moments");
+      if (besideRank)
+        validate(f, s.outflowCopyLayers(), 0, eLayersMax,
+                 "outflow E copy beside a neighbour rank");
+    }
+    if (s.openBLayers(f)) {
+      if (s.openBCopy(f)) {
+        const int other =
+            s.openBCopy(opposite) ? s.magneticCopyLayers(opposite) : 0;
+        validate(f, s.magneticCopyLayers(f), 0, s.cells[a] - 3 - other,
+                 "magnetic copy");
+      } else {
+        validate(f, s.salLayers, int(s.sal), s.cells[a] - 1, "magnetic layers");
+      }
+    }
+  }
+  return s;
+}
+
+} // namespace
+
 FieldBoundarySpec FieldBoundarySpec::build(const Collective& col,
                                            const VirtualTopology3D& vct,
                                            const int cells[3],
                                            const double E0[3], double yStart,
                                            double dy) {
-  FieldBoundarySpec s;
-  const int neighbour[kFaces] = {
-      vct.getXleft_neighbor(), vct.getXright_neighbor(),
-      vct.getYleft_neighbor(), vct.getYright_neighbor(),
-      vct.getZleft_neighbor(), vct.getZright_neighbor()};
-  const int neighbourP[kFaces] = {
-      vct.getXleft_neighbor_P(), vct.getXright_neighbor_P(),
-      vct.getYleft_neighbor_P(), vct.getYright_neighbor_P(),
-      vct.getZleft_neighbor_P(), vct.getZright_neighbor_P()};
-  const int bcEM[kFaces] = {col.getBcEMfaceXleft(), col.getBcEMfaceXright(),
-                            col.getBcEMfaceYleft(), col.getBcEMfaceYright(),
-                            col.getBcEMfaceZleft(), col.getBcEMfaceZright()};
-  const int bcP[kFaces] = {col.getBcPfaceXleft(), col.getBcPfaceXright(),
-                           col.getBcPfaceYleft(), col.getBcPfaceYright(),
-                           col.getBcPfaceZleft(), col.getBcPfaceZright()};
-  for (int f = 0; f < kFaces; f++) {
-    FaceSpec& face = s.face[f];
-    face.bcEM = bcEM[f];
-    face.bcP = bcP[f];
-    face.particlePhysical = neighbourP[f] == MPI_PROC_NULL;
-    face.kind = neighbour[f] != MPI_PROC_NULL ? FaceKind::Neighbour
-                : bcEM[f] == 0                ? FaceKind::Conductor
-                : bcEM[f] == 2                ? FaceKind::Open
-                                              : FaceKind::Mirror;
-  }
-  const bool periodic[3] = {vct.getPERIODICX(), vct.getPERIODICY(),
-                            vct.getPERIODICZ()};
   const int self = vct.getCartesian_rank();
-  for (int a = 0; a < 3; a++) {
-    s.cells[a] = cells[a];
-    s.nodes[a] = cells[a] + 1;
-    s.periodic[a] = periodic[a];
-    s.flat[a] = cells[a] - 2 == 1 && neighbour[2 * a] == self &&
-                neighbour[2 * a + 1] == self;
+  auto s = checkedLayerLayout(col, vct, vct.getCoordinates(), cells, self);
+  for (int a = 0; a < 3; ++a) {
+    s.flat[a] = cells[a] - 2 == 1 && vct.neighbour(2 * a) == self &&
+                vct.neighbour(2 * a + 1) == self;
+    s.conductorAxis[a] = !s.periodic[a] &&
+                         col.getBcEMface(2 * a) == BCfields::CONDUCTOR &&
+                         col.getBcEMface(2 * a + 1) == BCfields::CONDUCTOR;
+  }
+  for (int f = 0; f < kFaces; f++) {
+    s.face[f].particlePhysical = vct.neighbourP(f) == MPI_PROC_NULL;
+    const int nb = vct.neighbour(f);
+    s.outflowRows[f] = nb == MPI_PROC_NULL ? GHOST_ROW_KEEP
+                       : nb == self        ? GHOST_ROW_PERIODIC
+                                           : GHOST_ROW_ADJACENT;
   }
 
-  s.sal = col.getYes_sal() != 0;
-  s.salLayers = col.getN_layers_sal();
-  s.salTangentialB = col.getSal_tangential_B() != 0;
-  s.inflowRows = col.getApplyInflowBcsEImage() != 0;
   for (int c = 0; c < 3; c++)
     s.E0[c] = E0[c];
   s.B0[0] = col.getB0x();
   s.B0[1] = col.getB0y();
   s.B0[2] = col.getB0z();
-  s.outflowXright = s.face[FACE_XR].open() &&
-                    s.face[FACE_XR].bcP == BCparticles::OPEN_OUTFLOW;
-  s.outflowLayers = s.outflowXright
-                        ? std::max(BCparticles::kOpenFaceLayers, s.salLayers)
-                        : s.salLayers;
-  s.outflowCopyLayers =
-      s.outflowXright && col.getOutflowLayerSolved() ? 0 : s.outflowLayers;
-  for (int r = 0; r < 4; r++) {
-    const int nb = neighbour[FACE_YL + r];
-    s.outflowRows[r] = nb == MPI_PROC_NULL ? GHOST_ROW_KEEP
-                       : nb == self        ? GHOST_ROW_PERIODIC
-                                           : GHOST_ROW_ADJACENT;
-  }
 
   const std::string& simCase = col.getCase();
   // the case's B forced on the wall layers only with ForceWallB
@@ -102,37 +142,44 @@ FieldBoundarySpec FieldBoundarySpec::build(const Collective& col,
   s.dy = dy;
   s.halfLy = col.getLy() / 2.0;
   s.delta = col.getDelta();
-
-  // The open-face layer operations index their layer count directly
-  // (n_layers_sal, or outflowLayers on X-right): it has to fit the local
-  // extent, with one untouched reference layer beyond a copy
-  auto validate = [&](bool active, int layers, int extent, int reserved,
-                      const char* field, int f) {
-    static const char* const kFaceName[kFaces] = {
-        "X-left", "X-right", "Y-left", "Y-right", "Z-left", "Z-right"};
-    const int minLayers = s.sal ? 1 : 0, maxLayers = extent - reserved;
-    if (!active || (layers >= minLayers && layers <= maxLayers))
-      return;
-    std::cerr << "ERROR: invalid boundary layer count " << layers
-              << " (n_layers_sal=" << s.salLayers << ") for " << field << " "
-              << kFaceName[f] << " open boundary on rank " << self
-              << "; valid local range is [" << minLayers << "," << maxLayers
-              << "] for extent " << extent << std::endl;
-    MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
-  };
-  for (int f = 0; f < kFaces; f++) {
-    const int a = faceAxis(f);
-    // E: the inflow faces blend toward or set E0, the X-right outflow face
-    // copies a reference plane
-    if (f == FACE_XR)
-      validate(s.outflowXright, s.outflowLayers, s.nodes[a], 2, "electric", f);
-    else
-      validate(s.inflow(f), s.salLayers, s.nodes[a], 1, "electric", f);
-    // B, only for extents greater than 10 (openBLayers)
-    validate(s.openBLayers(f), f == FACE_XR ? s.outflowLayers : s.salLayers,
-             s.cells[a], s.openBCopy(f) ? 2 : 1, "magnetic", f);
-  }
   return s;
+}
+
+void FieldBoundarySpec::checkLayout(const Collective& col,
+                                    const VirtualTopology3D& topology) {
+  const int globalCells[] = {col.getNxc(), col.getNyc(), col.getNzc()};
+  const int ranks = topology.getNprocs();
+  // Each width depends only on the two faces and the local cell count along
+  // its axis. The first and last Cartesian ranks cover all six faces,
+  // including the smaller remainder on the last rank of an uneven split.
+  for (int rank : {0, ranks - 1}) {
+    int coords[3], cells[3];
+    for (int a = 0; a < 3; ++a) {
+      const RankSplit split{globalCells[a], topology.getDims()[a]};
+      coords[a] = rank == 0 ? 0 : split.ranks - 1;
+      cells[a] = split.cellsOf(coords[a]) + 2;
+    }
+    const FieldBoundarySpec s =
+        checkedLayerLayout(col, topology, coords, cells, rank);
+    // The open-face B layers are skipped on a rank too thin for them, a
+    // gate meant for the flat direction of a 2D run (one cell): flag a
+    // thinner split of any other direction, the low faces on the first
+    // rank, the high ones on the last
+    for (int f = 0; f < kFaces; ++f) {
+      const int a = faceAxis(f);
+      if ((rank == ranks - 1) == faceHigh(f) && s.face[f].open() &&
+          !s.openBLayers(f) && globalCells[a] > 1)
+        std::cout << "WARNING: open face " << kFaceNames[f] << " has "
+                  << s.cells[a] - 2 << " cells per rank along " << "xyz"[a]
+                  << ": the open-face B treatment needs at least "
+                  << kOpenBLayersMinCells << " and is skipped; use fewer "
+                  << "ranks along " << "xyz"[a] << " (at least "
+                  << kOpenBLayersMinCells << " cells per rank on that face)"
+                  << std::endl;
+    }
+    if (ranks == 1)
+      break;
+  }
 }
 
 // =========================================================================
@@ -145,6 +192,9 @@ constexpr GhostRuleDev kKeep{};
 GhostRuleDev ruleOf(int kind) {
   GhostRuleDev r;
   r.kind = kind;
+  r.copy = kind == GHOST_EVEN_NODE ? 2 : 1;
+  if (kind == GHOST_ODD_CELL)
+    r.value = -0.0; // -0 - x preserves the sign of -x, even for zero
   return r;
 }
 GhostRuleDev constRule(cudaSolverType value) {
@@ -167,6 +217,78 @@ GhostRuleDev imageNode(bool odd) {
 }
 GhostRuleDev imageCell(bool odd) {
   return ruleOf(odd ? GHOST_ODD_CELL : GHOST_EVEN_CELL);
+}
+
+/** The expressions of the regions of a slot, appended to reads and
+ *  differences: the rules of the faces holding a point composed in (rank,
+ *  axis) order, the last one outermost, each rule a read or the difference
+ *  of its formula (GhostRule), operands in that order.  deviceSlot: the slot
+ *  on the device, whose rule values the constant reads point to. */
+void buildGhostExpressions(GhostSlot& slot, const GhostSlot* deviceSlot,
+                           const int n[3], PinnedVector<GhostRead>& reads,
+                           PinnedVector<GhostDifference>& differences) {
+  using Coord = std::array<int, 3>;
+  const Coord fieldStride = {n[1] * n[2], n[2], 1};
+  for (int region = 1; region < int(std::size(slot.region)); ++region) {
+    auto& expr = slot.region[region];
+    int faces[3], count = 0, activeRegion = 0;
+    for (int a = 0, digit = 1; a < 3; ++a, digit *= 3) {
+      const int side = region / digit % 3, f = 2 * a + side - 1;
+      if (side && slot.face[f].kind != GHOST_KEEP) {
+        faces[count++] = f;
+        activeRegion += side * digit;
+      }
+    }
+    if (activeRegion != region) {
+      expr = slot.region[activeRegion];
+      continue;
+    }
+    std::stable_sort(faces, faces + count, [&](int f, int g) {
+      return slot.face[f].rank < slot.face[g].rank;
+    });
+    expr.firstRead = reads.size();
+    expr.firstDifference = differences.size();
+    const auto read = [&](const cudaSolverType* source, Coord stride, Coord p) {
+      const int offset = p[0] * stride[0] + p[1] * stride[1] + p[2] * stride[2];
+      reads.push_back({source, {stride[0], stride[1], stride[2]}, offset});
+      return expr.reads++;
+    };
+    const auto subtract = [&](unsigned char scale, unsigned char lhs,
+                              unsigned char rhs) {
+      differences.push_back({lhs, rhs, scale});
+      return kGhostLeaves + expr.differences++;
+    };
+    const auto build = [&](const auto& self, int depth, Coord p) -> int {
+      if (depth == 0)
+        return read(nullptr, fieldStride, p);
+      const int f = faces[depth - 1], a = faceAxis(f);
+      const auto& r = slot.face[f];
+      const auto inward = [&](int m) {
+        Coord next = p;
+        next[a] += faceHigh(f) ? -m : m;
+        return self(self, depth - 1, next);
+      };
+      switch (r.kind) {
+      case GHOST_ZERO:
+      case GHOST_CONST:
+        return read(&deviceSlot->face[f].value, {}, p);
+      case GHOST_ODD_CELL:
+        return subtract(1, read(&deviceSlot->face[f].value, {}, p), inward(1));
+      case GHOST_ODD_NODE:
+        return subtract(2, inward(1), inward(2));
+      case GHOST_WALL: {
+        const int slow = slowAxis(a), fast = fastAxis(a);
+        Coord stride{};
+        stride[slow] = n[fast];
+        stride[fast] = 1;
+        return subtract(1, read(r.wall, stride, p), inward(1));
+      }
+      default: // even cell/node or copy: one inward value
+        return inward(r.copy);
+      }
+    };
+    build(build, count, {});
+  }
 }
 
 /** The GEM and ForceFree wall profiles on side s (0 low, 1 high): {B0x
@@ -201,8 +323,7 @@ GhostBatch batchOf(cudaSolverType* const* p, int n) {
 
 /** E on a physical face (component c, face axis n): a perfect conductor is
  *  the image of E in the wall, E_n even and E_t odd about the face node (E_t
- *  = 0 there); elsewhere Collective's codes, E_n 0 and E_t a copy of the
- *  face node. */
+ *  = 0 there); elsewhere E_n 0 and E_t a copy of the face node. */
 GhostRuleDev eNodeRule(const FaceSpec& face, int c, int n) {
   if (face.conductor())
     return imageNode(imageOdd(Image::Polar, c, n));
@@ -210,20 +331,20 @@ GhostRuleDev eNodeRule(const FaceSpec& face, int c, int n) {
 }
 
 /** Node B: on a conductor the image of B in the wall, B_t even and B_n odd
- *  about the face value (frozen there); elsewhere Collective's codes, B_n a
- *  copy of the face node and B_t 0. */
+ *  about the face value (frozen there); elsewhere B_n a copy of the face
+ *  node and B_t 0. */
 GhostRuleDev bNodeRule(const FaceSpec& face, int c, int n) {
   if (face.conductor())
     return imageNode(imageOdd(Image::Axial, c, n));
   return ruleOf(c == n ? GHOST_EVEN_CELL : GHOST_ZERO);
 }
 
-/** Cell B, Collective's codes: on a conductor B_n 0 (replaced by the wall
- *  rule) and B_t a copy of the first cell; elsewhere B_n a copy, B_t 0. */
+/** Cell B, the base codes (copyMagneticGhost): on a conductor B_n 0
+ *  (replaced by the wall rule) and B_t a copy of the first cell; elsewhere
+ *  B_n a copy, B_t 0. */
 GhostRuleDev bCellCode(const FaceSpec& face, int c, int n) {
-  if (face.conductor())
-    return ruleOf(c == n ? GHOST_ZERO : GHOST_EVEN_CELL);
-  return ruleOf(c == n ? GHOST_EVEN_CELL : GHOST_ZERO);
+  return ruleOf(copyMagneticGhost(face.conductor(), c, n) ? GHOST_EVEN_CELL
+                                                          : GHOST_ZERO);
 }
 
 } // namespace
@@ -235,10 +356,10 @@ GhostRuleDev bCellCode(const FaceSpec& face, int c, int n) {
 FieldBoundary::~FieldBoundary() { releaseDevice(); }
 
 void FieldBoundary::releaseDevice() {
-  if (d_rules_)
-    cudaErrChk(cudaFree(d_rules_));
-  d_rules_ = nullptr;
-  PinnedVector<GhostRuleDev>().swap(rules_);
+  d_rules_.free();
+  d_reads_.free();
+  d_differences_.free();
+  PinnedVector<GhostSlot>().swap(rules_);
   for (SetPlan& P : sets_) {
     P.rule = nullptr;
     P.d_rule = nullptr;
@@ -267,8 +388,7 @@ void FieldBoundary::buildPlan() {
   for (int f = 0; f < kFaces; f++)
     if (S.face[f].conductor()) {
       const int a = faceAxis(f);
-      wall_[f] =
-          GPUFieldArray3(1, cells[a == 0 ? 1 : 0], cells[a == 2 ? 1 : 2]);
+      wall_[f] = GPUFieldArray3(1, cells[slowAxis(a)], cells[fastAxis(a)]);
     }
 
   // ---- case-wall profiles ----
@@ -278,10 +398,8 @@ void FieldBoundary::buildPlan() {
 
   // ---- ghost sets ----
   // The rules of all sets in one host table, a part of it per set.
-  const size_t rulesPerSet = (size_t)kGhostBatchMax * kFaces;
-  rules_.assign(std::size(sets_) * rulesPerSet, kKeep);
-  for (size_t s = 0; s < std::size(sets_); s++)
-    sets_[s].rule = rules_.data() + s * rulesPerSet;
+  // Keep the host pointers stable as each set claims exactly its slots.
+  rules_.reserve(std::size(sets_) * kGhostBatchMax);
   // A set is a sequence of passes: a pass gives the rule of (slot, face),
   // GHOST_KEEP for none, and the last rule of a face wins; its rank, the
   // index of its pass, orders the composition at edges
@@ -293,6 +411,9 @@ void FieldBoundary::buildPlan() {
     P.cells = onCells;
     P.particle = particle;
     P.slots = slots;
+    const auto first = rules_.size();
+    rules_.resize(first + slots);
+    P.rule = rules_.data() + first;
     bool active[kFaces] = {};
     for (int slot = 0; slot < slots; slot++)
       for (int f = 0; f < kFaces; f++) {
@@ -306,10 +427,25 @@ void FieldBoundary::buildPlan() {
           rank++;
         };
         (take(passes(slot, f)), ...);
-        P.rule[slot * kFaces + f] = r;
+        P.rule[slot].face[f] = r;
         active[f] = active[f] || r.kind != GHOST_KEEP;
       }
     P.shell = ghostShell(onCells ? cells : nodes, active);
+    // Rules that are all 0 or a signed copy of one point compose in any
+    // order (k_fillSingleSource), but for the sign of a 0 under an odd rule:
+    // a set with both takes the expressions, which keep it
+    bool zero = false, odd = false;
+    P.singleSource = true;
+    for (int f = 0; f < kFaces; ++f)
+      for (int slot = 0; active[f] && slot < slots; ++slot) {
+        const int kind = P.rule[slot].face[f].kind;
+        zero |= kind == GHOST_ZERO;
+        odd |= kind == GHOST_ODD_CELL;
+        P.singleSource &= kind == GHOST_ZERO || kind == GHOST_EVEN_CELL ||
+                          kind == GHOST_ODD_CELL || kind == GHOST_EVEN_NODE ||
+                          kind == GHOST_COPY;
+      }
+    P.singleSource &= !(zero && odd);
   };
   // the faces a rule may act on: physical in the set's topology
   auto physical = [&](int f) { return S.face[f].physical(); };
@@ -332,7 +468,7 @@ void FieldBoundary::buildPlan() {
     return conductor(f) ? bNodeRule(S.face[f], c, faceAxis(f)) : kKeep;
   });
 
-  // Cell B.  The passes: Collective's codes, the ghost layer of the open
+  // Cell B.  The passes: the base codes, the ghost layer of the open
   // faces, the case walls, the conductor wall (B_n odd about W).
   const auto codes = [&](int c, int f) {
     return physical(f) ? bCellCode(S.face[f], c, faceAxis(f)) : kKeep;
@@ -344,7 +480,7 @@ void FieldBoundary::buildPlan() {
     if (!S.openBLayers(f))
       return kKeep;
     if (S.openBCopy(f))
-      return copyRule((f == FACE_XR ? S.outflowCopyLayers : S.salLayers) + 1);
+      return copyRule(S.magneticCopyLayers(f) + 1);
     if (S.sal && S.salTangentialB && c == faceAxis(f))
       return kKeep;
     return constRule(S.B0[c]);
@@ -395,10 +531,10 @@ void FieldBoundary::buildPlan() {
   // E_c (the derivative along the normal reverses the parity of E_c) and the
   // charge-like div(mu E), odd; the face rows are then the interior rows of
   // the image, whose Gauss term sums by parts up to the wall.  Other physical
-  // faces: gradients 0, div(mu E) a copy.  An X-right outflow face keeps the
-  // ghost plane its stencils computed.
+  // faces: gradients 0, div(mu E) a copy.  An outflow face keeps the ghost
+  // plane its stencils computed.
   const auto opCode = [&](int a, int f) {
-    if (f == FACE_XR && S.outflowXright)
+    if (S.outflow(f))
       return kKeep;
     const int n = faceAxis(f);
     if (conductor(f))
@@ -413,9 +549,7 @@ void FieldBoundary::buildPlan() {
   // too), then the conductor faces as in OpCells
   define(
       GhostSet::OpCellsLocal, true, false, 10,
-      [&](int, int f) {
-        return f == FACE_XR && S.outflowXright ? kKeep : ruleOf(GHOST_ZERO);
-      },
+      [&](int, int f) { return S.outflow(f) ? kKeep : ruleOf(GHOST_ZERO); },
       [&](int a, int f) { return conductor(f) ? opCode(a, f) : kKeep; });
 
   // The derived moments the field solve reads (particle topology): the
@@ -455,13 +589,19 @@ void FieldBoundary::buildPlan() {
   });
   define(GhostSet::Psi, false, false, 1);
 
-  // the rule tables on the device
-  const size_t ruleBytes = rules_.size() * sizeof(GhostRuleDev);
-  cudaErrChk(cudaMalloc(&d_rules_, ruleBytes));
-  cudaErrChk(
-      cudaMemcpy(d_rules_, rules_.data(), ruleBytes, cudaMemcpyHostToDevice));
-  for (SetPlan& P : sets_)
-    P.d_rule = d_rules_ + (P.rule - rules_.data());
+  d_rules_ = DeviceArray<GhostSlot>(rules_.size());
+  PinnedVector<GhostRead> reads;
+  PinnedVector<GhostDifference> differences;
+  for (SetPlan& P : sets_) {
+    P.d_rule = d_rules_.devPtr() + (P.rule - rules_.data());
+    if (!P.singleSource)
+      for (int i = 0; i < P.slots; ++i)
+        buildGhostExpressions(P.rule[i], P.d_rule + i, P.shell.n, reads,
+                              differences);
+  }
+  d_rules_.copyFromHost(rules_.data());
+  d_reads_ = DeviceArray<GhostRead>::fromHost(reads);
+  d_differences_ = DeviceArray<GhostDifference>::fromHost(differences);
 
   // ---- rows of the Maxwell system ----
   {
@@ -522,37 +662,24 @@ void FieldBoundary::buildPlan() {
     op.ref = faceHigh(f) ? extent - 2 - layers : layers + 1;
     return op;
   };
-  // B and CaseCells are on the cells, the other sets on the nodes
-  for (int id = 0; id < static_cast<int>(LayerSet::Count); id++) {
-    layers_[id].n = 0;
-    layers_[id].cells = id == static_cast<int>(LayerSet::B) ||
-                        id == static_cast<int>(LayerSet::CaseCells);
-  }
+  for (auto& ops : layers_)
+    ops.clear();
   auto push = [&](LayerSet id, const LayerOp& op) {
-    LayerList& L = layers_[static_cast<int>(id)];
-    if (L.n >= LayerList::kMaxOps) {
-      std::cerr << "ERROR: FieldBoundary: too many layer operations\n";
-      MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
-    }
-    L.op[L.n++] = op;
+    const bool onCells = id == LayerSet::B || id == LayerSet::CaseCells ||
+                         id == LayerSet::OutflowCharge;
+    layers_[static_cast<int>(id)].emplace_back(op, onCells ? cells : nodes);
   };
 
-  // E after the solve: the inflow faces hold E0 (or blend toward it) on the
-  // node layers 0..N, X-left first, then the X-right outflow copy, then the
-  // Y and Z inflow faces
-  {
-    auto inflowE = [&](int f) {
-      if (!S.inflow(f))
-        return;
-      const int extent = nodes[faceAxis(f)];
+  // E after the solve, face by face (at an edge the later face writes the
+  // shared nodes): an inflow face holds E0 (or blends toward it) on the node
+  // layers 0..N, an outflow face copies its reference plane
+  for (int f = 0; f < kFaces; f++) {
+    const int extent = nodes[faceAxis(f)];
+    if (S.inflow(f))
       push(LayerSet::E,
            S.sal ? blend(f, extent, S.E0, 7) : set3(f, extent, N, S.E0));
-    };
-    inflowE(FACE_XL);
-    if (S.outflowXright)
-      push(LayerSet::E, copy(FACE_XR, nodes[0], S.outflowCopyLayers));
-    for (int f = FACE_YL; f < kFaces; f++)
-      inflowE(f);
+    else if (S.outflow(f))
+      push(LayerSet::E, copy(f, extent, S.outflowCopyLayers()));
   }
   // cell B after Faraday's law, on the open faces with layers (openBLayers)
   for (int f = 0; f < kFaces; f++) {
@@ -561,8 +688,7 @@ void FieldBoundary::buildPlan() {
     const int a = faceAxis(f), extent = cells[a];
     const int mask = S.salTangentialB ? 7 & ~(1 << a) : 7;
     if (S.openBCopy(f))
-      push(LayerSet::B,
-           copy(f, extent, f == FACE_XR ? S.outflowCopyLayers : N));
+      push(LayerSet::B, copy(f, extent, S.magneticCopyLayers(f)));
     else if (S.sal)
       push(LayerSet::B, blend(f, extent, S.B0, mask));
     else
@@ -606,11 +732,42 @@ void FieldBoundary::buildPlan() {
         push(LayerSet::CaseCells, layer(j2, j2, 0, p[3], 4));
       }
     }
-  // the X-right outflow face: the operator's ghost node plane (a copy of the
-  // face plane) and the moments on the outflow layer
-  if (S.outflowXright) {
-    push(LayerSet::OutflowNodes, copy(FACE_XR, nodes[0], 0));
-    push(LayerSet::OutflowMoments, copy(FACE_XR, nodes[0], S.outflowLayers));
+  // the outflow faces: the operator's ghost node plane (a copy of the face
+  // plane), the moments on the outflow layer, and no predicted charge on
+  // the cells beyond the reference plane (node n-2-L, or L+1 on a low face),
+  // the ghost cell included
+  outflowRows_.clear();
+  for (int f = 0; f < kFaces; f++) {
+    if (!S.outflow(f))
+      continue;
+    const int a = faceAxis(f), L = S.outflowLayers();
+    push(LayerSet::OutflowNodes, copy(f, nodes[a], 0));
+    push(LayerSet::OutflowMoments, copy(f, nodes[a], L));
+    LayerOp charge; // its first array set to target[0] = 0
+    range(f, cells[a], L, charge);
+    charge.mask = 1;
+    push(LayerSet::OutflowCharge, charge);
+    // Fill the slower transverse rows first. The faster rows then read
+    // their corners from the completed slower rows on the same stream.
+    const int u = slowAxis(a), w = fastAxis(a);
+    const int stride[] = {cells[1] * cells[2], cells[2], 1};
+    const int base = (faceHigh(f) ? cells[a] - 1 : 0) * stride[a];
+    const auto planRows = [&](int r, int span, int first, int count) {
+      GhostRows op{stride[span], count};
+      const int origin = base + first * op.stride;
+      for (int side = 0; side < 2; ++side) {
+        const int kind = S.outflowRows[2 * r + side];
+        if (kind == GHOST_ROW_KEEP)
+          continue;
+        const bool fromHigh = (kind == GHOST_ROW_PERIODIC) != bool(side);
+        op.dst[op.rows] = origin + (side ? cells[r] - 1 : 0) * stride[r];
+        op.src[op.rows++] = origin + (fromHigh ? cells[r] - 2 : 1) * stride[r];
+      }
+      if (op.rows && count > 0)
+        outflowRows_.push_back(op);
+    };
+    planRows(u, w, 1, cells[w] - 2);
+    planRows(w, u, 0, cells[u]);
   }
   planned_ = true;
 }
@@ -632,7 +789,9 @@ void FieldBoundary::fill(GhostSet s, cudaSolverType* const* p, int n,
   GhostBatch b = batchOf(p, n);
   b.slots = P.slots;
   b.rules = P.d_rule;
-  gpuFillGhosts(b, P.shell, stream);
+  b.reads = d_reads_.devPtr();
+  b.differences = d_differences_.devPtr();
+  gpuFillGhosts(b, P.shell, stream, P.singleSource);
 }
 
 void FieldBoundary::imageRows(cudaSolverType* im,
@@ -657,10 +816,8 @@ void FieldBoundary::zeroTangential(cudaSolverType* const v[3],
 
 void FieldBoundary::layers(LayerSet s, cudaSolverType* X, cudaSolverType* Y,
                            cudaSolverType* Z, cudaStream_t stream) const {
-  const LayerList& L = list(s);
-  const int* n = L.cells ? spec_.cells : spec_.nodes;
-  for (int i = 0; i < L.n; i++)
-    gpuLayerOp(L.op[i], X, Y, Z, n, stream);
+  for (const auto& op : list(s))
+    gpuLayerOp(op, X, Y, Z, stream);
 }
 
 void FieldBoundary::sourceCellB(cudaSolverType* const Bc[3],
@@ -695,33 +852,22 @@ void FieldBoundary::foldMoments(cudaSolverType* const* d_ptrs, int nFields,
 
 void FieldBoundary::outflowGhostRows(cudaSolverType* const* p, int n,
                                      cudaStream_t stream) const {
-  if (!spec_.outflowXright)
+  requirePlan("outflowGhostRows");
+  if (outflowRows_.empty() || n == 0)
     return;
-  gpuGhostRowsXright(batchOf(p, n), spec_.cells[0], spec_.cells[1],
-                     spec_.cells[2], spec_.outflowRows, stream);
+  const auto batch = batchOf(p, n);
+  for (const auto& rows : outflowRows_)
+    gpuGhostRows(batch, rows, stream);
 }
 
 void FieldBoundary::neutralizeOutflow(cudaSolverType* rhons,
                                       const cudaSolverType* qom, int ns,
                                       cudaStream_t stream) const {
-  const LayerList& L = list(LayerSet::OutflowMoments);
-  if (L.n == 0)
-    return;
-  const LayerOp& op = L.op[0];
-  gpuNeutralizeLayersX(rhons, qom, ns, op.first, op.last, op.ref,
-                       spec_.nodes[0], spec_.nodes[1], spec_.nodes[2], stream);
+  for (const auto& op : list(LayerSet::OutflowMoments))
+    gpuNeutralizeLayers(rhons, qom, ns, op, spec_.nodes, stream);
 }
 
 void FieldBoundary::zeroOutflowCharge(cudaSolverType* rhoh,
                                       cudaStream_t stream) const {
-  if (!spec_.outflowXright)
-    return;
-  // the cells nxc-1-L .. nxc-1, from the one straddling x_s (node
-  // nxn-2-L): the last L+1 x planes of the [i][j][k] cell array
-  const int* n = spec_.cells;
-  const int first = n[0] - 1 - spec_.outflowLayers;
-  const size_t plane = (size_t)n[1] * n[2];
-  cudaErrChk(cudaMemsetAsync(rhoh + first * plane, 0,
-                             (n[0] - first) * plane * sizeof(cudaSolverType),
-                             stream));
+  layers(LayerSet::OutflowCharge, rhoh, rhoh, rhoh, stream);
 }

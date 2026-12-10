@@ -45,12 +45,10 @@ __global__ void k_gradC2N(T* __restrict__ gradXN, T* __restrict__ gradYN,
 template <typename T>
 __global__ void k_gradN2C(T* __restrict__ gradXC, T* __restrict__ gradYC,
                           T* __restrict__ gradZC, const T* __restrict__ N,
-                          int iLo, int iHi, int nyc, int nzc, int nyn, int nzn,
+                          PointBox box, int nyc, int nzc, int nyn, int nzn,
                           DiffScale<T> q) {
-  int i = blockIdx.z * blockDim.z + threadIdx.z + iLo;
-  int j = blockIdx.y * blockDim.y + threadIdx.y + 1;
-  int k = blockIdx.x * blockDim.x + threadIdx.x + 1;
-  if (i > iHi || j > nyc - 2 || k > nzc - 2)
+  int i, j, k;
+  if (!pointOf(box, i, j, k))
     return;
 
   const int cidx = stencilIdx(i, j, k, nyc, nzc);
@@ -66,12 +64,10 @@ __global__ void k_gradN2C(T* __restrict__ gradXC, T* __restrict__ gradYC,
 template <typename T>
 __global__ void k_divN2C(T* __restrict__ divC, const T* __restrict__ vecXN,
                          const T* __restrict__ vecYN,
-                         const T* __restrict__ vecZN, int iLo, int iHi, int nyc,
+                         const T* __restrict__ vecZN, PointBox box, int nyc,
                          int nzc, int nyn, int nzn, DiffScale<T> q) {
-  int i = blockIdx.z * blockDim.z + threadIdx.z + iLo;
-  int j = blockIdx.y * blockDim.y + threadIdx.y + 1;
-  int k = blockIdx.x * blockDim.x + threadIdx.x + 1;
-  if (i > iHi || j > nyc - 2 || k > nzc - 2)
+  int i, j, k;
+  if (!pointOf(box, i, j, k))
     return;
 
   divC[stencilIdx(i, j, k, nyc, nzc)] =
@@ -262,18 +258,25 @@ void gpuGradC2N(cudaSolverType* gradXN, cudaSolverType* gradYN,
   cudaErrChk(cudaGetLastError());
 }
 
+/** The cells of a node-to-cell stencil: *cells, or the interior. */
+static PointBox n2cCells(int nxc, int nyc, int nzc, const PointBox* cells) {
+  return cells ? *cells
+               : PointBox{pointRange(1, nxc - 2), pointRange(1, nyc - 2),
+                          pointRange(1, nzc - 2)};
+}
+
 void gpuGradN2C(cudaSolverType* gradXC, cudaSolverType* gradYC,
                 cudaSolverType* gradZC, const cudaSolverType* scFieldN, int nxc,
                 int nyc, int nzc, cudaSolverType invdx, cudaSolverType invdy,
-                cudaSolverType invdz, cudaStream_t stream, int iLo, int iHi) {
-  if (iHi < 0)
-    iHi = nxc - 2;
-  if (iHi < iLo)
+                cudaSolverType invdz, cudaStream_t stream,
+                const PointBox* cells) {
+  const PointBox box = n2cCells(nxc, nyc, nzc, cells);
+  if (box.empty())
     return;
   int nyn = nyc + 1, nzn = nzc + 1;
-  const PointLaunch L = pointLaunch(iHi - iLo + 1, nyc - 2, nzc - 2);
+  const PointLaunch L = pointLaunch(box);
   k_gradN2C<<<L.grid, L.block, 0, stream>>>(gradXC, gradYC, gradZC, scFieldN,
-                                            iLo, iHi, nyc, nzc, nyn, nzn,
+                                            box, nyc, nzc, nyn, nzn,
                                             diffScale(invdx, invdy, invdz));
   cudaErrChk(cudaGetLastError());
 }
@@ -282,15 +285,14 @@ void gpuDivN2C(cudaSolverType* divC, const cudaSolverType* vecXN,
                const cudaSolverType* vecYN, const cudaSolverType* vecZN,
                int nxc, int nyc, int nzc, cudaSolverType invdx,
                cudaSolverType invdy, cudaSolverType invdz, cudaStream_t stream,
-               int iLo, int iHi) {
-  if (iHi < 0)
-    iHi = nxc - 2;
-  if (iHi < iLo)
+               const PointBox* cells) {
+  const PointBox box = n2cCells(nxc, nyc, nzc, cells);
+  if (box.empty())
     return;
   int nyn = nyc + 1, nzn = nzc + 1;
-  const PointLaunch L = pointLaunch(iHi - iLo + 1, nyc - 2, nzc - 2);
-  k_divN2C<<<L.grid, L.block, 0, stream>>>(divC, vecXN, vecYN, vecZN, iLo, iHi,
-                                           nyc, nzc, nyn, nzn,
+  const PointLaunch L = pointLaunch(box);
+  k_divN2C<<<L.grid, L.block, 0, stream>>>(divC, vecXN, vecYN, vecZN, box, nyc,
+                                           nzc, nyn, nzn,
                                            diffScale(invdx, invdy, invdz));
   cudaErrChk(cudaGetLastError());
 }

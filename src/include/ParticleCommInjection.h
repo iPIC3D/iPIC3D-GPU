@@ -46,7 +46,8 @@ public:
   // ===== Construction / Destruction =====
 
   /**
-   * @brief Construct from a ParticleSoAHost, borrowing its species params.
+   * @brief Construct for the species of a ParticleSoAHost, whose species
+   * constants and geometry it reads (no copies).
    *
    * @param hostParticles  The main particle container (borrowed reference).
    */
@@ -137,92 +138,15 @@ public:
 
   vector_SpeciesParticle_registered commPcls;
 
-public: // BC methods (virtual for user override)
-  /**
-   * @brief Apply the left-X boundary condition to particles in place.
-   *
-   * @param pcls Particle list to modify.
-   * @param start Start index of the subrange to process.
-   */
-  virtual void apply_Xleft_BC(vector_SpeciesParticle& pcls, int start = 0);
-  /**
-   * @brief Apply the left-Y boundary condition to particles in place.
-   *
-   * @param pcls Particle list to modify.
-   * @param start Start index of the subrange to process.
-   */
-  virtual void apply_Yleft_BC(vector_SpeciesParticle& pcls, int start = 0);
-  /**
-   * @brief Apply the left-Z boundary condition to particles in place.
-   *
-   * @param pcls Particle list to modify.
-   * @param start Start index of the subrange to process.
-   */
-  virtual void apply_Zleft_BC(vector_SpeciesParticle& pcls, int start = 0);
-  /**
-   * @brief Apply the right-X boundary condition to particles in place.
-   *
-   * @param pcls Particle list to modify.
-   * @param start Start index of the subrange to process.
-   */
-  virtual void apply_Xrght_BC(vector_SpeciesParticle& pcls, int start = 0);
-  /**
-   * @brief Apply the right-Y boundary condition to particles in place.
-   *
-   * @param pcls Particle list to modify.
-   * @param start Start index of the subrange to process.
-   */
-  virtual void apply_Yrght_BC(vector_SpeciesParticle& pcls, int start = 0);
-  /**
-   * @brief Apply the right-Z boundary condition to particles in place.
-   *
-   * @param pcls Particle list to modify.
-   * @param start Start index of the subrange to process.
-   */
-  virtual void apply_Zrght_BC(vector_SpeciesParticle& pcls, int start = 0);
-
 private:
   // --- Internal helpers ---
   void flushSend();
-  bool sendParticleToAppropriateBuffer(SpeciesParticle& pcl, int count[6]);
-  int handleReceivedParticles(int pclCommMode = 0);
-
-  void applyPeriodicBCGlobal(vector_SpeciesParticle& pclList, int startIndex);
-  void applyNonperiodicBCsGlobal(vector_SpeciesParticle& pclList,
-                                 int startIndex);
-  void applyBCsGlobally(vector_SpeciesParticle& pclList);
-  void applyBCsLocally(vector_SpeciesParticle& pclList, int direction,
-                       bool applyShift, bool doApplyBCs);
-
-  bool testOutsideDomain(const SpeciesParticle& pcl) const;
-  bool testOutsideNonperiodicDomain(const SpeciesParticle& pcl) const;
-  bool testPclsAreInDomain(const vector_SpeciesParticle& pcls) const;
-  bool testPclsAreInNonperiodicDomain(const vector_SpeciesParticle& pcls) const;
-
-  bool testXleftOfDomain(const SpeciesParticle& pcl) const {
-    return pcl.get_x() < 0.;
-  }
-  bool testXrghtOfDomain(const SpeciesParticle& pcl) const {
-    return pcl.get_x() > domainLengthX_;
-  }
-  bool testYleftOfDomain(const SpeciesParticle& pcl) const {
-    return pcl.get_y() < 0.;
-  }
-  bool testYrghtOfDomain(const SpeciesParticle& pcl) const {
-    return pcl.get_y() > domainLengthY_;
-  }
-  bool testZleftOfDomain(const SpeciesParticle& pcl) const {
-    return pcl.get_z() < 0.;
-  }
-  bool testZrghtOfDomain(const SpeciesParticle& pcl) const {
-    return pcl.get_z() > domainLengthZ_;
-  }
-
-  /** Helper: push a single AoS particle into the AoS comm buffer. */
-  void appendSingleParticleToComm(const SpeciesParticle& pcl) {
-    commPcls.push_back(pcl);
-  }
-
+  bool sendParticleToAppropriateBuffer(SpeciesParticle& pcl);
+  int handleReceivedParticles(bool globalBCs = false);
+  void applyBCsGlobally(vector_SpeciesParticle& pcls);
+  /** Apply the particle boundary of face f (Face order; Collective's
+   *  bcPface) to pcls[start..], the particles beyond the face. */
+  void applyFaceBC(vector_SpeciesParticle& pcls, int start, int f);
   /** Swap-remove particle at index from comm buffer. */
   void deleteCommParticle(int particleIndex) {
     const int lastIndex = getCommNOP() - 1;
@@ -232,12 +156,6 @@ private:
     commPcls.pop_back();
   }
 
-  /** The injection faces of this rank, Xleft, Xright, Yleft, Yright, Zleft,
-   *  Zright, with nCells 0 where a face injects nothing: all of them for a
-   *  species without injection density or a rank without open-inflow faces.
-   */
-  void injectionFaces(InjectionFaceRange faces[6]) const;
-
   /** Velocity of a particle sent back into the domain by an open-inflow face
    *  normal to axis (0, 1, 2): Maxwellian tangential components, the
    *  flux-weighted normal speed, directed into the domain (inward = +1 on a
@@ -245,50 +163,12 @@ private:
    *  particles before they reach such a face (deleteRepopulateInjection). */
   void openInflowVelocity(double vel[3], int axis, double inward);
 
-  // --- Borrowed references from ParticleSoAHost ---
-  ParticleSoAHost& hostParticles_;
-  const CollectiveIO* col_;
-  const VirtualTopology3D* vct_;
-  const Grid* grid_;
-
-  // --- Species params (copied from hostParticles_ for fast access) ---
-  int speciesNumber_;
-  double chargeOverMass_; // qom
-  double thermalVelocityX_, thermalVelocityY_, thermalVelocityZ_;
-  double driftVelocityX_, driftVelocityY_, driftVelocityZ_;
-
-  // --- Domain geometry (copied for fast access) ---
-  double domainLengthX_, domainLengthY_, domainLengthZ_;
-  double gridSpacingX_, gridSpacingY_, gridSpacingZ_;
-  double subdomainXstart_, subdomainXend_;
-  double subdomainYstart_, subdomainYend_;
-  double subdomainZstart_, subdomainZend_;
-  int numCellsX_, numCellsY_, numCellsZ_;
-  double speedOfLight_;
-  double injectionDensity_;
-  int numPclPerCellX_, numPclPerCellY_, numPclPerCellZ_;
-  int numParticlesPerCell_;
-
-  // --- BC face types ---
-  int bcPfaceXleft_, bcPfaceXright_;
-  int bcPfaceYleft_, bcPfaceYright_;
-  int bcPfaceZleft_, bcPfaceZright_;
-
-  // --- MPI communicator (own copy via MPI_Comm_dup) ---
+  const ParticleSoAHost& hostParticles_;
   MPI_Comm mpiComm_;
-
-  // --- BlockCommunicators for particle exchange ---
-  BlockCommunicator<SpeciesParticle> sendXleft_, sendXrght_;
-  BlockCommunicator<SpeciesParticle> sendYleft_, sendYrght_;
-  BlockCommunicator<SpeciesParticle> sendZleft_, sendZrght_;
-  BlockCommunicator<SpeciesParticle> recvXleft_, recvXrght_;
-  BlockCommunicator<SpeciesParticle> recvYleft_, recvYrght_;
-  BlockCommunicator<SpeciesParticle> recvZleft_, recvZrght_;
+  BlockCommunicator<SpeciesParticle> send_[kFaces], recv_[kFaces];
 
   // --- RNG of the open-inflow BC (single-thread, few particles) ---
   std::mt19937_64 bcRng_;
-
-  bool cVERBOSE_;
 };
 
 #endif // PARTICLE_COMM_INJECTION_H

@@ -30,7 +30,8 @@
 #include "asserts.h" // for assert_ge
 #include "dataAnalysisConfig.cuh"
 #include "debug.h"
-#include "limits.h" // for INT_MAX
+#include "ipicmath.h" // subluminal
+#include "limits.h"   // for INT_MAX
 #include "string.h"
 #include <algorithm>
 #include <cctype>
@@ -40,6 +41,7 @@
 #include <math.h>
 #include <mpi.h>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <stdio.h>
 #include <stdlib.h>
@@ -179,8 +181,8 @@ const char* Collective::get_name_of_enum(int in) {
 // a - (1-a)(2d-3)/3, negative below a = (2d-3)/(2d): 1/2 in 3D, 1/4 in 2D,
 // never in 1D.
 double Collective::smoothFlipBound() const {
-  const int d = !(nxc == 1 && PERIODICX) + !(nyc == 1 && PERIODICY) +
-                !(nzc == 1 && PERIODICZ);
+  const int d = !(nxc == 1 && periodicAxis[0]) +
+                !(nyc == 1 && periodicAxis[1]) + !(nzc == 1 && periodicAxis[2]);
   return d > 1 ? (2.0 * d - 3.0) / (2.0 * d) : 0.0;
 }
 
@@ -544,13 +546,14 @@ void Collective::ReadInput(const ConfigFile& config) {
   requireSplit("nxc", nxc, "XLEN", XLEN);
   requireSplit("nyc", nyc, "YLEN", YLEN);
   requireSplit("nzc", nzc, "ZLEN", ZLEN);
-  PERIODICX = config.read<bool>("PERIODICX", true);
-  PERIODICY = config.read<bool>("PERIODICY", true);
-  PERIODICZ = config.read<bool>("PERIODICZ", true);
-
-  PERIODICX_P = config.read<bool>("PERIODICX_P", PERIODICX);
-  PERIODICY_P = config.read<bool>("PERIODICY_P", PERIODICY);
-  PERIODICZ_P = config.read<bool>("PERIODICZ_P", PERIODICZ);
+  requireInput(XLEN <= INT_MAX / YLEN / ZLEN,
+               "XLEN * YLEN * ZLEN exceeds the maximum MPI rank count (%d)",
+               INT_MAX);
+  for (int a = 0; a < 3; ++a) {
+    const string key = string("PERIODIC") + "XYZ"[a];
+    periodicAxis[a] = config.read<bool>(key, BoundaryDefaults::periodic);
+    periodicP[a] = config.read<bool>(key + "_P", periodicAxis[a]);
+  }
 
   // The Smooth filter damps every mode but k = 0 only for Smooth in [0, 1]:
   // above 1 every other mode grows, below 0 the shortest ones do.  Below
@@ -559,9 +562,9 @@ void Collective::ReadInput(const ConfigFile& config) {
                "Smooth must be in [0, 1], not %g", Smooth);
   // the div(B) face rules take the next inner node: a non-periodic direction
   // needs 2 cells
-  requireInput(divBCorrection != "yes" ||
-                   ((nxc > 1 || PERIODICX) && (nyc > 1 || PERIODICY) &&
-                    (nzc > 1 || PERIODICZ)),
+  requireInput(divBCorrection != "yes" || ((nxc > 1 || periodicAxis[0]) &&
+                                           (nyc > 1 || periodicAxis[1]) &&
+                                           (nzc > 1 || periodicAxis[2])),
                "divBCorrection needs at least 2 cells along every non-periodic "
                "direction (a single-cell direction must be periodic)");
 
@@ -667,13 +670,16 @@ void Collective::ReadInput(const ConfigFile& config) {
                  "npcelx, npcely and npcelz of species %d must be at least 0, "
                  "not %d %d %d",
                  is, npcelx[is], npcely[is], npcelz[is]);
+    requireInput(npcely[is] == 0 || npcelz[is] == 0 ||
+                     npcelx[is] <= INT_MAX / npcely[is] / npcelz[is],
+                 "particles per cell of species %d exceed the supported count",
+                 is);
   }
   for (int is = 0; is < ns; is++) {
     requireInput(rhoINIT[is] >= 0.0 && rhoINJECT[is] >= 0.0,
                  "rhoINIT and rhoINJECT of species %d must be at least 0, "
                  "not %g and %g",
                  is, rhoINIT[is], rhoINJECT[is]);
-    // each factor, not the product, which may overflow
     requireInput((rhoINIT[is] == 0.0 && rhoINJECT[is] == 0.0) ||
                      (npcelx[is] > 0 && npcely[is] > 0 && npcelz[is] > 0),
                  "species %d has rhoINIT = %g and rhoINJECT = %g but "
@@ -689,147 +695,81 @@ void Collective::ReadInput(const ConfigFile& config) {
                "npcelx * npcely * npcelz of species 0, which is 0: it would "
                "inject none");
 
-  // verbose = config.read < bool > ("verbose",false);
-
-  // PHI Electrostatic Potential
-  bcPHIfaceXright = config.read<int>("bcPHIfaceXright", 1);
-  bcPHIfaceXleft = config.read<int>("bcPHIfaceXleft", 1);
-  bcPHIfaceYright = config.read<int>("bcPHIfaceYright", 1);
-  bcPHIfaceYleft = config.read<int>("bcPHIfaceYleft", 1);
-  bcPHIfaceZright = config.read<int>("bcPHIfaceZright", 1);
-  bcPHIfaceZleft = config.read<int>("bcPHIfaceZleft", 1);
-
-  // EM field boundary condition (required keys)
-  auto readBcEM = [&](const char* key) {
-    const int code = config.read<int>(key);
-    requireInput(code >= 0 && code <= 2,
-                 "%s must be 0 (perfect conductor), 1 (perfect magnetic "
-                 "conductor) or 2 (open), not %d",
-                 key, code);
-    return code;
+  const auto boundaryInt = [&](const string& key,
+                               std::optional<int> fallback = {}) {
+    const string text =
+        fallback ? config.read<string>(key, std::to_string(*fallback))
+                 : config.read<string>(key);
+    std::vector<int> values;
+    requireInput(readList(text, values) && values.size() == 1,
+                 "%s needs one integer, got '%s'", key.c_str(), text.c_str());
+    return values.front();
   };
-  bcEMfaceXright = readBcEM("bcEMfaceXright");
-  bcEMfaceXleft = readBcEM("bcEMfaceXleft");
-  bcEMfaceYright = readBcEM("bcEMfaceYright");
-  bcEMfaceYleft = readBcEM("bcEMfaceYleft");
-  bcEMfaceZright = readBcEM("bcEMfaceZright");
-  bcEMfaceZleft = readBcEM("bcEMfaceZleft");
+  const auto validateCode = [&](const std::string& key, int code,
+                                const auto& names) {
+    if (code >= 0 && static_cast<size_t>(code) < std::size(names))
+      return;
+    std::ostringstream choices;
+    for (size_t i = 0; i < std::size(names); ++i)
+      choices << (i ? ", " : "") << i << " (" << names[i] << ")";
+    requireInput(false, "%s must be one of %s, got %d", key.c_str(),
+                 choices.str().c_str(), code);
+  };
+  bool hasInflow = false;
+  for (int f = 0; f < kFaces; ++f) {
+    const string suffix = kFaceNames[f];
+    bcPHIface[f] =
+        boundaryInt("bcPHIface" + suffix, BoundaryDefaults::bcPHIface);
+    bcEMface[f] = boundaryInt("bcEMface" + suffix);
+    bcPface[f] = boundaryInt("bcPface" + suffix, BoundaryDefaults::bcPface);
+    validateCode("bcEMface" + suffix, bcEMface[f], kFieldCodeNames);
+    validateCode("bcPface" + suffix, bcPface[f], kParticleCodeNames);
+    hasInflow |=
+        !periodicP[faceAxis(f)] && bcPface[f] == BCparticles::OPEN_INFLOW;
+  }
+  if (hasInflow) {
+    for (int is = 0; is < ns; ++is) {
+      if (rhoINJECT[is] == 0.)
+        continue;
+      requireInput(qom[is] != 0.,
+                   "open inflow needs nonzero qom for injected species %d", is);
+      // Components with zero thermal spread are fixed in the velocity sampler.
+      const double u = uth[is] == 0. ? u0[is] : 0.;
+      const double v = vth[is] == 0. ? v0[is] : 0.;
+      const double w = wth[is] == 0. ? w0[is] : 0.;
+      requireInput(
+          subluminal(u * u + v * v + w * w, c * c),
+          "open inflow cannot sample a velocity below c for species %d", is);
+    }
+  }
 
   // EM field absorbing boundary condition parameters (SAL on by default; it
   // acts only on open faces, bcEMface = 2)
-  yes_sal = config.read<int>("yes_sal", 1);
-  n_layers_sal = config.read<int>("n_layers_sal", 3);
+  yes_sal = boundaryInt("yes_sal", BoundaryDefaults::yes_sal);
+  n_layers_sal = boundaryInt("n_layers_sal", BoundaryDefaults::n_layers_sal);
   // B SAL on the components tangential to the face only: the global div(B)
   // correction is consistent only with this choice (see
   // Documentation/boundary-conditions.md)
-  sal_tangential_B = config.read<int>("sal_tangential_B", 1);
-
-  /*  ------------------------------------------------------------------- */
-  /*  Electric and Magnetic field boundary conditions for BCface          */
-  /*  ------------------------------------------------------------------- */
-  /*  bcEM* == 0 : Perfect Electric Conductor (PEC)                       */
-  /*    - E_tangential = 0   (Dirichlet, bc=1)                            */
-  /*    - E_normal     = free (Neumann,  bc=2)                            */
-  /*    - B_tangential = free (Neumann,  bc=2)                            */
-  /*    - B_normal     = bc=1 here; the GPU solver then sets the ghost    */
-  /*      cells of the cell B to 2 W - (first cell), W the initial wall   */
-  /*      value: a conductor freezes B_n on the wall                      */
-  /*      (GHOST_WALL rule of FieldBoundary, GPUFieldBoundary.cuh)       */
-  /*    These are the codes of the cell B, of the host fields, and of     */
-  /*    the GPU node fields on other faces.  On a conductor the GPU node  */
-  /*    fields (E, B) instead get the image of the field in the wall,     */
-  /*    E_n and B_t even, E_t and B_n odd about the face value            */
-  /*    (GhostSet::ENode, BNode), and E_t = 0 on the wall                 */
-  /*    (FieldBoundary::zeroTangential).  The GPU rules:                  */
-  /*    FieldBoundary.cpp.                                                */
-  /*  bcEM* != 0 : Perfect Magnetic Conductor (PMC) codes, for code 1     */
-  /*    and for the open faces (2), whose GPU rules are their own         */
-  /*    - E_tangential = free (Neumann,  bc=2)                            */
-  /*    - E_normal     = 0   (Dirichlet, bc=1)                            */
-  /*    - B_tangential = 0   (Dirichlet, bc=1)                            */
-  /*    - B_normal     = free (Neumann,  bc=2)                            */
-  /*                                                                      */
-  /*  Convention: bc=1 -> Dirichlet (value fixed to 0)                    */
-  /*             bc=2 -> Neumann   (derivative fixed, value free)         */
-  /*                                                                      */
-  /*  Note: E and B always get complementary bc values on every face.     */
-  /*  Face indices: 0=Xright, 1=Xleft, 2=Yright, 3=Yleft, 4=Zright, 5=Zleft */
-  /*  ------------------------------------------------------------------- */
-
-  /* Ex Bx component: normal on X-faces (bc=2 for PEC), tangential on Y/Z-faces
-   * (bc=1 for PEC) */
-  bcEx[0] = bcEMfaceXright == 0 ? 2 : 1;
-  bcBx[0] = bcEMfaceXright == 0 ? 1 : 2;
-  bcEx[1] = bcEMfaceXleft == 0 ? 2 : 1;
-  bcBx[1] = bcEMfaceXleft == 0 ? 1 : 2;
-  bcEx[2] = bcEMfaceYright == 0 ? 1 : 2;
-  bcBx[2] = bcEMfaceYright == 0 ? 2 : 1;
-  bcEx[3] = bcEMfaceYleft == 0 ? 1 : 2;
-  bcBx[3] = bcEMfaceYleft == 0 ? 2 : 1;
-  bcEx[4] = bcEMfaceZright == 0 ? 1 : 2;
-  bcBx[4] = bcEMfaceZright == 0 ? 2 : 1;
-  bcEx[5] = bcEMfaceZleft == 0 ? 1 : 2;
-  bcBx[5] = bcEMfaceZleft == 0 ? 2 : 1;
-  /* Ey By component: tangential on X-faces (bc=1 for PEC), normal on Y-faces
-   * (bc=2 for PEC), tangential on Z-faces */
-  bcEy[0] = bcEMfaceXright == 0 ? 1 : 2;
-  bcBy[0] = bcEMfaceXright == 0 ? 2 : 1;
-  bcEy[1] = bcEMfaceXleft == 0 ? 1 : 2;
-  bcBy[1] = bcEMfaceXleft == 0 ? 2 : 1;
-  bcEy[2] = bcEMfaceYright == 0 ? 2 : 1;
-  bcBy[2] = bcEMfaceYright == 0 ? 1 : 2;
-  bcEy[3] = bcEMfaceYleft == 0 ? 2 : 1;
-  bcBy[3] = bcEMfaceYleft == 0 ? 1 : 2;
-  bcEy[4] = bcEMfaceZright == 0 ? 1 : 2;
-  bcBy[4] = bcEMfaceZright == 0 ? 2 : 1;
-  bcEy[5] = bcEMfaceZleft == 0 ? 1 : 2;
-  bcBy[5] = bcEMfaceZleft == 0 ? 2 : 1;
-  /* Ez Bz component: tangential on X/Y-faces (bc=1 for PEC), normal on Z-faces
-   * (bc=2 for PEC) */
-  bcEz[0] = bcEMfaceXright == 0 ? 1 : 2;
-  bcBz[0] = bcEMfaceXright == 0 ? 2 : 1;
-  bcEz[1] = bcEMfaceXleft == 0 ? 1 : 2;
-  bcBz[1] = bcEMfaceXleft == 0 ? 2 : 1;
-  bcEz[2] = bcEMfaceYright == 0 ? 1 : 2;
-  bcBz[2] = bcEMfaceYright == 0 ? 2 : 1;
-  bcEz[3] = bcEMfaceYleft == 0 ? 1 : 2;
-  bcBz[3] = bcEMfaceYleft == 0 ? 2 : 1;
-  bcEz[4] = bcEMfaceZright == 0 ? 2 : 1;
-  bcBz[4] = bcEMfaceZright == 0 ? 1 : 2;
-  bcEz[5] = bcEMfaceZleft == 0 ? 2 : 1;
-  bcBz[5] = bcEMfaceZleft == 0 ? 1 : 2;
-
-  // Particles Boundary condition: a code of BCparticles (ParticleSoAHost.h)
-  auto readBcP = [&](const char* key) {
-    const int code = config.read<int>(key, 1);
-    requireInput(code >= 0 && code <= 3,
-                 "%s must be 0 (exit), 1 (mirror), 2 (open inflow) or 3 "
-                 "(open outflow), not %d",
-                 key, code);
-    return code;
-  };
-  bcPfaceXright = readBcP("bcPfaceXright");
-  bcPfaceXleft = readBcP("bcPfaceXleft");
-  bcPfaceYright = readBcP("bcPfaceYright");
-  bcPfaceYleft = readBcP("bcPfaceYleft");
-  bcPfaceZright = readBcP("bcPfaceZright");
-  bcPfaceZleft = readBcP("bcPfaceZleft");
+  sal_tangential_B =
+      boundaryInt("sal_tangential_B", BoundaryDefaults::sal_tangential_B);
 
   // E field inflow BC: master switch for the inflow rows of the Maxwell image
-  applyInflowBcsEImage = config.read<int>("ApplyInflowBcsEImage", 1);
+  applyInflowBcsEImage = boundaryInt("ApplyInflowBcsEImage",
+                                     BoundaryDefaults::ApplyInflowBcsEImage);
 
   // The equilibrium B forced on the y-wall layers of the GEM and ForceFree
   // cases every cycle: off by default (only the conductor walls' BCs)
-  forceWallB = config.read<int>("ForceWallB", 0);
+  forceWallB = boundaryInt("ForceWallB", BoundaryDefaults::ForceWallB);
 
-  // Fields on the X-right outflow layer: kept as solved (default), or copied
-  // from the reference plane
-  const string outflowLayerFields =
-      config.read<string>("OutflowLayerFields", "solved");
-  requireInput(outflowLayerFields == "copy" || outflowLayerFields == "solved",
-               "OutflowLayerFields must be copy or solved, not %s",
-               outflowLayerFields.c_str());
-  outflowLayerSolved = outflowLayerFields == "solved";
+  // Fields on the outflow layers: kept as solved (default), or copied from
+  // the reference plane
+  const string outflowLayerFields = config.read<string>(
+      "OutflowLayerFields", BoundaryDefaults::OutflowLayerFields[0]);
+  const auto& modes = BoundaryDefaults::OutflowLayerFields;
+  outflowLayerSolved = outflowLayerFields == modes[0];
+  requireInput(outflowLayerSolved || outflowLayerFields == modes[1],
+               "OutflowLayerFields must be %s or %s, got %s", modes[0],
+               modes[1], outflowLayerFields.c_str());
 
   readDataAnalysisInput(config);
   readProbesInput(config);
@@ -1263,7 +1203,7 @@ Collective::Collective(int argc, char** argv) {
     if (MPIdata::get_rank() == 0)
       std::cout << "Error in the command line: " << error << ".\n"
                 << "Usage: iPIC3D <input file> [restart | restart=A | "
-                   "restart=B | restart=latest]"
+                   "restart=B | restart=latest] [--check]"
                 << std::endl;
     MPIdata::exit(1);
   }
@@ -1338,7 +1278,7 @@ void Collective::init_derived_parameters() {
   // ncells_rs = nxc_rs*nyc_rs*nzc_rs;
 
   for (int i = 0; i < (ns + nstestpart); i++) {
-    npcel[i] = npcelx[i] * npcely[i] * npcelz[i];
+    npcel[i] = npcelz[i] == 0 ? 0 : npcelx[i] * npcely[i] * npcelz[i];
     // np[i] = npcel[i] * num_cells;
     // nop_rs[i] = npcel[i] * ncells_rs;
     // maxnop_rs[i] = NpMaxNpRatio * nop_rs[i];
@@ -1576,93 +1516,51 @@ void Collective::Print() {
   cout << "---------------------" << endl;
   cout << "EM Field Boundary Conditions" << endl;
   cout << "---------------------" << endl;
-  // helper lambda to decode bcEMface codes
-  auto bcName = [](int code) -> const char* {
-    switch (code) {
-    case 0:
-      return "perfect conductor";
-    case 1:
-      return "perfect magnetic conductor (first order)";
-    case 2:
-      return "open";
-    default:
-      return "unknown";
+  for (int f = 0; f < kFaces; f++) {
+    cout << kFaceNames[f] << (faceHigh(f) ? " : " : "  : ") << bcEMface[f]
+         << " (" << kFieldCodeNames[bcEMface[f]];
+    if (bcEMface[f] == BCfields::OPEN) {
+      switch (getFieldKind(f)) {
+      case FaceKind::Inflow:
+        cout << ", inflow";
+        break;
+      case FaceKind::Outflow:
+        cout << ", outflow";
+        break;
+      case FaceKind::Lateral:
+        cout << ", lateral";
+        break;
+      default:
+        break;
+      }
     }
-  };
-  cout << "Xleft  : " << bcEMfaceXleft << " (" << bcName(bcEMfaceXleft) << ")"
-       << endl;
-  cout << "Xright : " << bcEMfaceXright << " (" << bcName(bcEMfaceXright) << ")"
-       << endl;
-  cout << "Yleft  : " << bcEMfaceYleft << " (" << bcName(bcEMfaceYleft) << ")"
-       << endl;
-  cout << "Yright : " << bcEMfaceYright << " (" << bcName(bcEMfaceYright) << ")"
-       << endl;
-  cout << "Zleft  : " << bcEMfaceZleft << " (" << bcName(bcEMfaceZleft) << ")"
-       << endl;
-  cout << "Zright : " << bcEMfaceZright << " (" << bcName(bcEMfaceZright) << ")"
-       << endl;
+    cout << (periodicAxis[faceAxis(f)] ? ", periodic axis: unused" : "") << ")"
+         << endl;
+  }
   cout << "SAL (absorbing layer): " << (yes_sal ? "yes" : "no");
   if (yes_sal)
     cout << ", n_layers=" << n_layers_sal
          << (sal_tangential_B ? ", B tangential only" : ", all B components");
   cout << endl;
-  // The open-face B layers (FieldBoundarySpec::openBLayers) run only on wall
-  // ranks with more than 8 cells along the face normal, a gate meant for the
-  // flat direction of a 2D run: flag a thinner split of any other direction.
-  // The cells of the first and of the last rank along the axis (RankSplit).
-  auto warnThinOpenFace = [&](const char* face, int bc, bool periodic,
-                              int cells, int len, bool right, char axis) {
-    const int local = RankSplit{cells, len}.cellsOf(right ? len - 1 : 0);
-    if (bc == 2 && !periodic && cells > 1 && local <= 8)
-      cout << "WARNING: open face " << face << " has " << local
-           << " cells per rank along " << axis
-           << ": the open-face B treatment needs at least 9 and is skipped; "
-              "use fewer ranks along "
-           << axis << " (at least 9 cells per rank on that face)" << endl;
-  };
-  warnThinOpenFace("Xleft", bcEMfaceXleft, PERIODICX, nxc, XLEN, false, 'x');
-  warnThinOpenFace("Xright", bcEMfaceXright, PERIODICX, nxc, XLEN, true, 'x');
-  warnThinOpenFace("Yleft", bcEMfaceYleft, PERIODICY, nyc, YLEN, false, 'y');
-  warnThinOpenFace("Yright", bcEMfaceYright, PERIODICY, nyc, YLEN, true, 'y');
-  warnThinOpenFace("Zleft", bcEMfaceZleft, PERIODICZ, nzc, ZLEN, false, 'z');
-  warnThinOpenFace("Zright", bcEMfaceZright, PERIODICZ, nzc, ZLEN, true, 'z');
   cout << "---------------------" << endl;
   cout << "Particle Boundary Conditions" << endl;
   cout << "---------------------" << endl;
-  auto bcPName = [](int code) -> const char* {
-    switch (code) {
-    case 0:
-      return "exit";
-    case 1:
-      return "perfect mirror";
-    case 2:
-      return "open inflow";
-    case 3:
-      return "open outflow";
-    default:
-      return "unknown";
-    }
-  };
-  cout << "Xleft  : " << bcPfaceXleft << " (" << bcPName(bcPfaceXleft) << ")"
-       << endl;
-  cout << "Xright : " << bcPfaceXright << " (" << bcPName(bcPfaceXright) << ")"
-       << endl;
-  cout << "Yleft  : " << bcPfaceYleft << " (" << bcPName(bcPfaceYleft) << ")"
-       << endl;
-  cout << "Yright : " << bcPfaceYright << " (" << bcPName(bcPfaceYright) << ")"
-       << endl;
-  cout << "Zleft  : " << bcPfaceZleft << " (" << bcPName(bcPfaceZleft) << ")"
-       << endl;
-  cout << "Zright : " << bcPfaceZright << " (" << bcPName(bcPfaceZright) << ")"
-       << endl;
+  for (int f = 0; f < kFaces; f++)
+    cout << kFaceNames[f] << (faceHigh(f) ? " : " : "  : ") << bcPface[f]
+         << " (" << kParticleCodeNames[bcPface[f]] << ")" << endl;
   cout << "E inflow BCs in Maxwell image : "
        << (applyInflowBcsEImage ? "yes" : "no")
-       << " (on faces with bcEMface = 2 and bcPface = 2, not X-right)" << endl;
+       << " (on the open faces with bcPface = " << BCparticles::OPEN_INFLOW
+       << ")" << endl;
   cout << "B forced on the y walls (ForceWallB) : "
        << (forceWallB ? "yes (GEM/ForceFree equilibrium layers)" : "no")
        << endl;
-  if (bcEMfaceXright == 2 && bcPfaceXright == 3)
-    cout << "X-right outflow layer fields : "
+  bool outflowFace = false;
+  for (int f = 0; f < kFaces; f++)
+    outflowFace = outflowFace || (!periodicAxis[faceAxis(f)] &&
+                                  getFieldKind(f) == FaceKind::Outflow);
+  if (outflowFace)
+    cout << "Outflow layer fields : "
          << (outflowLayerSolved
                  ? "solved (only the ghost node and ghost cell copied)"
                  : "copy (E and B copied from the reference plane)")
@@ -1689,19 +1587,12 @@ void Collective::Print() {
             "sal_tangential_B = 1"
          << endl;
   if (divBCorrection == "yes" && !yes_sal) {
-    // Without the SAL these open faces set the whole B to B0: X-left, and the
-    // Y/Z inflow faces (bcPface = 2)
+    // Without the SAL the inflow faces set the whole B to B0
     string faces;
     int count = 0;
-    auto addFace = [&](const char* name, bool set) {
-      if (set)
-        faces += count++ ? string(", ") + name : string(name);
-    };
-    addFace("Xleft", !PERIODICX && bcEMfaceXleft == 2);
-    addFace("Yleft", !PERIODICY && bcEMfaceYleft == 2 && bcPfaceYleft == 2);
-    addFace("Yright", !PERIODICY && bcEMfaceYright == 2 && bcPfaceYright == 2);
-    addFace("Zleft", !PERIODICZ && bcEMfaceZleft == 2 && bcPfaceZleft == 2);
-    addFace("Zright", !PERIODICZ && bcEMfaceZright == 2 && bcPfaceZright == 2);
+    for (int f = 0; f < kFaces; f++)
+      if (!periodicAxis[faceAxis(f)] && getFieldKind(f) == FaceKind::Inflow)
+        faces += count++ ? string(", ") + kFaceNames[f] : string(kFaceNames[f]);
     if (!faces.empty())
       cout << "WARNING: open " << faces << (count > 1 ? " faces" : " face")
            << " without SAL and the global div(B) cleaning: "
@@ -1979,9 +1870,10 @@ void Collective::Print() {
   const bool cleaning = divE || divB;
   // the div(B) rows: the interior nodes, one row plane along a flat axis
   // (EMfields3D::divBExtent)
-  const double intB = (double)(nxc == 1 && PERIODICX ? nxc_r : nxn_loc - 2) *
-                      (nyc == 1 && PERIODICY ? nyc_r : nyn_loc - 2) *
-                      (nzc == 1 && PERIODICZ ? nzc_r : nzn_loc - 2);
+  const double intB =
+      (double)(nxc == 1 && periodicAxis[0] ? nxc_r : nxn_loc - 2) *
+      (nyc == 1 && periodicAxis[1] ? nyc_r : nyn_loc - 2) *
+      (nzc == 1 && periodicAxis[2] ? nzc_r : nzn_loc - 2);
   double devSolver =
       (35.0 + (divB ? 1.0 : 0.0) + (smoothE ? 3.0 : 0.0) + 10.0 * ns) * gridN +
       16.0 * gridC + 2.0 * nMaxwell + (divE ? 2.0 * intC : 0.0) +

@@ -23,6 +23,7 @@
 #include "BuildInfo.h"
 #include "Collective.h"
 #include "EMfields3D.h"
+#include "FieldBoundary.h"
 #include "Grid3DCU.h"
 #include "IOManager.h"
 #include "MPIdata.h"
@@ -222,12 +223,12 @@ static std::string copyInputToOutput(const std::string& input,
 }
 
 /**
- * @brief Build identity (BuildInfo.h) and run environment, as printed at
- *        startup and written at the top of SimulationData.txt.
+ * @brief Print the startup report and return its provenance section for
+ *        SimulationData.txt.
  */
-static std::string provenanceReport(const Collective& col,
-                                    const std::string& inputCopy, int nprocs,
-                                    int firstCycle) {
+static std::string printStartupReport(Collective& col, VCtopology3D& topology,
+                                      const std::string& inputCopy,
+                                      bool reportGpu) {
   std::ostringstream out;
   out << "---------------------------\n"
       << "-  Build and run          -\n"
@@ -248,12 +249,14 @@ static std::string provenanceReport(const Collective& col,
 
   out << "Run started    : " << when << "\n"
       << "Host (rank 0)  : " << host << "\n"
-      << "MPI ranks      : " << nprocs << " (" << mpiLibrary << ")\n";
+      << "MPI ranks      : " << MPIdata::get_nprocs() << " (" << mpiLibrary
+      << ")\n";
   if (iPic3D::build::openmpThreads() > 0)
     out << "OpenMP threads : " << iPic3D::build::openmpThreads()
         << " per rank\n";
   int deviceCount = 0;
-  if (cudaGetDeviceCount(&deviceCount) == cudaSuccess && deviceCount > 0) {
+  if (reportGpu && cudaGetDeviceCount(&deviceCount) == cudaSuccess &&
+      deviceCount > 0) {
     cudaDeviceProp prop;
     int runtime = 0, driver = 0;
     cudaGetDeviceProperties(&prop, 0);
@@ -268,7 +271,7 @@ static std::string provenanceReport(const Collective& col,
   out << "\n"
       << "Start          : ";
   if (col.getRestart_status() != 0) {
-    out << "restart at cycle " << firstCycle << " from "
+    out << "restart at cycle " << col.getLast_cycle() << " from "
         << col.getRestartReadDirName() << "\n";
     // slot-selection notes: fallbacks and a newer slot about to be replaced
     std::istringstream notes(col.getRestartSelectionReport());
@@ -277,8 +280,27 @@ static std::string provenanceReport(const Collective& col,
   } else {
     out << "fresh run\n";
   }
-  return out.str();
+  const std::string provenance = out.str();
+  cout << provenance;
+  MPIdata::instance().Print();
+  topology.Print();
+  col.Print();
+  return provenance;
 }
+
+void iPic3D::checkInput(int argc, char** argv) {
+  // Restart selection is collective, even when only rank zero prints.
+  Collective col(argc, argv);
+  if (MPIdata::get_rank() != 0)
+    return;
+  VCtopology3D topology(col);
+  FieldBoundarySpec::checkLayout(col, topology);
+  printStartupReport(col, topology, {}, false);
+  cout << "Input check passed for " << topology.getNprocs() << " ranks ("
+       << topology.getXLEN() << "x" << topology.getYLEN() << "x"
+       << topology.getZLEN() << ")" << endl;
+}
+
 // MPIdata* iPic3D::c_Solver::mpi=0;
 c_Solver::c_Solver()
     : col(0), vct(0), grid(0), EMf(0), particlesCommInj(nullptr),
@@ -423,6 +445,8 @@ int c_Solver::Init(int argc, char** argv) {
 
   // Print the initial settings to stdout and a file
   if (myrank == 0) {
+    // the layer widths of every rank, before an output folder is cleared
+    FieldBoundarySpec::checkLayout(*col, *vct);
 #if IPIC3D_COMPILE_DISK_OUTPUT
     // Fresh runs clear old output. Restart runs must preserve restart files but
     // still need writable output directories for settings/proc files.
@@ -443,12 +467,7 @@ int c_Solver::Init(int argc, char** argv) {
                                   restart_status != 0, first_cycle);
 #endif
     const std::string provenance =
-        provenanceReport(*col, inputCopy, nprocs, first_cycle);
-    cout << provenance;
-
-    MPIdata::instance().Print();
-    vct->Print();
-    col->Print();
+        printStartupReport(*col, *vct, inputCopy, true);
 #if IPIC3D_COMPILE_DISK_OUTPUT
     col->save(provenance);
     // The folder of each set of probes, and the files of an earlier run in
@@ -1559,7 +1578,8 @@ static int cellsOutsidePlanet(const Grid3DCU& grid,
   for (int i = 1; i < nxc - 1; i++)
     for (int j = 1; j < nyc - 1; j++)
       for (int k = 1; k < nzc - 1; k++)
-        count += !mover.insidePlanet(grid.getXC(i), grid.getYC(j), grid.getZC(k));
+        count +=
+            !mover.insidePlanet(grid.getXC(i), grid.getYC(j), grid.getZC(k));
   return count;
 }
 
@@ -1757,33 +1777,8 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
   mover.departureArray = departures_[species].devPtr();
   mover.wallList = fillers_[species].devPtr();
   mover.wallCapacity = std::min<size_t>(nop, fillers_[species].size());
-  if (nop > 0) {
-    if (doPlanet_)
-      moverSubcyclesKernel<<<getGridSize((int)nop, kMoverBlockSize),
-                             kMoverBlockSize, 0, streams[species]>>>(
-          mover, fieldForPclCUDAPtr, gridCUDA);
-    else
-      moverKernel<<<getGridSize((int)nop, kMoverBlockSize), kMoverBlockSize, 0,
-                    streams[species]>>>(mover, fieldForPclCUDAPtr, gridCUDA);
-
-    // The wall pass: the particles the mover left at a reflecting wall, then
-    // the list is emptied for the next cycle.
-    if (mover.doReflect) {
-      if (mover.wallCapacity > 0) {
-        const auto wallGrid =
-            getGridSize(mover.wallCapacity, uint32_t{kMoverBlockSize});
-        if (doPlanet_)
-          moverSubcyclesWallsKernel<<<wallGrid, kMoverBlockSize, 0,
-                                      streams[species]>>>(
-              mover, fieldForPclCUDAPtr, gridCUDA);
-        else
-          moverWallsKernel<<<wallGrid, kMoverBlockSize, 0, streams[species]>>>(
-              mover, fieldForPclCUDAPtr, gridCUDA);
-      }
-      cudaErrChk(cudaMemsetAsync(&mover.counters->wallCount, 0,
-                                 sizeof(uint32_t), streams[species]));
-    }
-  }
+  launchMover(mover, fieldForPclCUDAPtr, gridCUDA, nop, doPlanet_,
+              streams[species]);
 
   cudaErrChk(cudaEventRecord(moverReady, streams[species]));
   // Unsorted pipeline: compute moments for stayed particles right after mover
@@ -1798,8 +1793,8 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
       momentKernelStayed<<<getGridSize((int)nop, DEFAULT_BLOCK_SIZE),
                            DEFAULT_BLOCK_SIZE, 0, streams[species]>>>(
           pclsArrayCUDAPtr[species], departures_[species].devPtr(),
-          &mover.counters->openBCAppendCounters.accepted,
-          gridCUDA, momentsCUDAPtr[species]);
+          &mover.counters->openBCAppendCounters.accepted, gridCUDA,
+          momentsCUDAPtr[species]);
     if (mover.doOpenBC)
       cudaErrChk(
           cudaEventRecord(stayedMomentsDoneEvt[species], streams[species]));
@@ -1821,23 +1816,22 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
   if (mover.doOpenBC) {
     // This D->H read is non-destructive; it only needs mover ordering
     // (moverReady wait above) and may run in parallel with momentKernelStayed.
-    cudaErrChk(
-        cudaMemcpyAsync(&openBCCountsHost_[species],
-                        &mover.counters->openBCAppendCounters,
-                        sizeof(OpenBCAppendCounters), cudaMemcpyDefault,
-                        streams[species + ns]));
+    cudaErrChk(cudaMemcpyAsync(&openBCCountsHost_[species],
+                               &mover.counters->openBCAppendCounters,
+                               sizeof(OpenBCAppendCounters), cudaMemcpyDefault,
+                               streams[species + ns]));
     if (doMomentsInLauncher)
       cudaErrChk(cudaStreamWaitEvent(streams[species + ns],
                                      stayedMomentsDoneEvt[species], 0));
-    cudaErrChk(
-        cudaMemsetAsync(&mover.counters->openBCAppendCounters, 0,
-                        sizeof(OpenBCAppendCounters), streams[species + ns]));
+    cudaErrChk(cudaMemsetAsync(&mover.counters->openBCAppendCounters, 0,
+                               sizeof(OpenBCAppendCounters),
+                               streams[species + ns]));
   }
 
   cudaErrChk(cudaStreamSynchronize(streams[species + ns]));
   if (mover.doOpenBC)
-    pclsArrayHostPtr[species]->setNOP(
-        nop + openBCCountsHost_[species].accepted);
+    pclsArrayHostPtr[species]->setNOP(nop +
+                                      openBCCountsHost_[species].accepted);
   counts.stop();
   // the rest of the task: buffers, extraction, compaction, exiting D->H
   profiling::Range extract(profiling::Region::ParticleExtract, species);
@@ -2502,7 +2496,7 @@ void c_Solver::MomentsAwait(int cycle) {
     if (doPlanet_)
       EMf->gpuConstantChargePlanet();
     // Neutral charge, and the reference plane's current and second moments,
-    // on the X-right outflow layer: the field solve sees a neutral layer,
+    // on the outflow layers: the field solve sees a neutral layer,
     // whether its field is then copied from the reference plane or kept as
     // solved (OutflowLayerFields).
     EMf->gpuNeutralizeOutflowLayer();
@@ -3139,10 +3133,9 @@ double c_Solver::WritePlanetDiagnostics(int cycle, bool closeInterval) {
     planetDiagChargeDevice.setZero(planetStream);
     planetBCStateDevice.copyToHostAsync(&cur, planetStream);
   } else {
-    cudaErrChk(cudaMemcpyAsync(&cur.residualCharge,
-                               &planetBCStateDevice.devPtr()->residualCharge,
-                               sizeof(cur.residualCharge), cudaMemcpyDeviceToHost,
-                               planetStream));
+    cudaErrChk(cudaMemcpyAsync(
+        &cur.residualCharge, &planetBCStateDevice.devPtr()->residualCharge,
+        sizeof(cur.residualCharge), cudaMemcpyDeviceToHost, planetStream));
   }
   cudaErrChk(cudaStreamSynchronize(planetStream));
   if (!writeRow)
@@ -3222,7 +3215,8 @@ double c_Solver::WritePlanetDiagnostics(int cycle, bool closeInterval) {
     my_file << '\n';
     my_file.close();
     if (!my_file)
-      throw std::runtime_error("Cannot append planet diagnostics to " + planetDiagFile);
+      throw std::runtime_error("Cannot append planet diagnostics to " +
+                               planetDiagFile);
   }
   return residual;
 #else

@@ -22,6 +22,7 @@
 #ifndef IPIC_MATH_H
 #define IPIC_MATH_H
 #include "assert.h"
+#include "cudaTypeDef.cuh" // __host__, __device__
 #include "math.h"
 #include "stdlib.h" // for rand
 #include <random>   // for std::mt19937_64
@@ -201,13 +202,20 @@ inline void sample_maxwellian(double& u, double& v, double& w, double ut,
 // }
 //  version of previous method that assumes Linv = 1/L
 //  (faster if 1/L is precomputed)
-template <typename T> inline T modulo(T x, T L, T Linv) {
+/** The periodic wrap of a coordinate into [0, L], with Linv = 1 / L: the host
+ *  exchange and the mover (on an axis where the rank is its own neighbour)
+ *  use it.  The coordinate may have another precision than the lengths. */
+template <typename T, typename U>
+__host__ __device__ inline T modulo(T x, U L, U Linv) {
   return x - floor(x * Linv) * L;
 }
 
-inline cudaParticleType modulo(cudaParticleType x, cudaCommonType L,
-                               cudaCommonType Linv) {
-  return x - floor(x * Linv) * L;
+/** A speed a particle may have, from its square and c^2: strictly below c
+ *  (at c the Lorentz factor is infinite).  The one rule of the drift check
+ *  of the initial state, the open-inflow check of the input and the
+ *  injection sampler. */
+__host__ __device__ inline bool subluminal(double speedSq, double cSq) {
+  return speedSq < cSq;
 }
 
 #endif // IPIC_MATH_H

@@ -102,8 +102,8 @@ void EMfields3D::gpuSolverAllocate() {
     }
   } rollback{this};
 
-  // The device memory estimate (Collective::Print, scripts/ipic_preflight.py)
-  // counts the arrays allocated below: keep it in step with them.
+  // The device memory estimate (Collective::Print) counts the arrays
+  // allocated below: keep it in step with them.
 
   // ---- Electric field (node-based) ----
   d_Ex = GPUFieldArray3(nxn, nyn, nzn);
@@ -256,12 +256,13 @@ void EMfields3D::gpuSolverAllocate() {
 
   // ---- Launch sets of the Maxwell image and the cleaning solves ----
   {
-    const int nCell[3] = {nxc, nyc, nzc};
-    bool flat[3];
-    for (int a = 0; a < 3; a++)
-      flat[a] = flatAxis(a);
+    const FieldBoundarySpec& bs = bc_.spec();
+    const int* nCell = bs.cells;
+    const bool* flat = bs.flat;
+    int cellStart[3], cellEnd[3];
+    bs.operatorCells(cellStart, cellEnd);
     imageBoxes_ =
-        maxwellImageBoxes(nCell, operatorCellEnd(), flat, haloOverlap_);
+        maxwellImageBoxes(nCell, cellStart, cellEnd, flat, haloOverlap_);
 
     // The cleaning solves (GPUCleaning.cuh), when on.  Null spaces: the
     // constants for div(E) with every axis periodic and for div(B) when every
@@ -269,7 +270,6 @@ void EMfields3D::gpuSolverAllocate() {
     // each periodic with an even cell count or, for div(E), between two
     // perfect conductors (the odd ghosts of phi).
     if (PoissonCorrection || divBCorrection) {
-      const FieldBoundarySpec& bs = bc_.spec();
       const Grid* grid = &get_grid();
       const double invh2[3] = {grid->get_invdx() * grid->get_invdx(),
                                grid->get_invdy() * grid->get_invdy(),
@@ -281,15 +281,12 @@ void EMfields3D::gpuSolverAllocate() {
       if (PoissonCorrection) {
         const bool none[6] = {}, notShared[3] = {};
         const int cellRows[3] = {nxc - 2, nyc - 2, nzc - 2};
-        bool walls[3];
-        for (int a = 0; a < 3; a++)
-          walls[a] = bs.conductorAxis(a);
         CleaningSolve& s = divE_;
         s.op = lap27Op(cellRows, invh2, flat, none, none, false);
         s.rows = lap27Rows(nCell, flat, haloOverlap_);
-        s.null =
-            cleaningNullSpace(s.op, false, N, offset, periodic, notShared,
-                              walls, periodic[0] && periodic[1] && periodic[2]);
+        s.null = cleaningNullSpace(s.op, false, N, offset, periodic, notShared,
+                                   bs.conductorAxis,
+                                   periodic[0] && periodic[1] && periodic[2]);
         s.cheb = cleaningChebBounds(s.op, "div(E)");
         s.buf = &d_PHI;
         s.ghosts = GhostSet::Phi;
@@ -311,7 +308,7 @@ void EMfields3D::gpuSolverAllocate() {
           conductor[f] = bs.face[f].conductor();
         }
         for (int a = 0; a < 3; a++) {
-          meanNull = meanNull && (periodic[a] || bs.conductorAxis(a));
+          meanNull = meanNull && (periodic[a] || bs.conductorAxis[a]);
           // the last node row is the right neighbour's (a twin axis: one row)
           sharedRight[a] = !bs.face[2 * a + 1].physical() && !flat[a];
         }
@@ -710,9 +707,10 @@ void EMfields3D::gpuSolverSyncH2D(cudaStream_t stream) {
   cudaErrChk(cudaStreamSynchronize(stream));
 
   // The boundary of the initial fields, whatever the initialisation of the
-  // case left in the ghosts: E_t = 0 on a conductor in E^n too (for th < 1
-  // E(n+1) is formed from it), and the ghost nodes of E and B (the image in
-  // a conductor), which the mover reads before the first field update.
+  // case left there: the values of the identity rows in E^n too, E_t = 0 on
+  // a conductor and E0 on an inflow face (for th < 1 E(n+1) is formed from
+  // it), and the ghost nodes of E and B (the image in a conductor), which
+  // the mover reads before the first field update.
   // Then the wall value W of the normal B from this node B (the case's
   // initial field, or the restart file): after the node images, so that at
   // an edge the face nodes of the next face's ghost row are its even image
@@ -724,7 +722,7 @@ void EMfields3D::gpuSolverSyncH2D(cudaStream_t stream) {
                                  d_Bzn.devPtr()};
   cudaSolverType* const Bc[3] = {d_Bxc.devPtr(), d_Byc.devPtr(),
                                  d_Bzc.devPtr()};
-  bc_.zeroTangential(E, solverStream_);
+  bc_.rowValues(E, solverStream_);
   exchangeAndFill(GhostSet::ENode, E, 3);
   exchangeAndFill(GhostSet::BNode, Bn, 3);
   bc_.initWall(Bn, solverStream_);
@@ -906,8 +904,8 @@ void EMfields3D::gpuSmoothE(GPUFieldArray3* const src[3],
 //    image: the ghost cells of OpCells, div(μ·E) read through ImageWalls),
 //    then the identity rows (a conductor's E_t, open inflow faces).
 //  D = μ·E on the nodes (gpuMUdot).  Cell level: the 9 gradients of E and
-//  div D in one kernel (gpuMaxwellLocalCenterOps), the X-right outflow ghost
-//  cell plane included, exchanged between ranks in one halo exchange that
+//  div D in one kernel (gpuMaxwellLocalCenterOps), the outflow faces' ghost
+//  cell planes included, exchanged between ranks in one halo exchange that
 //  also fills the ghost cells of the physical faces (GhostSet::OpCells).  Node
 //  level: gpuMaxwellLocalNodeFused (divC2N of the gradients, gradC2N of the
 //  divergence, the arithmetic and the Krylov packing in one pass), the kernel
@@ -977,15 +975,15 @@ void EMfields3D::gpuMaxwellImage(cudaSolverType* d_im,
         d_Dx.devPtr(), d_Dy.devPtr(), d_Dz.devPtr(), nxn, nyn, nzn, _invdx,
         _invdy, _invdz, delt * delt, points, index, solverStream_);
   };
-  // Krylov → physical space; X-right outflow: zero-gradient ghost nodes (the
-  // cell stencils include the ghost cell plane)
+  // Krylov → physical space; outflow faces: zero-gradient ghost nodes (the
+  // cell stencils include their ghost cell planes)
   gpuSolver2Phys3(d_vectX.devPtr(), d_vectY.devPtr(), d_vectZ.devPtr(),
                   d_vector, nxn, nyn, nzn, solverStream_);
   outflowGhostNodes(En);
 
   // The exchange of the cell arrays fills the ghost cells of the physical
   // faces too (GhostSet::OpCells): the gradients 0 and div D a copy, an
-  // X-right outflow plane kept, and on a conductor the image of the
+  // outflow plane kept, and on a conductor the image of the
   // gradients and of div D, which the conductor's normal row reads
   if constexpr (M == HaloMode::Overlap) {
     // The D the cell shells read, then the cell arrays the exchange sends,
@@ -1063,8 +1061,8 @@ void EMfields3D::gpuMaxwellImageLocal(cudaSolverType* d_im,
 
   // ---- Step 2: MUdot: D = μ̂·E ----
   // Purely local (no communication), loops over species internally.
-  // X-right outflow face: zero-gradient ghost nodes of E and D for the ghost
-  // cell plane, whose ghost rows are 0 like every other ghost cell here.
+  // Outflow faces: zero-gradient ghost nodes of E and D for their ghost cell
+  // planes, whose ghost rows are 0 like every other ghost cell here.
   GPUFieldArray3* En[3] = {&d_vectX, &d_vectY, &d_vectZ};
   GPUFieldArray3* Dn[3] = {&d_Dx, &d_Dy, &d_Dz};
   outflowGhostNodes(En);
@@ -1359,7 +1357,7 @@ void EMfields3D::gpuMaxwellSource(cudaSolverType* d_bkrylov, int cycle) {
             nodeSize, solverStream_);
 
   // Communicate rhoh, its only exchange (gpuCalculateHatFunctions does not
-  // exchange it; on an X-right outflow face rhohat is already 0 from the
+  // exchange it; on an outflow face rhohat is already 0 from the
   // reference node to the ghost cell, FieldBoundary::zeroOutflowCharge).  On a
   // conductor its ghost is the image, odd: the face nodes' grad rhohat is the
   // Gauss term of their normal row, the interior row of the conductor image.
@@ -2238,11 +2236,11 @@ template <EMfields3D::HaloMode M> void EMfields3D::gpuCalculateE(int cycle) {
   // Krylov → physical: Exth, Eyth, Ezth
   gpuSolver2Phys3(d_Exth.devPtr(), d_Eyth.devPtr(), d_Ezth.devPtr(),
                   d_xkrylovMaxwell.devPtr(), nxn, nyn, nzn, solverStream_);
-  // E_t = 0 on the conductor faces exactly: the identity rows hold it only
-  // to GMREStol, and Faraday's law reads this field
+  // Faraday's law reads the prescribed E values, including E0 at a shared
+  // inflow/conductor edge. The Krylov solve enforces them only to GMREStol.
   cudaSolverType* const Eth[3] = {d_Exth.devPtr(), d_Eyth.devPtr(),
                                   d_Ezth.devPtr()};
-  bc_.zeroTangential(Eth, solverStream_);
+  bc_.rowValues(Eth, solverStream_);
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
   if (gpuCycleDiagnosticsStateCycle(cycle)) {
@@ -2571,7 +2569,7 @@ void EMfields3D::gpuCalculateHatFunctions(int cycle) {
   gpuSum(d_tempXC.devPtr(), d_rhoc.devPtr(), centSize, solverStream_);
   gpuEq(d_rhoh.devPtr(), d_tempXC.devPtr(), centSize, solverStream_);
 
-  // X-right outflow face: no predicted charge beyond the reference node
+  // Outflow faces: no predicted charge beyond the reference node
   bc_.zeroOutflowCharge(d_rhoh.devPtr(), solverStream_);
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
@@ -2752,7 +2750,7 @@ void EMfields3D::gpuSetZeroDerivedMoments() {
 }
 
 // =========================================================================
-//  gpuNeutralizeOutflowLayer: neutral rhons on the X-right outflow layer
+//  gpuNeutralizeOutflowLayer: neutral rhons on the outflow layers
 // =========================================================================
 
 void EMfields3D::gpuNeutralizeOutflowLayer() {
@@ -2760,7 +2758,7 @@ void EMfields3D::gpuNeutralizeOutflowLayer() {
 }
 
 // =========================================================================
-//  gpuCopyOutflowLayerMoments: J_s, P_s on the X-right outflow layer
+//  gpuCopyOutflowLayerMoments: J_s, P_s on the outflow layers
 // =========================================================================
 
 void EMfields3D::gpuCopyOutflowLayerMoments() {
@@ -2798,8 +2796,8 @@ void EMfields3D::gpuSumOverSpeciesJ() {
 
   for (int is = 0; is < ns; is++) {
     gpuSum3(d_Jx.devPtr(), d_Jxs.speciesPtr(is), d_Jy.devPtr(),
-            d_Jys.speciesPtr(is), d_Jz.devPtr(), d_Jzs.speciesPtr(is),
-            nodeSize, solverStream_);
+            d_Jys.speciesPtr(is), d_Jz.devPtr(), d_Jzs.speciesPtr(is), nodeSize,
+            solverStream_);
   }
 }
 

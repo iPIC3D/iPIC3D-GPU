@@ -1128,18 +1128,19 @@ static void testDivEWalls() {
     const Grid g = makeGrid(m[0], m[1], m[2]);
     const bool odd[3] = {true, true, false}; // the conductor axes
     // the ghosts of GhostSet::Phi on every face, one launch
-    PinnedVector<GhostRuleDev> rules(kFaces); // copied to the device
+    PinnedVector<GhostSlot> rules(1); // Phi is a single signed-copy slot
     bool all[kFaces], walls[kFaces];
     RowFaces rowFaces;
     for (int f = 0; f < kFaces; f++) {
-      rules[f].kind = odd[faceAxis(f)] ? GHOST_ODD_CELL : GHOST_ZERO;
+      rules[0].face[f].kind = odd[faceAxis(f)] ? GHOST_ODD_CELL : GHOST_ZERO;
+      rules[0].face[f].copy = 1;
       all[f] = true;
       walls[f] = odd[faceAxis(f)];
       rowFaces.kind[f] = walls[f] ? ROW_CONDUCTOR : ROW_NONE;
     }
     rowFaces.planes = nodePlanes(g.nn, walls);
-    GhostRuleDev* d_rules = nullptr;
-    const size_t ruleBytes = rules.size() * sizeof(GhostRuleDev);
+    GhostSlot* d_rules = nullptr;
+    const size_t ruleBytes = rules.size() * sizeof(GhostSlot);
     cudaErrChk(cudaMalloc(&d_rules, ruleBytes));
     cudaErrChk(
         cudaMemcpy(d_rules, rules.data(), ruleBytes, cudaMemcpyHostToDevice));
@@ -1149,7 +1150,7 @@ static void testDivEWalls() {
       batch.p[0] = p;
       batch.n = 1;
       batch.rules = d_rules;
-      gpuFillGhosts(batch, shell, 0);
+      gpuFillGhosts(batch, shell, 0, true);
     };
     const int n[3] = {m[0], m[1], m[2]};
     const size_t rows = (size_t)n[0] * n[1] * n[2];

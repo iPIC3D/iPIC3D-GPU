@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <math.h>
 
+#include "BCparticles.h"
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
 #include "hashedSum.cuh"
@@ -20,6 +21,10 @@ constexpr commonType kVelocityCapOverC = 0.9999;
  *  each), and the shipped dipole decks need about 50 at the planet surface.
  *  The cap bounds the cost of a corrupted, huge or infinite, |B|. */
 constexpr int kMaxSubcycles = 1024;
+
+/** Alignment in bytes of the mover's field buffer (a cudaMalloc base),
+ *  promised to the compiler for its 128-bit loads (GridFields). */
+constexpr std::uintptr_t kFieldBufferAlignment = 16;
 
 // ======= Inline mover helpers =======
 
@@ -94,23 +99,31 @@ struct GridFields {
     grid->get_safe_cell_and_weights(x, y, z, cx, cy, cz, weights);
     const int cell = (cx * (grid->nyn - 1) + cy) * grid->nzn + cz;
     assert(cell >= 0 && cell < (grid->nxn - 1) * (grid->nyn - 1) * grid->nzn);
+    // Every even offset below is a multiple of 16 bytes: told that the
+    // buffer is aligned, the compiler pairs the 48 loads into 24 of 128
+    // bits (6 % fewer executed instructions).  The hint must be on the base
+    // pointer: on buffer + cell * 24 it is ignored.
+    assert(reinterpret_cast<std::uintptr_t>(buffer) % kFieldBufferAlignment ==
+           0);
+    const auto* const base = static_cast<const cudaFieldType*>(
+        __builtin_assume_aligned(buffer, kFieldBufferAlignment));
     for (int i = 0; i < 6; i++)
       f[i] = 0;
     for (int c = 0; c < 8; c++)
       for (int i = 0; i < 6; i++)
-        f[i] += weights[c] * buffer[cell * 24 + c * 6 + i];
+        f[i] += weights[c] * base[cell * 24 + c * 6 + i];
   }
 };
 
 // ======= End inline mover helpers =======
 
 /** Classify a moved particle (see the departure classification below). */
-static __device__ void prepareDepartureArray(commonType xpcl, commonType ypcl,
-                                             commonType zpcl, commonType xstart,
-                                             commonType ystart,
-                                             commonType zstart, uint32_t pidx,
-                                             const moverParameter* moverParam,
-                                             const grid3DCUDA* grid);
+template <bool kOutflow>
+static __device__ void
+prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
+                      commonType xstart, commonType ystart, commonType zstart,
+                      uint32_t pidx, const moverParameter* moverParam,
+                      const grid3DCUDA* grid);
 
 /** How the pushes of one particle over the step ended. */
 enum class PushEnd : int {
@@ -333,7 +346,7 @@ static __device__ WALL_PUSH_INLINING WallPush pushAgainWithWalls(
  * of their neighbours through the wall loop.  A particle the list has no
  * room for is pushed again here.
  */
-template <bool kRelativistic, bool kWallPass>
+template <bool kRelativistic, bool kWallPass, bool kOutflow>
 __device__ __forceinline__ void
 moveParticle(const moverParameter* moverParam,
              cudaTypeArray1<cudaFieldType> fieldForPcls,
@@ -389,7 +402,7 @@ moveParticle(const moverParameter* moverParam,
   // The open outflow faces need the position before the push: the SoA holds
   // it until the write below.
   commonType xstart = end.x[0], ystart = end.x[1], zstart = end.x[2];
-  if (moverParam->doOpenBC) {
+  if constexpr (kOutflow) {
     xstart = pclsArray->getX()[pidx];
     ystart = pclsArray->getY()[pidx];
     zstart = pclsArray->getZ()[pidx];
@@ -404,40 +417,72 @@ moveParticle(const moverParameter* moverParam,
   pclsArray->getW()[pidx] = end.v[2];
 
   // prepare the departure array
-  prepareDepartureArray(end.x[0], end.x[1], end.x[2], xstart, ystart, zstart,
-                        pidx, moverParam, grid);
+  prepareDepartureArray<kOutflow>(end.x[0], end.x[1], end.x[2], xstart, ystart,
+                                  zstart, pidx, moverParam, grid);
 }
 
-/** The standard mover (see moverKernel.cuh). */
+// Keep the regular mover's launch bounds; the wall pass has its own register
+// budget.
+template <bool kOutflow>
 __global__ void MOVER_LAUNCH_BOUNDS
-moverKernel(const KERNEL_CONSTANT moverParameter moverParam,
-            cudaTypeArray1<cudaFieldType> fieldForPcls,
+moverKernel(const KERNEL_CONSTANT moverParameter mover,
+            cudaTypeArray1<cudaFieldType> fields,
             const KERNEL_CONSTANT grid3DCUDA grid) {
-  moveParticle<false, false>(&moverParam, fieldForPcls, &grid);
+  moveParticle<false, false, kOutflow>(&mover, fields, &grid);
 }
 
-/** The subcycled relativistic mover (see moverKernel.cuh). */
+template <bool kOutflow>
 __global__ void MOVER_LAUNCH_BOUNDS
-moverSubcyclesKernel(const KERNEL_CONSTANT moverParameter moverParam,
-                     cudaTypeArray1<cudaFieldType> fieldForPcls,
+moverSubcyclesKernel(const KERNEL_CONSTANT moverParameter mover,
+                     cudaTypeArray1<cudaFieldType> fields,
                      const KERNEL_CONSTANT grid3DCUDA grid) {
-  moveParticle<true, false>(&moverParam, fieldForPcls, &grid);
+  moveParticle<true, false, kOutflow>(&mover, fields, &grid);
 }
 
-/** The wall pass of moverKernel (see moverKernel.cuh). */
-__global__ void
-moverWallsKernel(const KERNEL_CONSTANT moverParameter moverParam,
-                 cudaTypeArray1<cudaFieldType> fieldForPcls,
-                 const KERNEL_CONSTANT grid3DCUDA grid) {
-  moveParticle<false, true>(&moverParam, fieldForPcls, &grid);
+template <bool kRelativistic, bool kOutflow>
+__global__ void moverWallsKernel(const KERNEL_CONSTANT moverParameter mover,
+                                 cudaTypeArray1<cudaFieldType> fields,
+                                 const KERNEL_CONSTANT grid3DCUDA grid) {
+  moveParticle<kRelativistic, true, kOutflow>(&mover, fields, &grid);
 }
 
-/** The wall pass of moverSubcyclesKernel (see moverKernel.cuh). */
-__global__ void
-moverSubcyclesWallsKernel(const KERNEL_CONSTANT moverParameter moverParam,
-                          cudaTypeArray1<cudaFieldType> fieldForPcls,
-                          const KERNEL_CONSTANT grid3DCUDA grid) {
-  moveParticle<true, true>(&moverParam, fieldForPcls, &grid);
+template <bool kRelativistic, bool kOutflow>
+static void launchMoverPasses(const moverParameter& mover,
+                              cudaTypeArray1<cudaFieldType> fields,
+                              const grid3DCUDA& grid, uint32_t nop,
+                              cudaStream_t stream) {
+  const auto kernel =
+      kRelativistic ? moverSubcyclesKernel<kOutflow> : moverKernel<kOutflow>;
+  kernel<<<getGridSize(nop, uint32_t{kMoverBlockSize}), kMoverBlockSize, 0,
+           stream>>>(mover, fields, grid);
+  // The wall pass: the particles the mover left at a reflecting wall, then
+  // the list is emptied for the next cycle.
+  if (mover.doReflect) {
+    if (mover.wallCapacity)
+      moverWallsKernel<kRelativistic, kOutflow>
+          <<<getGridSize(mover.wallCapacity, uint32_t{kMoverBlockSize}),
+             kMoverBlockSize, 0, stream>>>(mover, fields, grid);
+    cudaErrChk(cudaMemsetAsync(&mover.counters->wallCount, 0, sizeof(uint32_t),
+                               stream));
+  }
+  cudaErrChk(cudaGetLastError());
+}
+
+void launchMover(const moverParameter& mover,
+                 cudaTypeArray1<cudaFieldType> fields, const grid3DCUDA& grid,
+                 uint32_t nop, bool relativistic, cudaStream_t stream) {
+  if (!nop)
+    return;
+  if (relativistic) {
+    if (mover.doOpenBC)
+      launchMoverPasses<true, true>(mover, fields, grid, nop, stream);
+    else
+      launchMoverPasses<true, false>(mover, fields, grid, nop, stream);
+  } else if (mover.doOpenBC) {
+    launchMoverPasses<false, true>(mover, fields, grid, nop, stream);
+  } else {
+    launchMoverPasses<false, false>(mover, fields, grid, nop, stream);
+  }
 }
 
 // ======= Boundary classification helpers =======
@@ -458,23 +503,58 @@ moverSubcyclesWallsKernel(const KERNEL_CONSTANT moverParameter moverParam,
 static __device__ uint32_t
 deleteRepopulateInjection(commonType xpcl, commonType ypcl, commonType zpcl,
                           const moverParameter* moverParam) {
-  if (!moverParam->doRepopulateInjection)
+  if (!moverParam->doInflow)
     return 0;
+  const auto& edge = moverParam->repopulateBoundary;
+  const bool insideLayer = (xpcl < edge[FACE_XL]) | (xpcl > edge[FACE_XR]) |
+                           (ypcl < edge[FACE_YL]) | (ypcl > edge[FACE_YR]) |
+                           (zpcl < edge[FACE_ZL]) | (zpcl > edge[FACE_ZR]);
+  return insideLayer ? departureArrayElementType::DELETE : 0;
+}
 
-  auto& doRepopulateInjectionSide = moverParam->doRepopulateInjectionSide;
-  auto& repopulateBoundary = moverParam->repopulateBoundary;
-
-  if ((doRepopulateInjectionSide[0] && xpcl < repopulateBoundary[0]) ||
-      (doRepopulateInjectionSide[1] && xpcl > repopulateBoundary[1]) ||
-      (doRepopulateInjectionSide[2] && ypcl < repopulateBoundary[2]) ||
-      (doRepopulateInjectionSide[3] && ypcl > repopulateBoundary[3]) ||
-      (doRepopulateInjectionSide[4] && zpcl < repopulateBoundary[4]) ||
-      (doRepopulateInjectionSide[5] &&
-       zpcl > repopulateBoundary[5])) { // In the repopulate layers
-    return departureArrayElementType::DELETE;
-  } else {
+/**
+ * @brief The exchange destination of the particle at a position: 0 inside
+ * the rank's box, DELETE beyond an EXIT face, else 1 + the face it leaves
+ * through.
+ *
+ * On an axis where the rank is its own periodic neighbour
+ * (MoverBoundaries::wrapAxes), a coordinate beyond the box is first wrapped
+ * by the domain length, as the host exchange would, and written to the SoA:
+ * the particle stays on the GPU.
+ *
+ * @param at Position of the particle, which the SoA holds.
+ * @param index Particle index in the species SoA buffer.
+ * @param moverParam The mover parameters of the species.
+ * @param grid The grid descriptor.
+ */
+static __device__ __forceinline__ uint32_t
+exchangeDestination(const commonType at[3], uint32_t index,
+                    const moverParameter* moverParam, const grid3DCUDA* grid) {
+  const commonType lo[] = {grid->xStart, grid->yStart, grid->zStart};
+  const commonType hi[] = {grid->xEnd, grid->yEnd, grid->zEnd};
+  commonType pos[] = {at[0], at[1], at[2]};
+  const auto beyond = [&](int a) {
+    return BCparticles::beyond(pos[a], lo[a], hi[a]);
+  };
+  // most particles stay in the box: one test, without selecting a face
+  if (!(beyond(0) || beyond(1) || beyond(2)))
     return 0;
-  }
+  ParticleSoADevice* const pclsArray = moverParam->pclsArray;
+#pragma unroll
+  for (int a = 0; a < 3; a++)
+    if (((moverParam->wrapAxes >> a) & 1u) && beyond(a)) {
+      auto* const coordinate = a == 0   ? pclsArray->getX()
+                               : a == 1 ? pclsArray->getY()
+                                        : pclsArray->getZ();
+      coordinate[index] = pos[a] =
+          modulo(pos[a], moverParam->wrapLength[a], moverParam->wrapInverse[a]);
+    }
+  const uint32_t dest =
+      1 + BCparticles::departureFace(pos[0], pos[1], pos[2], lo[0], hi[0],
+                                     lo[1], hi[1], lo[2], hi[2]);
+  return (moverParam->exitDestinations & (1u << dest))
+             ? departureArrayElementType::DELETE
+             : dest;
 }
 
 /**
@@ -523,20 +603,7 @@ static __device__ bool appendOpenBCCopy(const commonType pos[3],
   if (pclsArray->tracksParticleID())
     pclsArray->getID()[index] = moverParam->particleIDGenerator.generateID();
 
-  if (pos[0] < grid->xStart) {
-    element.dest = departureArrayElementType::XLOW;
-  } else if (pos[0] > grid->xEnd) {
-    element.dest = departureArrayElementType::XHIGH;
-  } else if (pos[1] < grid->yStart) {
-    element.dest = departureArrayElementType::YLOW;
-  } else if (pos[1] > grid->yEnd) {
-    element.dest = departureArrayElementType::YHIGH;
-  } else if (pos[2] < grid->zStart) {
-    element.dest = departureArrayElementType::ZLOW;
-  } else if (pos[2] > grid->zEnd) {
-    element.dest = departureArrayElementType::ZHIGH;
-  } else
-    element.dest = departureArrayElementType::STAY;
+  element.dest = exchangeDestination(pos, index, moverParam, grid);
 
   if (element.dest != 0) {
     element.hashedId = moverParam->hashedSumArray[element.dest - 1].add(index);
@@ -580,9 +647,6 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
     commonType ystart, commonType zstart, uint32_t pidx,
     const moverParameter* moverParam, const grid3DCUDA* grid) {
 
-  if (!moverParam->doOpenBC)
-    return 0;
-
   auto& delBdry = moverParam->deleteBoundary;
   auto& openBdry = moverParam->openBoundary;
 
@@ -594,33 +658,28 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
   int crossed = 0;
   commonType shift[3] = {0, 0, 0};
 
-  for (int side = 0; side < 6; side++) {
-
-    if (!moverParam->applyOpenBC[side])
+  // Beyond an outflow face the particle is deleted.  Its copies are still
+  // made: on a domain thinner than a push plus the band, a push from one
+  // band can end beyond the opposite face with its copy inside.
+  bool exited = false;
+  for (int f = 0; f < kFaces; f++) {
+    if (!moverParam->outflow[f])
       continue;
-
-    const int direction = side / 2; // x,y,z
-    const bool right = side % 2;
-    const commonType location = pos[direction];
-    const commonType from = start[direction];
-
-    // Beyond the face: deleted.  Its copies would lie beyond it too.
-    if (right ? location > delBdry[side] : location < delBdry[side])
-      return departureArrayElementType::DELETE;
-
+    const int a = faceAxis(f);
+    const bool high = faceHigh(f);
+    exited |= high ? pos[a] > delBdry[f] : pos[a] < delBdry[f];
     // inner edge of the band crossed inward: the particle re-enters (the
     // band includes its edge, so a particle that ends a push on it is
     // counted when it leaves)
-    if (right ? from >= openBdry[side] && location < openBdry[side]
-              : from <= openBdry[side] && location > openBdry[side]) {
-      crossed |= 1 << direction;
-      shift[direction] =
-          right ? openBdry[direction * 2] : -openBdry[direction * 2];
+    if (high ? start[a] >= openBdry[f] && pos[a] < openBdry[f]
+             : start[a] <= openBdry[f] && pos[a] > openBdry[f]) {
+      crossed |= 1 << a;
+      shift[a] = high ? openBdry[2 * a] : -openBdry[2 * a];
     }
   }
-
+  const uint32_t destination = exited ? departureArrayElementType::DELETE : 0;
   if (crossed == 0)
-    return 0;
+    return destination;
 
   // Velocity (already the new one) and charge from SoA for the copies
   ParticleSoADevice* const pclsArray = moverParam->pclsArray;
@@ -635,9 +694,9 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
       newPos[d] = (set >> d) & 1 ? pos[d] + shift[d] : pos[d];
 
     // kept inside the domain and outside the repopulation layers
-    if (!(newPos[0] > delBdry[0] && newPos[0] < delBdry[1] &&
-          newPos[1] > delBdry[2] && newPos[1] < delBdry[3] &&
-          newPos[2] > delBdry[4] && newPos[2] < delBdry[5]) ||
+    if (!(newPos[0] > delBdry[FACE_XL] && newPos[0] < delBdry[FACE_XR] &&
+          newPos[1] > delBdry[FACE_YL] && newPos[1] < delBdry[FACE_YR] &&
+          newPos[2] > delBdry[FACE_ZL] && newPos[2] < delBdry[FACE_ZR]) ||
         deleteRepopulateInjection(newPos[0], newPos[1], newPos[2], moverParam))
       continue;
 
@@ -645,7 +704,7 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
       return departureArrayElementType::DELETE;
   }
 
-  return 0;
+  return destination;
 }
 
 // ======= Departure classification =======
@@ -654,8 +713,9 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
  * @brief Finalize departure metadata for one moved particle.
  *
  * The routine applies, in order, open-boundary outflow handling, repopulation
- * injection deletion, planet absorption, and regular domain-exit checks. Any
- * non-staying destination is registered in the matching hashed-sum bucket.
+ * injection deletion, planet absorption, and regular domain-exit checks
+ * (exchangeDestination, with its periodic wrap). Any non-staying destination
+ * is registered in the matching hashed-sum bucket.
  *
  * @param xpcl Particle x position after the mover.
  * @param ypcl Particle y position after the mover.
@@ -667,12 +727,12 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
  * @param moverParam The mover parameters of the species.
  * @param grid The grid descriptor.
  */
-static __device__ void prepareDepartureArray(commonType xpcl, commonType ypcl,
-                                             commonType zpcl, commonType xstart,
-                                             commonType ystart,
-                                             commonType zstart, uint32_t pidx,
-                                             const moverParameter* moverParam,
-                                             const grid3DCUDA* grid) {
+template <bool kOutflow>
+static __device__ void
+prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
+                      commonType xstart, commonType ystart, commonType zstart,
+                      uint32_t pidx, const moverParameter* moverParam,
+                      const grid3DCUDA* grid) {
   departureArrayElementType* const departureArray = moverParam->departureArray;
   hashedSum* const hashedSumArray = moverParam->hashedSumArray;
 
@@ -688,11 +748,12 @@ static __device__ void prepareDepartureArray(commonType xpcl, commonType ypcl,
 
   do {
 
-    // OpenBC_outflow
-    element.dest = deleteAppendOpenBCOutflow(xpcl, ypcl, zpcl, xstart, ystart,
-                                             zstart, pidx, moverParam, grid);
-    if (element.dest != 0)
-      break;
+    if constexpr (kOutflow) {
+      element.dest = deleteAppendOpenBCOutflow(xpcl, ypcl, zpcl, xstart, ystart,
+                                               zstart, pidx, moverParam, grid);
+      if (element.dest != 0)
+        break;
+    }
 
     // INJECT
     element.dest = deleteRepopulateInjection(xpcl, ypcl, zpcl, moverParam);
@@ -704,29 +765,8 @@ static __device__ void prepareDepartureArray(commonType xpcl, commonType ypcl,
       break;
     }
 
-    // Exiting
-
-    if (xpcl < grid->xStart) {
-      element.dest = moverParam->isExitBC[0] ? departureArrayElementType::DELETE
-                                             : departureArrayElementType::XLOW;
-    } else if (xpcl > grid->xEnd) {
-      element.dest = moverParam->isExitBC[1] ? departureArrayElementType::DELETE
-                                             : departureArrayElementType::XHIGH;
-    } else if (ypcl < grid->yStart) {
-      element.dest = moverParam->isExitBC[2] ? departureArrayElementType::DELETE
-                                             : departureArrayElementType::YLOW;
-    } else if (ypcl > grid->yEnd) {
-      element.dest = moverParam->isExitBC[3] ? departureArrayElementType::DELETE
-                                             : departureArrayElementType::YHIGH;
-    } else if (zpcl < grid->zStart) {
-      element.dest = moverParam->isExitBC[4] ? departureArrayElementType::DELETE
-                                             : departureArrayElementType::ZLOW;
-    } else if (zpcl > grid->zEnd) {
-      element.dest = moverParam->isExitBC[5] ? departureArrayElementType::DELETE
-                                             : departureArrayElementType::ZHIGH;
-    } else
-      element.dest = departureArrayElementType::STAY;
-
+    const commonType pos[3] = {xpcl, ypcl, zpcl};
+    element.dest = exchangeDestination(pos, pidx, moverParam, grid);
   } while (0);
 
   if (element.dest != 0) {

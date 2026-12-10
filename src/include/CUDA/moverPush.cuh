@@ -89,15 +89,14 @@ __host__ __device__ __forceinline__ void
 implicitPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
              cudaParticleType invc, const int& niter, const Fields& fields,
              MoverState& e) {
-  using real = cudaParticleType;
-  const real dto2 = .5 * h;
-  const real qdto2m = qom * dto2;
-  const real qdto2mc = qdto2m * invc;
-  const real xorig = s.x[0], yorig = s.x[1], zorig = s.x[2];
-  const real uorig = s.v[0], vorig = s.v[1], worig = s.v[2];
-  real xavg = xorig, yavg = yorig, zavg = zorig;
-  real uavg, vavg, wavg;
-  real uavg_old = uorig, vavg_old = vorig, wavg_old = worig;
+  const cudaParticleType dto2 = .5 * h;
+  const cudaParticleType qdto2m = qom * dto2;
+  const cudaParticleType qdto2mc = qdto2m * invc;
+  const cudaParticleType xorig = s.x[0], yorig = s.x[1], zorig = s.x[2];
+  const cudaParticleType uorig = s.v[0], vorig = s.v[1], worig = s.v[2];
+  cudaParticleType xavg = xorig, yavg = yorig, zavg = zorig;
+  cudaParticleType uavg, vavg, wavg;
+  cudaParticleType uavg_old = uorig, vavg_old = vorig, wavg_old = worig;
 
   int innter = 0;
   bool notConverged = true;
@@ -105,18 +104,18 @@ implicitPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
   // calculate the average velocity iteratively
   while (notConverged && innter < niter) {
     // E and B at the current average position
-    real f[6];
+    cudaParticleType f[6];
     fields(xavg, yavg, zavg, f);
-    const real Omx = qdto2mc * f[0];
-    const real Omy = qdto2mc * f[1];
-    const real Omz = qdto2mc * f[2];
-    const real omsq = (Omx * Omx + Omy * Omy + Omz * Omz);
-    const real denom = 1.0 / (1.0 + omsq);
+    const cudaParticleType Omx = qdto2mc * f[0];
+    const cudaParticleType Omy = qdto2mc * f[1];
+    const cudaParticleType Omz = qdto2mc * f[2];
+    const cudaParticleType omsq = (Omx * Omx + Omy * Omy + Omz * Omz);
+    const cudaParticleType denom = 1.0 / (1.0 + omsq);
     // half electric kick
-    const real ut = uorig + qdto2m * f[3];
-    const real vt = vorig + qdto2m * f[4];
-    const real wt = worig + qdto2m * f[5];
-    const real udotOm = ut * Omx + vt * Omy + wt * Omz;
+    const cudaParticleType ut = uorig + qdto2m * f[3];
+    const cudaParticleType vt = vorig + qdto2m * f[4];
+    const cudaParticleType wt = worig + qdto2m * f[5];
+    const cudaParticleType udotOm = ut * Omx + vt * Omy + wt * Omz;
     // solve the velocity equation
     uavg = (ut + (vt * Omz - wt * Omy + udotOm * Omx)) * denom;
     vavg = (vt + (wt * Omx - ut * Omz + udotOm * Omy)) * denom;
@@ -158,21 +157,22 @@ __device__ __forceinline__ void
 relativisticPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
                  cudaParticleType c, cudaParticleType invc, const int& niter,
                  const Fields& fields, MoverState& e) {
-  using real = cudaParticleType;
-  const real dto2 = .5 * h;
-  const real qdto2mc = qom * dto2 * invc;
-  // position steps for a velocity in units of c
-  const real cdto2 = c * dto2;
-  const real cdt = c * h;
-  const real xorig = s.x[0], yorig = s.x[1], zorig = s.x[2];
-  const real uorig = s.v[0], vorig = s.v[1], worig = s.v[2];
-  real xavg = xorig, yavg = yorig, zavg = zorig;
-  real uavg, vavg, wavg;
-  real uavg_old = uorig, vavg_old = vorig, wavg_old = worig;
 
-  const real vorig_sq = uorig * uorig + vorig * vorig + worig * worig;
-  const real gamma0 = rsqrt(1.0 - vorig_sq);
-  real invGamma1; // 1 / gamma~
+  const cudaParticleType dto2 = .5 * h;
+  const cudaParticleType qdto2mc = qom * dto2 * invc;
+  // position steps for a velocity in units of c
+  const cudaParticleType cdto2 = c * dto2;
+  const cudaParticleType cdt = c * h;
+  const cudaParticleType xorig = s.x[0], yorig = s.x[1], zorig = s.x[2];
+  const cudaParticleType uorig = s.v[0], vorig = s.v[1], worig = s.v[2];
+  cudaParticleType xavg = xorig, yavg = yorig, zavg = zorig;
+  cudaParticleType uavg, vavg, wavg;
+  cudaParticleType uavg_old = uorig, vavg_old = vorig, wavg_old = worig;
+
+  const cudaParticleType vorig_sq =
+      uorig * uorig + vorig * vorig + worig * worig;
+  const cudaParticleType gamma0 = rsqrt(1.0 - vorig_sq);
+  cudaParticleType invGamma1; // 1 / gamma~
 
   int innter = 0;
   bool notConverged = true;
@@ -180,26 +180,26 @@ relativisticPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
   // calculate the average velocity iteratively - predictor corrector
   while (notConverged && innter < niter) {
     // E and B at the current average position
-    real f[6];
+    cudaParticleType f[6];
     fields(xavg, yavg, zavg, f);
 
     // half electric kick: u~ = gamma(m) beta(m) + (q h / 2 m c) E
-    const real ut = uorig * gamma0 + qdto2mc * f[3];
-    const real vt = vorig * gamma0 + qdto2mc * f[4];
-    const real wt = worig * gamma0 + qdto2mc * f[5];
+    const cudaParticleType ut = uorig * gamma0 + qdto2mc * f[3];
+    const cudaParticleType vt = vorig * gamma0 + qdto2mc * f[4];
+    const cudaParticleType wt = worig * gamma0 + qdto2mc * f[5];
     invGamma1 = rsqrt(1.0 + ut * ut + vt * vt + wt * wt);
 
     // rotation vector w / gamma~ with w = (q h / 2 m c) B (Peng et al.
     // 2015, Eq. 2.8): the relativistic gyrofrequency is Omega / gamma
-    const real qdto2mcg = qdto2mc * invGamma1;
-    const real Omx = qdto2mcg * f[0];
-    const real Omy = qdto2mcg * f[1];
-    const real Omz = qdto2mcg * f[2];
-    const real omsq = (Omx * Omx + Omy * Omy + Omz * Omz);
+    const cudaParticleType qdto2mcg = qdto2mc * invGamma1;
+    const cudaParticleType Omx = qdto2mcg * f[0];
+    const cudaParticleType Omy = qdto2mcg * f[1];
+    const cudaParticleType Omz = qdto2mcg * f[2];
+    const cudaParticleType omsq = (Omx * Omx + Omy * Omy + Omz * Omz);
     // beta_bar = alpha(w / gamma~) u~ / gamma~
-    const real denom = invGamma1 / (1.0 + omsq);
+    const cudaParticleType denom = invGamma1 / (1.0 + omsq);
 
-    const real udotOm = ut * Omx + vt * Omy + wt * Omz;
+    const cudaParticleType udotOm = ut * Omx + vt * Omy + wt * Omz;
     // solve the velocity equation
     uavg = (ut + (vt * Omz - wt * Omy + udotOm * Omx)) * denom;
     vavg = (vt + (wt * Omx - ut * Omz + udotOm * Omy)) * denom;
@@ -220,20 +220,20 @@ relativisticPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
   }
 
   // relativistic velocity update
-  const real ut = uorig * gamma0;
-  const real vt = vorig * gamma0;
-  const real wt = worig * gamma0;
+  const cudaParticleType ut = uorig * gamma0;
+  const cudaParticleType vt = vorig * gamma0;
+  const cudaParticleType wt = worig * gamma0;
 
-  const real velt_sq = ut * ut + vt * vt + wt * wt;
-  const real velavg_sq = uavg * uavg + vavg * vavg + wavg * wavg;
-  const real velt_velavg = ut * uavg + vt * vavg + wt * wavg;
+  const cudaParticleType velt_sq = ut * ut + vt * vt + wt * wt;
+  const cudaParticleType velavg_sq = uavg * uavg + vavg * vavg + wavg * wavg;
+  const cudaParticleType velt_velavg = ut * uavg + vt * vavg + wt * wavg;
 
-  const real cfa = 1.0 - velavg_sq;
-  const real cfb = -2.0 * (-velt_velavg + gamma0 * velavg_sq);
-  const real cfc =
+  const cudaParticleType cfa = 1.0 - velavg_sq;
+  const cudaParticleType cfb = -2.0 * (-velt_velavg + gamma0 * velavg_sq);
+  const cudaParticleType cfc =
       -1.0 - gamma0 * gamma0 * velavg_sq + 2.0 * gamma0 * velt_velavg - velt_sq;
 
-  const real delta_rel = cfb * cfb - 4.0 * cfa * cfc;
+  const cudaParticleType delta_rel = cfb * cfb - 4.0 * cfa * cfc;
 
   e.x[0] = xorig + uavg * cdt;
   e.x[1] = yorig + vavg * cdt;
@@ -243,11 +243,12 @@ relativisticPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
     // cfc < 0); only round-off with |beta_bar| -> 1 lands here.  Estimate
     // the momentum u(m+1) = 2 gamma~ beta_bar - u(m) and store it as a
     // velocity, beta = u / sqrt(1 + u^2), which keeps |beta| < 1.
-    const real twoGamma1 = 2.0 / invGamma1;
-    const real un = twoGamma1 * uavg - ut;
-    const real vn = twoGamma1 * vavg - vt;
-    const real wn = twoGamma1 * wavg - wt;
-    const real invGammaNew = rsqrt(1.0 + un * un + vn * vn + wn * wn);
+    const cudaParticleType twoGamma1 = 2.0 / invGamma1;
+    const cudaParticleType un = twoGamma1 * uavg - ut;
+    const cudaParticleType vn = twoGamma1 * vavg - vt;
+    const cudaParticleType wn = twoGamma1 * wavg - wt;
+    const cudaParticleType invGammaNew =
+        rsqrt(1.0 + un * un + vn * vn + wn * wn);
     e.v[0] = un * invGammaNew;
     e.v[1] = vn * invGammaNew;
     e.v[2] = wn * invGammaNew;
@@ -256,8 +257,8 @@ relativisticPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
     // positive root of cfa g^2 + cfb g + cfc = 0.  Then beta(m+1) =
     // u(m+1) / gamma(m+1) with u(m+1) = (gamma(m) + gamma(m+1)) beta_bar -
     // u(m).
-    const real invGammaNew = (2.0 * cfa) / (sqrt(delta_rel) - cfb);
-    const real coef = 1.0 + gamma0 * invGammaNew;
+    const cudaParticleType invGammaNew = (2.0 * cfa) / (sqrt(delta_rel) - cfb);
+    const cudaParticleType coef = 1.0 + gamma0 * invGammaNew;
     e.v[0] = coef * uavg - ut * invGammaNew;
     e.v[1] = coef * vavg - vt * invGammaNew;
     e.v[2] = coef * wavg - wt * invGammaNew;
@@ -324,14 +325,14 @@ __host__ __device__ __forceinline__ bool
 pushWithWalls(MoverState& s, cudaParticleType T, const cudaParticleType lo[3],
               const cudaParticleType hi[3], cudaParticleType tol,
               cudaParticleType speed, const Push& push) {
-  using real = cudaParticleType;
-  MoverState e;        // end of the trial push from s
-  real h = T;          // its duration
-  int face = -1;       // wall of the landing attempt (2 axis + side)
-  int refinements = 0; // of this attempt
+
+  MoverState e;           // end of the trial push from s
+  cudaParticleType h = T; // its duration
+  int face = -1;          // wall of the landing attempt (2 axis + side)
+  int refinements = 0;    // of this attempt
   // its bracket (a duration that ends inside the wall, one beyond, with the
   // distances F of their ends) and its previous trial
-  real hLo = 0, FLo = 0, hHi = 0, FHi = 0, hPrev = 0, FPrev = 0;
+  cudaParticleType hLo = 0, FLo = 0, hHi = 0, FHi = 0, hPrev = 0, FPrev = 0;
 
   for (int pushes = 0;; pushes++) {
     // pushes exhausted: the rest of the step as one free push
@@ -351,17 +352,17 @@ pushWithWalls(MoverState& s, cudaParticleType T, const cudaParticleType lo[3],
     // smallest -F0 / (F - F0), compared without the divisions); else the
     // wall of the attempt
     int f = -1;
-    real F = 0, F0 = 0, g0 = 0;
-    real Fatt = 0;
+    cudaParticleType F = 0, F0 = 0, g0 = 0;
+    cudaParticleType Fatt = 0;
 #pragma unroll
     for (int a = 0; a < 3; a++) {
 #pragma unroll
       for (int side = 0; side < 2; side++) {
-        const real wall = side ? hi[a] : lo[a];
-        const real sign = side ? 1.0 : -1.0;
-        const real Fe = sign * (e.x[a] - wall);
+        const cudaParticleType wall = side ? hi[a] : lo[a];
+        const cudaParticleType sign = side ? 1.0 : -1.0;
+        const cudaParticleType Fe = sign * (e.x[a] - wall);
         if (Fe > 0) {
-          const real Fs = sign * (s.x[a] - wall);
+          const cudaParticleType Fs = sign * (s.x[a] - wall);
           if (f < 0 || -Fs * (F - F0) < -F0 * (Fe - Fs)) {
             f = 2 * a + side;
             F = Fe;
@@ -407,7 +408,7 @@ pushWithWalls(MoverState& s, cudaParticleType T, const cudaParticleType lo[3],
       // segment and this trial, with the estimate of wallTime.  A later
       // trial replaces its end of the bracket, and the next duration is the
       // secant through the last two trials.
-      real hn;
+      cudaParticleType hn;
       if (f != face) {
         face = f;
         refinements = 0;

@@ -23,7 +23,8 @@ Value types:
 |---|---|
 | Flag | `PERIODICX`/`Y`/`Z`, `PERIODICX_P`/`Y_P`/`Z_P`, `ParticleSplitting`, `ParticleMerging`, `CallFinalize` and the values of `TrackParticleID`. False: `false`, `f`, `no`, `n`, `0`, `none` in any case. **Anything else is true** |
 | Switch | Exactly `0` or `1`, otherwise an input error. Used by `AsyncOutput` and the on/off keys of the data analysis |
-| Integer on/off | Other on/off keys, such as `ForceWallB`, `HaloOverlap`, `yes_sal`, `currentFromAmpere`: nonzero is on. **Text such as `yes` or `true` reads as 0** |
+| Boundary integer | The [boundary keys](boundary-conditions.md#boundary-keys) `bcEMface*`, `bcPface*`, `bcPHIface*`, `yes_sal`, `n_layers_sal`, `sal_tangential_B`, `ApplyInflowBcsEImage`, `ForceWallB`: exactly one integer, otherwise an input error. The on/off ones among them are on when nonzero |
+| Integer on/off | Other on/off keys, such as `HaloOverlap`, `currentFromAmpere`: nonzero is on. **Text such as `yes` or `true` reads as 0** |
 | `yes`/`no` | `PoissonCorrection` and `divBCorrection` are on only for exactly `yes` |
 | Species list | One value per species, see [below](#species). The output and data-analysis lists also take one value for all species |
 

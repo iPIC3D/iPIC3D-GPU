@@ -60,7 +60,6 @@ ParticleSoAHost::ParticleSoAHost(int speciesNum, CollectiveIO* col,
   timeStep_ = col->getDt();
   speedOfLight_ = col->getC();
   numMoverIterations_ = col->getNiterMover();
-  injectionVelocity_ = col->getVinj();
   reconThickness_ = col->getDelta();
 
   // --- Domain geometry ---
@@ -89,14 +88,6 @@ ParticleSoAHost::ParticleSoAHost(int speciesNum, CollectiveIO* col,
   numCellsY_ = grid->getNYC();
   numCellsZ_ = grid->getNZC();
   inverseVolume_ = grid->getInvVOL();
-
-  // --- Boundary conditions ---
-  bcPfaceXleft_ = col->getBcPfaceXleft();
-  bcPfaceXright_ = col->getBcPfaceXright();
-  bcPfaceYleft_ = col->getBcPfaceYleft();
-  bcPfaceYright_ = col->getBcPfaceYright();
-  bcPfaceZleft_ = col->getBcPfaceZleft();
-  bcPfaceZright_ = col->getBcPfaceZright();
 
   // --- Particle ID generator ---
   if (trackParticleID_) {
@@ -147,7 +138,7 @@ void ParticleSoAHost::requireSubluminalDrift(double maxDrift,
     int rank;
   } local{maxDrift, rank}, global;
   MPI_Allreduce(&local, &global, 1, MPI_DOUBLE_INT, MPI_MAXLOC, mpiComm_);
-  if (global.speed < speedOfLight_)
+  if (subluminal(global.speed * global.speed, speedOfLight_ * speedOfLight_))
     return;
   if (rank == global.rank) {
     if (pos)
@@ -887,169 +878,71 @@ void ParticleSoAHost::sort_particles_parallel(int* cellCount, int* cellOffset) {
 
 // ======= Boundary-condition configuration queries =======
 
-/**
- * @brief Build the repopulation-layer configuration of the GPU mover.
- *
- * @param doRepopulateInjection Output global flag enabling the deletion.
- * @param doRepopulateInjectionSide Output per-face repopulation flags.
- * @param repopulateBoundary Output per-face repopulation boundary positions.
- */
-void ParticleSoAHost::openInflowFaces(bool faces[6]) const {
-  using namespace BCparticles;
-  faces[0] = vct_->noXleftNeighbor_P() && bcPfaceXleft_ == OPEN_INFLOW;
-  faces[1] = vct_->noXrghtNeighbor_P() && bcPfaceXright_ == OPEN_INFLOW;
-  faces[2] = vct_->noYleftNeighbor_P() && bcPfaceYleft_ == OPEN_INFLOW;
-  faces[3] = vct_->noYrghtNeighbor_P() && bcPfaceYright_ == OPEN_INFLOW;
-  faces[4] = vct_->noZleftNeighbor_P() && bcPfaceZleft_ == OPEN_INFLOW;
-  faces[5] = vct_->noZrghtNeighbor_P() && bcPfaceZright_ == OPEN_INFLOW;
+int ParticleSoAHost::globalFaceCode(int f) const {
+  return vct_->particlePeriodic(faceAxis(f)) ? -1 : col_->getBcPface(f);
 }
 
-void ParticleSoAHost::repopulate_particlesInfo(
-    bool* doRepopulateInjection, bool* doRepopulateInjectionSide,
-    cudaCommonType* repopulateBoundary) const {
-  openInflowFaces(doRepopulateInjectionSide);
-  *doRepopulateInjection =
-      std::any_of(doRepopulateInjectionSide, doRepopulateInjectionSide + 6,
-                  [](bool face) { return face; });
-  if (!*doRepopulateInjection)
-    return;
-
-  const double xLow = BCparticles::kOpenFaceLayers * gridSpacingX_;
-  const double yLow = BCparticles::kOpenFaceLayers * gridSpacingY_;
-  const double zLow = BCparticles::kOpenFaceLayers * gridSpacingZ_;
-  const double xHgh = domainLengthX_ - xLow;
-  const double yHgh = domainLengthY_ - yLow;
-  const double zHgh = domainLengthZ_ - zLow;
-
-  repopulateBoundary[0] = xLow;
-  repopulateBoundary[1] = xHgh;
-  repopulateBoundary[2] = yLow;
-  repopulateBoundary[3] = yHgh;
-  repopulateBoundary[4] = zLow;
-  repopulateBoundary[5] = zHgh;
+int ParticleSoAHost::openLayerCells(int f) const {
+  const int a = faceAxis(f);
+  const int local[] = {numCellsX_ - 2, numCellsY_ - 2, numCellsZ_ - 2};
+  const int global[] = {col_->getNxc(), col_->getNyc(), col_->getNzc()};
+  const int offset[] = {grid_->getCellOffsetX(), grid_->getCellOffsetY(),
+                        grid_->getCellOffsetZ()};
+  const int distance =
+      faceHigh(f) ? global[a] - offset[a] - local[a] : offset[a];
+  return std::clamp(BCparticles::kOpenFaceLayers - distance, 0, local[a]);
 }
 
-/**
- * @brief Build open-boundary outflow configuration for the GPU mover.
- *
- * @param doOpenBC Output global flag enabling open-boundary logic.
- * @param applyOpenBC Output per-face open-boundary enable flags.
- * @param deleteBoundary Output per-face delete-boundary positions (unbounded
- * on periodic particle axes).
- * @param openBoundary Output per-face open-boundary positions.
- */
-void ParticleSoAHost::openbc_particles_outflowInfo(
-    bool* doOpenBC, bool* applyOpenBC, cudaCommonType* deleteBoundary,
-    cudaCommonType* openBoundary) const {
-  using namespace BCparticles;
-
-  *doOpenBC = false;
-  if (!vct_->isBoundaryProcess_P())
-    return;
-
-  const bool openXleft = !vct_->getPERIODICX_P() && vct_->noXleftNeighbor_P() &&
-                         bcPfaceXleft_ == OPEN_OUTFLOW;
-  const bool openYleft = !vct_->getPERIODICY_P() && vct_->noYleftNeighbor_P() &&
-                         bcPfaceYleft_ == OPEN_OUTFLOW;
-  const bool openZleft = !vct_->getPERIODICZ_P() && vct_->noZleftNeighbor_P() &&
-                         bcPfaceZleft_ == OPEN_OUTFLOW;
-  const bool openXright = !vct_->getPERIODICX_P() &&
-                          vct_->noXrghtNeighbor_P() &&
-                          bcPfaceXright_ == OPEN_OUTFLOW;
-  const bool openYright = !vct_->getPERIODICY_P() &&
-                          vct_->noYrghtNeighbor_P() &&
-                          bcPfaceYright_ == OPEN_OUTFLOW;
-  const bool openZright = !vct_->getPERIODICZ_P() &&
-                          vct_->noZrghtNeighbor_P() &&
-                          bcPfaceZright_ == OPEN_OUTFLOW;
-
-  if (!(openXleft || openYleft || openZleft || openXright || openYright ||
-        openZright))
-    return;
-
-  *doOpenBC = true;
-
-  applyOpenBC[0] = openXleft;
-  applyOpenBC[1] = openXright;
-  applyOpenBC[2] = openYleft;
-  applyOpenBC[3] = openYright;
-  applyOpenBC[4] = openZleft;
-  applyOpenBC[5] = openZright;
-
-  const double xLow = BCparticles::kOpenFaceLayers * gridSpacingX_;
-  const double yLow = BCparticles::kOpenFaceLayers * gridSpacingY_;
-  const double zLow = BCparticles::kOpenFaceLayers * gridSpacingZ_;
-  const double xHgh = domainLengthX_ - xLow;
-  const double yHgh = domainLengthY_ - yLow;
-  const double zHgh = domainLengthZ_ - zLow;
-
-  // The mover keeps a copy of an entering particle only inside these bounds.
-  // A copy that crossed a periodic boundary is wrapped by the particle
-  // exchange, like its source, so periodic axes are unbounded: finite limits,
-  // not infinities, so the comparisons hold under any floating-point flags.
-  const cudaCommonType unbounded = std::numeric_limits<cudaCommonType>::max();
-  deleteBoundary[0] = vct_->getPERIODICX_P() ? -unbounded : 0;
-  deleteBoundary[1] = vct_->getPERIODICX_P() ? unbounded : domainLengthX_;
-  deleteBoundary[2] = vct_->getPERIODICY_P() ? -unbounded : 0;
-  deleteBoundary[3] = vct_->getPERIODICY_P() ? unbounded : domainLengthY_;
-  deleteBoundary[4] = vct_->getPERIODICZ_P() ? -unbounded : 0;
-  deleteBoundary[5] = vct_->getPERIODICZ_P() ? unbounded : domainLengthZ_;
-  openBoundary[0] = xLow;
-  openBoundary[1] = xHgh;
-  openBoundary[2] = yLow;
-  openBoundary[3] = yHgh;
-  openBoundary[4] = zLow;
-  openBoundary[5] = zHgh;
-}
-
-/**
- * @brief Fill per-face EXIT-boundary flags for the GPU mover.
- *
- * @param isExitBC Output per-face flags; true means exiting particles are
- * deleted locally.
- */
-void ParticleSoAHost::fillExitBCFlags(bool* isExitBC) const {
-  using namespace BCparticles;
-  isExitBC[0] = (!vct_->getPERIODICX_P() && vct_->noXleftNeighbor_P() &&
-                 bcPfaceXleft_ == EXIT);
-  isExitBC[1] = (!vct_->getPERIODICX_P() && vct_->noXrghtNeighbor_P() &&
-                 bcPfaceXright_ == EXIT);
-  isExitBC[2] = (!vct_->getPERIODICY_P() && vct_->noYleftNeighbor_P() &&
-                 bcPfaceYleft_ == EXIT);
-  isExitBC[3] = (!vct_->getPERIODICY_P() && vct_->noYrghtNeighbor_P() &&
-                 bcPfaceYright_ == EXIT);
-  isExitBC[4] = (!vct_->getPERIODICZ_P() && vct_->noZleftNeighbor_P() &&
-                 bcPfaceZleft_ == EXIT);
-  isExitBC[5] = (!vct_->getPERIODICZ_P() && vct_->noZrghtNeighbor_P() &&
-                 bcPfaceZright_ == EXIT);
-}
-
-void ParticleSoAHost::reflectingWalls(bool* doReflect, cudaCommonType* lo,
-                                      cudaCommonType* hi) const {
-  using namespace BCparticles;
-  // Infinities where a face does not reflect, not the largest finite
-  // number: a position that is not finite must not count as beyond a face
-  // that does not reflect.
-  const cudaCommonType inf = std::numeric_limits<cudaCommonType>::infinity();
-  const bool periodic[3] = {vct_->getPERIODICX_P(), vct_->getPERIODICY_P(),
-                            vct_->getPERIODICZ_P()};
-  const bool noLow[3] = {vct_->noXleftNeighbor_P(), vct_->noYleftNeighbor_P(),
-                         vct_->noZleftNeighbor_P()};
-  const bool noHigh[3] = {vct_->noXrghtNeighbor_P(), vct_->noYrghtNeighbor_P(),
-                          vct_->noZrghtNeighbor_P()};
-  const int bcLow[3] = {bcPfaceXleft_, bcPfaceYleft_, bcPfaceZleft_};
-  const int bcHigh[3] = {bcPfaceXright_, bcPfaceYright_, bcPfaceZright_};
-  const double start[3] = {grid_->getXstart(), grid_->getYstart(),
-                           grid_->getZstart()};
-  const double end[3] = {grid_->getXend(), grid_->getYend(), grid_->getZend()};
-  *doReflect = false;
-  for (int a = 0; a < 3; a++) {
-    const bool low = !periodic[a] && noLow[a] && bcLow[a] == PERFECT_MIRROR;
-    const bool high = !periodic[a] && noHigh[a] && bcHigh[a] == PERFECT_MIRROR;
-    lo[a] = low ? start[a] : -inf;
-    hi[a] = high ? end[a] : inf;
-    *doReflect = *doReflect || low || high;
+MoverBoundaries ParticleSoAHost::moverBoundaries() const {
+  MoverBoundaries b;
+  const double spacing[] = {gridSpacingX_, gridSpacingY_, gridSpacingZ_};
+  const double start[] = {subdomainXstart_, subdomainYstart_, subdomainZstart_};
+  const double end[] = {subdomainXend_, subdomainYend_, subdomainZend_};
+  const auto inf = std::numeric_limits<cudaCommonType>::infinity();
+  const auto unbounded = std::numeric_limits<cudaCommonType>::max();
+  for (int f = 0; f < kFaces; ++f) {
+    const int a = faceAxis(f), code = globalFaceCode(f);
+    const bool high = faceHigh(f),
+               physical = vct_->neighbourP(f) == MPI_PROC_NULL;
+    const bool mirror = physical && code == BCparticles::PERFECT_MIRROR;
+    const double length = domainLength(a);
+    const double width = BCparticles::kOpenFaceLayers * spacing[a];
+    b.openBoundary[f] = high ? length - width : width;
+    // A particle exactly on a rank seam may belong to either rank.
+    b.outflow[f] =
+        code == BCparticles::OPEN_OUTFLOW &&
+        (high ? end[a] >= b.openBoundary[f] : start[a] <= b.openBoundary[f]);
+    b.doOpenBC |= b.outflow[f];
+    b.deleteBoundary[f] = vct_->particlePeriodic(a)
+                              ? (high ? unbounded : -unbounded)
+                              : (high ? length : 0.);
+    // The inflow layer is global, so that a push that crosses a rank
+    // boundary into it is removed in the same cycle; it is tested on the
+    // ranks a push can reach it from (a particle moves at most c dt).
+    const double reach = speedOfLight_ * timeStep_;
+    const bool inflow = code == BCparticles::OPEN_INFLOW &&
+                        (high ? end[a] + reach >= b.openBoundary[f]
+                              : start[a] - reach <= b.openBoundary[f]);
+    b.doInflow |= inflow;
+    b.repopulateBoundary[f] =
+        inflow ? b.openBoundary[f] : (high ? unbounded : -unbounded);
+    if (physical && code == BCparticles::EXIT)
+      b.exitDestinations |= 1u << (f + 1);
+    b.doReflect |= mirror;
+    if (high)
+      b.reflectHi[a] = mirror ? end[a] : inf;
+    else
+      b.reflectLo[a] = mirror ? start[a] : -inf;
   }
+  // Both faces of an axis wrap only on the one rank along it: its own
+  // periodic neighbour.
+  for (int a = 0; a < 3; ++a)
+    if (vct_->wrapsParticles(2 * a) && vct_->wrapsParticles(2 * a + 1)) {
+      b.wrapAxes |= 1u << a;
+      b.wrapLength[a] = domainLength(a);
+      b.wrapInverse[a] = 1. / domainLength(a);
+    }
+  return b;
 }
 
 // ======= AoS append path =======

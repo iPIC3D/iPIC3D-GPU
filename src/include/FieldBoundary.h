@@ -27,36 +27,27 @@
  * and the calls the field solver makes (its only boundary entry):
  * GPUFieldBoundary.cuh.
  *
- * Faces have one order everywhere in the GPU field solver: XL, XR, YL, YR,
- * ZL, ZR (face f: axis f / 2, high side f % 2).
+ * Faces, their order and the field kind of a face: BoundaryFaces.h.
  */
 
-#include "BCparticles.h"   // OPEN_INFLOW, kOpenFaceLayers
+#include "BoundaryFaces.h" // Face, FaceKind
 #include "cudaTypeDef.cuh" // cudaSolverType
+
+#include <algorithm>
+
+/** Most arrays filled by one launch. */
+inline constexpr int kGhostBatchMax = 10;
+/** Most reads of one ghost value: a point on three faces, two reads per
+ *  face rule. */
+inline constexpr int kGhostLeaves = 1 << 3;
 
 class Collective;
 class VCtopology3D;
 typedef VCtopology3D VirtualTopology3D; // as in ipicfwd.h
 
 // =========================================================================
-//  Faces and the spec
+//  The spec
 // =========================================================================
-
-/** Faces of a subdomain, axis by axis, low side first. */
-enum Face : int { FACE_XL, FACE_XR, FACE_YL, FACE_YR, FACE_ZL, FACE_ZR };
-inline constexpr int kFaces = 6;
-/** Axis of face f (0 x, 1 y, 2 z). */
-constexpr int faceAxis(int f) { return f / 2; }
-/** True for the high face of its axis. */
-constexpr bool faceHigh(int f) { return f % 2 == 1; }
-
-/** What a face of this rank is, for the fields. */
-enum class FaceKind : int {
-  Neighbour, ///< an MPI neighbour or a periodic image: the halo fills it
-  Conductor, ///< bcEMface = 0: a perfect electric conductor at rest
-  Mirror,    ///< bcEMface = 1: Collective's codes, nothing more
-  Open,      ///< bcEMface = 2 (inflow, outflow and lateral open faces)
-};
 
 /** The GEM/ForceFree wall layers: B reset to the case's equilibrium profile
  *  every cycle (input ForceWallB, off by default: None). */
@@ -65,12 +56,10 @@ enum class CaseWall : int { None, Gem, ForceFree };
 /** One face of this rank. */
 struct FaceSpec {
   FaceKind kind = FaceKind::Neighbour; // in the field topology
-  int bcEM = 0;                        // bcEMface of the face (input)
-  int bcP = 0;                         // bcPface of the face (input)
   bool particlePhysical = false;       // no neighbour in the particle topology
   bool physical() const { return kind != FaceKind::Neighbour; }
   bool conductor() const { return kind == FaceKind::Conductor; }
-  bool open() const { return kind == FaceKind::Open; }
+  bool open() const { return openKind(kind); }
 };
 
 /** The boundary of this rank's fields, fixed for the whole run. */
@@ -82,65 +71,78 @@ struct FieldBoundarySpec {
   // one cell, periodic onto this rank: the operators drop the axis (the
   // flat direction of a 2D run)
   bool flat[3] = {};
+  // both global faces of the axis are perfect conductors: the same on every
+  // rank, whether or not it owns them (the null spaces of the cleanings)
+  bool conductorAxis[3] = {};
 
-  // ---- open faces (bcEMface = 2) ----
+  // ---- open faces ----
   bool sal = false;            // absorbing layer (yes_sal)
   int salLayers = 0;           // n_layers_sal
   bool salTangentialB = false; // the absorbing layer leaves B_n alone
   bool inflowRows = false;     // ApplyInflowBcsEImage: identity rows, E0
   double E0[3] = {0, 0, 0};    // -(u0 x B0) / c of species 0
   double B0[3] = {0, 0, 0};
-  // X-right open outflow face (bcEMface = 2, bcPface = 3) of this rank
-  bool outflowXright = false;
-  // its layers L: node planes nxn-1-L..nxn-1 (cells nxc-1-L..nxc-1) take
-  // the values of plane nxn-2-L (nxc-2-L).  The neutralized charge, the
-  // copied moments and, with OutflowLayerFields = copy, E and B share
-  // L = max(BCparticles::kOpenFaceLayers, n_layers_sal), so that the L cells
-  // between the reference plane and the face contain the particle open layer
-  int outflowLayers = 0;
+  // The layers L of the outflow faces: on a high face of axis a the node
+  // planes n-1-L..n-1 (cells nc-1-L..nc-1) take the values of plane n-2-L
+  // (nc-2-L), on a low face the planes 0..L those of plane L+1.  The
+  // neutralized charge, the copied moments and, with OutflowLayerFields =
+  // copy, E and B share L = max(BCparticles::kOpenFaceLayers, n_layers_sal),
+  // so that the L cells between the reference plane and the face contain the
+  // particle open layer
+  int outflowLayers() const {
+    return std::max(BCparticles::kOpenFaceLayers, salLayers);
+  }
   // layers over which E and B are copied after a solve: outflowLayers,
   // except with OutflowLayerFields = solved, where it is 0 (only the ghost
   // planes take the face values, the zero-gradient continuation the Maxwell
   // operator assumes)
-  int outflowCopyLayers = 0;
-  // GhostRowRule of the y and z ghost rows of its ghost cell plane (y-left,
-  // y-right, z-left, z-right): a physical face keeps its own rule, a
-  // periodic image on this rank gives the exact partner row, and a
-  // neighbour rank's row, whose face-plane nodes the operator does not
-  // exchange, is stood in for by the adjacent row
-  int outflowRows[4] = {0, 0, 0, 0};
+  bool outflowSolved = true;
+  int outflowCopyLayers() const { return outflowSolved ? 0 : outflowLayers(); }
+  // GhostRowRule, per face g, of the rows that the ghost cell plane of an
+  // outflow face of another axis has in g's ghost plane: a physical face
+  // keeps its own rule, a periodic image on this rank gives the exact
+  // partner row, and a neighbour rank's row, whose face-plane nodes the
+  // operator does not exchange, is stood in for by the adjacent row
+  int outflowRows[kFaces] = {};
 
   // ---- case walls ----
   CaseWall caseWall = CaseWall::None;
   double yStart = 0, dy = 0, halfLy = 0, delta = 0; // the wall profiles
 
-  /** Face f carries an inflow face's rows and layers: open, bcPface = 2,
-   *  not X-right (an open X-right face keeps its operator rows). */
-  bool inflow(int f) const {
-    return face[f].open() && face[f].bcP == BCparticles::OPEN_INFLOW &&
-           f != FACE_XR;
-  }
-  /** The B layers of open face f are treated: the local cell count along
-   *  its normal, ghosts included, is above 10 (an inherited gate). */
+  /** Face f holds the wind state: E0 rows and layers, B0 layers. */
+  bool inflow(int f) const { return face[f].kind == FaceKind::Inflow; }
+  /** Face f has the outflow closure. */
+  bool outflow(int f) const { return face[f].kind == FaceKind::Outflow; }
+  /** The B layers of open face f are treated: the rank has at least
+   *  kOpenBLayersMinCells cells along the face normal. */
   bool openBLayers(int f) const {
-    return face[f].open() && cells[faceAxis(f)] > 10;
+    return face[f].open() && cells[faceAxis(f)] - 2 >= kOpenBLayersMinCells;
   }
-  /** Those B layers copy a reference layer: X-right, and without the
-   *  absorbing layer the open faces other than X-left and the inflow faces
-   *  (which hold B0). */
+  /** Those B layers copy a reference layer: an outflow face, and a lateral
+   *  face without the absorbing layer.  The others blend toward B0 (with the
+   *  absorbing layer) or hold it. */
   bool openBCopy(int f) const {
-    return f == FACE_XR || !(sal || f == FACE_XL || inflow(f));
+    return outflow(f) || (face[f].kind == FaceKind::Lateral && !sal);
+  }
+  /** Layers a B copy of open face f covers (openBCopy): those of the field
+   *  copy on an outflow face, n_layers_sal on a lateral face. */
+  int magneticCopyLayers(int f) const {
+    return outflow(f) ? outflowCopyLayers() : salLayers;
+  }
+  /** The cell planes [start, end] per axis of the node-to-cell stencils of
+   *  the Maxwell operator: with the ghost plane (0 or n-1) of an outflow
+   *  face, the interior (1 or n-2) elsewhere. */
+  void operatorCells(int start[3], int end[3]) const {
+    for (int a = 0; a < 3; a++) {
+      start[a] = outflow(2 * a) ? 0 : 1;
+      end[a] = cells[a] - (outflow(2 * a + 1) ? 1 : 2);
+    }
   }
   bool anyConductor() const {
     for (const FaceSpec& s : face)
       if (s.conductor())
         return true;
     return false;
-  }
-  /** Both global faces of axis a are perfect conductors: the same on every
-   *  rank, whether or not it owns them (the null spaces of the cleanings). */
-  bool conductorAxis(int a) const {
-    return !periodic[a] && face[2 * a].bcEM == 0 && face[2 * a + 1].bcEM == 0;
   }
 
   /** The boundary of this rank from the input and the topology.  E0 is the
@@ -150,6 +152,12 @@ struct FieldBoundarySpec {
                                  const VirtualTopology3D& vct,
                                  const int cells[3], const double E0[3],
                                  double yStart, double dy);
+  /** The layer widths of every rank of the decomposition (the run stops at
+   *  the first that does not fit), and a warning for each open face whose
+   *  ranks are too thin for its B layers (openBLayers), on rank 0 before
+   *  the run writes anything, and by iPIC3D --check. */
+  static void checkLayout(const Collective& col,
+                          const VirtualTopology3D& topology);
 };
 
 // =========================================================================
@@ -157,8 +165,7 @@ struct FieldBoundarySpec {
 // =========================================================================
 
 /** The value of a ghost point, from the points 1, 2 or m layers inward along
- *  the face normal (f(1), f(2), f(m)).  Collective's face codes (bcEx, ...)
- *  are 0 OddCell, 1 Zero, 2 EvenCell. */
+ *  the face normal (f(1), f(2), f(m)). */
 enum GhostRule : int {
   GHOST_KEEP,      ///< left as it is (the exchange, or a stencil, wrote it)
   GHOST_ZERO,      ///< 0
@@ -207,21 +214,39 @@ struct GhostRuleDev {
   cudaSolverType value = 0;             // GHOST_CONST
   int kind = GHOST_KEEP;                // GhostRule
   int rank = 0;                         // order of composition at edges
-  int copy = 0;                         // GHOST_COPY: the layer m
+  int copy = 0;                         // inward offset of the point copied
 };
 
-/** Most arrays filled by one launch. */
-inline constexpr int kGhostBatchMax = 10;
+// A mixed ghost value is a small expression over field values, constants and
+// wall values: at most kGhostLeaves reads and one difference fewer.
+struct GhostRead {
+  const cudaSolverType* source; // null selects the field being filled
+  int stride[3], offset;
+};
+struct GhostDifference {
+  unsigned char lhs, rhs, scale; // scale * lhs - rhs, scale is 1 or 2
+};
+struct GhostExpression {
+  int firstRead = 0, firstDifference = 0;
+  unsigned char reads = 0, differences = 0;
+};
+struct GhostSlot {
+  GhostRuleDev face[kFaces];
+  // Per axis the point is interior, on the low face, or on the high face.
+  GhostExpression region[27];
+};
 
 /** The arrays of one fill (blockIdx.y selects one).  Array a takes the rules
- *  of slot a % slots of the set's rule table (device memory,
- *  [slots][kFaces], built once): the kernels index no kernel argument by a
- *  run-time value. */
+ *  of slot a % slots of the set's rule table (device memory, one GhostSlot
+ *  per slot, built once), so the kernels index the batch by no run-time
+ *  value. */
 struct GhostBatch {
   cudaSolverType* p[kGhostBatchMax] = {};
   int n = 0;
   int slots = 1;
-  const GhostRuleDev* rules = nullptr;
+  const GhostSlot* rules = nullptr;
+  const GhostRead* reads = nullptr;
+  const GhostDifference* differences = nullptr;
 };
 
 /** Points of the planes of the active faces of a box, each point once: face
@@ -273,8 +298,8 @@ enum class GhostSet : int {
   Count
 };
 
-/** Rule for the ghost rows of the X-right ghost cell plane, per side (the
- *  outflow closure of the Maxwell operator). */
+/** Rule for the ghost rows of the ghost cell plane of an outflow face, per
+ *  side (the outflow closure of the Maxwell operator). */
 enum GhostRowRule : int {
   GHOST_ROW_KEEP = 0,     ///< physical face: left to that face's rule
   GHOST_ROW_PERIODIC = 1, ///< own periodic image: copy the partner row
@@ -320,12 +345,13 @@ struct LayerOp {
 
 /** The layer sets: ordered operations on three node or cell arrays. */
 enum class LayerSet : int {
-  E,              ///< E after the solve: inflow E0 (or blend), X-right copy
+  E,              ///< E after the solve: inflow E0 (or blend), outflow copy
   B,              ///< cell B after Faraday's law: open-face layers
   CaseCells,      ///< cell B: the GEM/ForceFree wall layers
   CaseNodes,      ///< node B: the GEM wall planes
-  OutflowNodes,   ///< operator node arrays: the X-right ghost node plane
-  OutflowMoments, ///< species J, P: the X-right outflow layer
+  OutflowNodes,   ///< operator node arrays: the outflow ghost node planes
+  OutflowMoments, ///< species rho, J, P: the outflow layers
+  OutflowCharge,  ///< cell rhohat: 0 beyond the outflow reference planes
   Count
 };
 

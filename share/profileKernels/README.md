@@ -48,10 +48,15 @@ MPI is initialised on the one process, because the topology, the grid and the
 fields are built on it. Nothing is communicated, and no `mpirun` is needed.
 
 The input file has the species, time step, cell size and solar-wind B of the
-production runs: electrons (species 0, q/m = −100) and ions (species 1). A
-periodic box is a rank with neighbours on every face: no open, exit or wall
-flags. Differences from a production rank:
+production runs: electrons (species 0, q/m = −100) and ions (species 1). The
+box is one rank, periodic on every axis: no open, exit or wall flags.
+Differences from a production rank:
 
+- a particle that leaves the box is wrapped by the mover and stays on the GPU
+  (a few operations and one store for each), as on a production rank only
+  along an axis with one rank (the flat y of the 2D runs); a rank with MPI
+  neighbours marks it for the host exchange instead. The departure check of
+  `profileMover` therefore counts no particle leaving the box;
 - no planet test in the mover (a few operations per particle);
 - uniform B, E = 0 (the arithmetic and the memory accesses do not depend on
   the values);

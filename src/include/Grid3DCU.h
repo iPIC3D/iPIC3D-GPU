@@ -65,15 +65,13 @@ public:
   void gradC2N(arr3_double gradXN, arr3_double gradYN, arr3_double gradZN,
                const_arr3_double scFieldC) const;
   /** calculate gradient on central points, given a scalar field defined on
-   * nodes: cells i = 1..iHi (iHi < 0: nxc-2, the interior), j and k interior;
-   * iHi = nxc-1 also evaluates the X-right ghost cell plane.  Not used. */
+   * nodes, on the interior cells (not used) */
   void gradN2C(arr3_double gradXC, arr3_double gradYC, arr3_double gradZC,
-               const_arr3_double scFieldN, int iHi = -1) const;
+               const_arr3_double scFieldN) const;
   /** calculate divergence on central points, given a vector field defined on
-   * nodes: cells i = 1..iHi as for gradN2C */
+   * nodes, on the interior cells (not used: only lapC2C calls it) */
   void divN2C(arr3_double divC, const_arr3_double vecFieldXN,
-              const_arr3_double vecFieldYN, const_arr3_double vecFieldZN,
-              int iHi = -1) const;
+              const_arr3_double vecFieldYN, const_arr3_double vecFieldZN) const;
   /** calculate divergence on nodes, given a vector field defined on central
    * points (not used) */
   void divC2N(arr3_double divN, const_arr3_double vecFieldXC,

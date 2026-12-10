@@ -35,6 +35,7 @@ developers           : Stefano Markidis, Giovanni Lapenta
 #ifndef VC_TOPOLOGY_3D_H
 #define VC_TOPOLOGY_3D_H
 
+#include "BoundaryFaces.h"
 #include "mpi.h"
 
 /**
@@ -67,71 +68,66 @@ public:
   /** Print the mapping of topology */
   void PrintMapping();
 
-  int getXLEN() const { return (XLEN); }
-  int getYLEN() const { return (YLEN); }
-  int getZLEN() const { return (ZLEN); }
-  int getNprocs() const { return (nprocs); }
-  bool getPERIODICX() const { return (PERIODICX); }
-  bool getPERIODICY() const { return (PERIODICY); }
-  bool getPERIODICZ() const { return (PERIODICZ); }
+  int getXLEN() const { return dims[0]; }
+  int getYLEN() const { return dims[1]; }
+  int getZLEN() const { return dims[2]; }
+  int getNprocs() const { return dims[0] * dims[1] * dims[2]; }
 
-  bool getPERIODICX_P() const { return (PERIODICX_P); }
-  bool getPERIODICY_P() const { return (PERIODICY_P); }
-  bool getPERIODICZ_P() const { return (PERIODICZ_P); }
+  bool getPERIODICX() const { return periods[0]; }
+  bool getPERIODICY() const { return periods[1]; }
+  bool getPERIODICZ() const { return periods[2]; }
 
-  // the below is for field communicator
-  int getCartesian_rank() const { return (cartesian_rank); }
-  int getXleft_neighbor() const { return (xleft_neighbor); }
-  int getXright_neighbor() const { return (xright_neighbor); }
-  int getYleft_neighbor() const { return (yleft_neighbor); }
-  int getYright_neighbor() const { return (yright_neighbor); }
-  int getZleft_neighbor() const { return (zleft_neighbor); }
-  int getZright_neighbor() const { return (zright_neighbor); }
+  bool getPERIODICX_P() const { return periods_P[0]; }
+  bool getPERIODICY_P() const { return periods_P[1]; }
+  bool getPERIODICZ_P() const { return periods_P[2]; }
 
-  //  bool hasXleftNeighbor()const{ return !_noXleftNeighbor; }
-  //  bool hasXrghtNeighbor()const{ return !_noXrghtNeighbor; }
-  //  bool hasYleftNeighbor()const{ return !_noYleftNeighbor; }
-  //  bool hasYrghtNeighbor()const{ return !_noYrghtNeighbor; }
-  //  bool hasZleftNeighbor()const{ return !_noZleftNeighbor; }
-  //  bool hasZrghtNeighbor()const{ return !_noZrghtNeighbor; }
-
-  bool isXupper() const { return (coordinates[0] == dims[0] - 1); }
-  bool isYupper() const { return (coordinates[1] == dims[1] - 1); }
-  bool isZupper() const { return (coordinates[2] == dims[2] - 1); }
-
-  // the below only called by particle
+  int getCartesian_rank() const { return cartesian_rank; }
   int getParticleCartesian_rank() const { return particle_cartesian_rank; }
-  int getXleft_neighbor_P() const { return (xleft_neighbor_P); }
-  int getXright_neighbor_P() const { return (xright_neighbor_P); }
-  int getYleft_neighbor_P() const { return (yleft_neighbor_P); }
-  int getYright_neighbor_P() const { return (yright_neighbor_P); }
-  int getZleft_neighbor_P() const { return (zleft_neighbor_P); }
-  int getZright_neighbor_P() const { return (zright_neighbor_P); }
+  int neighbour(int f) const { return fieldNeighbours[f]; }
+  int neighbourP(int f) const { return particleNeighbours[f]; }
+  bool particlePeriodic(int axis) const { return periods_P[axis]; }
+  bool wrapsParticles(int f) const {
+    const int a = faceAxis(f);
+    return particlePeriodic(a) &&
+           coordinates[a] == (faceHigh(f) ? dims[a] - 1 : 0);
+  }
 
-  bool isPeriodicXlower_P() const { return _isPeriodicXlower_P; }
-  bool isPeriodicXupper_P() const { return _isPeriodicXupper_P; }
-  bool isPeriodicYlower_P() const { return _isPeriodicYlower_P; }
-  bool isPeriodicYupper_P() const { return _isPeriodicYupper_P; }
-  bool isPeriodicZlower_P() const { return _isPeriodicZlower_P; }
-  bool isPeriodicZupper_P() const { return _isPeriodicZupper_P; }
+  int getXleft_neighbor() const { return neighbour(FACE_XL); }
+  int getXright_neighbor() const { return neighbour(FACE_XR); }
+  int getYleft_neighbor() const { return neighbour(FACE_YL); }
+  int getYright_neighbor() const { return neighbour(FACE_YR); }
+  int getZleft_neighbor() const { return neighbour(FACE_ZL); }
+  int getZright_neighbor() const { return neighbour(FACE_ZR); }
 
-  bool noXleftNeighbor_P() const { return _noXleftNeighbor_P; }
-  bool noXrghtNeighbor_P() const { return _noXrghtNeighbor_P; }
-  bool noYleftNeighbor_P() const { return _noYleftNeighbor_P; }
-  bool noYrghtNeighbor_P() const { return _noYrghtNeighbor_P; }
-  bool noZleftNeighbor_P() const { return _noZleftNeighbor_P; }
-  bool noZrghtNeighbor_P() const { return _noZrghtNeighbor_P; }
+  int getXleft_neighbor_P() const { return neighbourP(FACE_XL); }
+  int getXright_neighbor_P() const { return neighbourP(FACE_XR); }
+  int getYleft_neighbor_P() const { return neighbourP(FACE_YL); }
+  int getYright_neighbor_P() const { return neighbourP(FACE_YR); }
+  int getZleft_neighbor_P() const { return neighbourP(FACE_ZL); }
+  int getZright_neighbor_P() const { return neighbourP(FACE_ZR); }
+  bool hasXleftNeighbor_P() const {
+    return neighbourP(FACE_XL) != MPI_PROC_NULL;
+  }
+  bool hasXrghtNeighbor_P() const {
+    return neighbourP(FACE_XR) != MPI_PROC_NULL;
+  }
+  bool hasYleftNeighbor_P() const {
+    return neighbourP(FACE_YL) != MPI_PROC_NULL;
+  }
+  bool hasYrghtNeighbor_P() const {
+    return neighbourP(FACE_YR) != MPI_PROC_NULL;
+  }
+  bool hasZleftNeighbor_P() const {
+    return neighbourP(FACE_ZL) != MPI_PROC_NULL;
+  }
+  bool hasZrghtNeighbor_P() const {
+    return neighbourP(FACE_ZR) != MPI_PROC_NULL;
+  }
 
-  bool hasXleftNeighbor_P() const { return !_noXleftNeighbor_P; }
-  bool hasXrghtNeighbor_P() const { return !_noXrghtNeighbor_P; }
-  bool hasYleftNeighbor_P() const { return !_noYleftNeighbor_P; }
-  bool hasYrghtNeighbor_P() const { return !_noYrghtNeighbor_P; }
-  bool hasZleftNeighbor_P() const { return !_noZleftNeighbor_P; }
-  bool hasZrghtNeighbor_P() const { return !_noZrghtNeighbor_P; }
+  bool isXupper() const { return coordinates[0] == dims[0] - 1; }
+  bool isYupper() const { return coordinates[1] == dims[1] - 1; }
+  bool isZupper() const { return coordinates[2] == dims[2] - 1; }
 
-  bool isBoundaryProcess_P() const { return _isBoundaryProcess_P; }
-
-  bool getcVERBOSE() const { return (cVERBOSE); }
   int getCoordinates(int dir) const { return (coordinates[dir]); }
   const int* getCoordinates() const { return (coordinates); }
   const int* getDims() const { return dims; }
@@ -146,102 +142,19 @@ private:
   MPI_Comm CART_COMM_P = MPI_COMM_NULL;
   /** setup_vctopology is a one-shot operation for a simulation topology. */
   bool topology_initialized = false;
-  /** MPI status during sending and receiving communication */
-  MPI_Status status;
-  /** Direction X for shift MPI_Cart_Shift*/
-  int XDIR;
-  /** Direction Y for shift MPI_Cart_Shift*/
-  int YDIR;
-  /** Direction Z for shift MPI_Cart_Shift*/
-  int ZDIR;
-  /** RIGHT = +    upwards   shift */
-  int RIGHT;
-  /** LEFT  = -    downwards shift */
-  int LEFT;
-  /** dimension of virtual topology */
-  int PROCDIM;
-  /** number of subdomains - Direction X */
-  int XLEN;
-  /** number of subdomains - Direction Y */
-  int YLEN;
-  /** number of subdomains - Direction Z */
-  int ZLEN;
-  /** nprocs = number of processors */
-  int nprocs;
-  /** periodicity on boundaries - DIRECTION X*/
-  bool PERIODICX;
-  bool PERIODICX_P;
-  /** periodicity on boundaries - DIRECTION Y*/
-  bool PERIODICY;
-  bool PERIODICY_P;
-  /** periodicity on boundaries - DIRECTION Z*/
-  bool PERIODICZ;
-  bool PERIODICZ_P;
-  /** periodicity on boundaries - DIRECTION X*/
-  // bool PERIODICX_P;
-  /** periodicity on boundaries - DIRECTION Y*/
-  // bool PERIODICY_P;
-  /** periodicity on boundaries - DIRECTION Z*/
-  // bool PERIODICZ_P;
-  /** rank may be reordered     */
-  int reorder;
   /** arrays for Create_Cart_create  */
   int dims[3]; // i.e. divisions
   /** periodicity */
   int periods[3];
   int periods_P[3];
   /** coordinates on processors grid */
-  int coordinates[3];
+  int coordinates[3] = {};
   /** cartesian rank */
   int cartesian_rank = MPI_PROC_NULL;
   /** Cartesian rank in the particle communicator. */
   int particle_cartesian_rank = MPI_PROC_NULL;
-  /** cartesian rank of XLEFT neighbor */
-  int xleft_neighbor = MPI_PROC_NULL;
-  int xleft_neighbor_P = MPI_PROC_NULL;
-  /** cartesian rank of XRIGHT neighbor */
-  int xright_neighbor = MPI_PROC_NULL;
-  int xright_neighbor_P = MPI_PROC_NULL;
-  /** cartesian rank of YLEFT neighbor */
-  int yleft_neighbor = MPI_PROC_NULL;
-  int yleft_neighbor_P = MPI_PROC_NULL;
-  /** cartesian rank of YRIGHT neighbor */
-  int yright_neighbor = MPI_PROC_NULL;
-  int yright_neighbor_P = MPI_PROC_NULL;
-  /** cartesian rank of ZRIGHT neighbor */
-  int zleft_neighbor = MPI_PROC_NULL;
-  int zleft_neighbor_P = MPI_PROC_NULL;
-  /** cartesian rank of ZLEFT neighbor */
-  int zright_neighbor = MPI_PROC_NULL;
-  int zright_neighbor_P = MPI_PROC_NULL;
-
-  /**  for Field Communicator **/
-  bool _noXrghtNeighbor;
-  bool _noXleftNeighbor;
-  bool _noYrghtNeighbor;
-  bool _noYleftNeighbor;
-  bool _noZrghtNeighbor;
-  bool _noZleftNeighbor;
-
-  /**  for Particle Communicator **/
-  bool _isPeriodicXlower_P;
-  bool _isPeriodicXupper_P;
-  bool _isPeriodicYlower_P;
-  bool _isPeriodicYupper_P;
-  bool _isPeriodicZlower_P;
-  bool _isPeriodicZupper_P;
-
-  bool _noXrghtNeighbor_P;
-  bool _noXleftNeighbor_P;
-  bool _noYrghtNeighbor_P;
-  bool _noYleftNeighbor_P;
-  bool _noZrghtNeighbor_P;
-  bool _noZleftNeighbor_P;
-
-  int _isBoundaryProcess_P;
-
-  /** if cVERBOSE == true, print to the screen all the comunication */
-  bool cVERBOSE;
+  int fieldNeighbours[kFaces];
+  int particleNeighbours[kFaces];
 };
 
 typedef VCtopology3D VirtualTopology3D;

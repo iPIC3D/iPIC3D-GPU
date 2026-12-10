@@ -12,7 +12,7 @@
  * exchange and the face BCs, and the communication-free operator
  * (EMfields3D::gpuMaxwellImageLocal, the Richardson sweeps of the
  * block-Jacobi preconditioner, BlockJacobiSweeps > 1), whose ghost cells are
- * zero apart from the X-right ghost cell plane on an outflow face.  Each
+ * zero apart from the ghost cell planes of the outflow faces.  Each
  * launch covers a PointBox (3D launch) or a PointList (1D launch);
  * the images launch the PointLists of maxwellImageBoxes, built once.
  *
@@ -60,8 +60,8 @@ struct CellIndex {
  *
  * Whole operator (blocking exchange, local operator, gpuMUdot):
  *   mudot   D = μ·E on the interior nodes [1..nn-2]
- *   cells   the 10 cell arrays on the interior cells [1..nc-2], along x up to
- *           the X-right ghost plane nxc-1 on an outflow face
+ *   cells   the 10 cell arrays on the interior cells [1..nc-2], and on the
+ *           ghost plane (0 or nc-1) of an outflow face
  *   nodes   the image on the interior nodes [1..nn-2]
  *   cellIndex  natural strides
  *
@@ -69,8 +69,8 @@ struct CellIndex {
  * cells next to the faces, and the node kernel reads ghost cells only on the
  * nodes next to the faces.  Along each split axis, the shells:
  *   mudotShells  nodes {1, 2, nn-3, nn-2}: the D the cell shells read
- *   cellShells   cells {1, nc-2} (and nxc-1 on an outflow face): what the
- *                exchange sends
+ *   cellShells   cells {1, nc-2} (and the ghost plane 0 or nc-1 of an
+ *                outflow face): what the exchange sends
  *   nodeShells   nodes {1, nn-2}: they read the ghost cells
  * and the interiors mudotInterior [3..nn-4], cellInterior [2..nc-3],
  * nodeInterior [2..nn-3], which read no ghost cell and write no cell the
@@ -102,15 +102,18 @@ struct MaxwellImageBoxes {
 /**
  * Boxes of the Maxwell image of a subdomain of nCell[a] cells (ghosts
  * included) per axis.
- * @param cellEndX  last cell of the cell arrays along x: nCell[0] - 1 on an
- *                  X-right outflow face, else nCell[0] - 2
+ * @param cellStart first cell of the cell arrays per axis: 0 on a low
+ *                  outflow face (its ghost cell plane), else 1
+ * @param cellEnd   last cell per axis: nCell[a] - 1 on a high outflow face,
+ *                  else nCell[a] - 2
  * @param flat      per axis: a single interior cell, periodic onto this rank
  * @param overlap   build the split operator; it applies (split) when there is
  *                  a split axis and every split axis has at least 3 interior
  *                  cells
  */
-MaxwellImageBoxes maxwellImageBoxes(const int nCell[3], int cellEndX,
-                                    const bool flat[3], bool overlap);
+MaxwellImageBoxes maxwellImageBoxes(const int nCell[3], const int cellStart[3],
+                                    const int cellEnd[3], const bool flat[3],
+                                    bool overlap);
 
 // =========================================================================
 //  Fused center-level operations

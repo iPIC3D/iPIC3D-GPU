@@ -2,8 +2,9 @@
  * The field solver on 8 ranks.  mpirun -n 8 ./gpuMaxwellSolverTest --case all
  * runs every case, --case <name> one of them:
  *
- *   image-reference (x-right open, which keeps its operator rows, or an
- *     outflow face; conductor walls on the non-periodic y and z faces), on the
+ *   image-reference (x-right open and lateral, which keeps its operator
+ *     rows; conductor walls on the non-periodic y and z faces; outflow faces
+ *     on any of the six faces, per layout), on the
  *     layouts of kImageLayouts (3D and 2D, flat and self-periodic axes,
  *     odd and minimal subdomains): gpuMaxwellImage of a random vector against
  *     the image assembled step by step: the cell gradients exchanged,
@@ -17,6 +18,9 @@
  *     image of E and of D in the wall, on a vector with E_t = 0 on the
  *     walls.  With HaloOverlap = 1 the image overlaps its exchange where the
  *     layout says so, and equals gpuMaxwellImage<HaloMode::Blocking> bitwise.
+ *     The outflow layers of the plan, the node planes copied from the
+ *     reference plane and the cells without predicted charge, equal their
+ *     rule on every outflow face (checkOutflowLayers).
  *   manufactured: the right-hand side built from a known E through the image
  *     and the source; the solve gives that E back.  A uniform E without charge
  *     or B is the exact solution: the solve returns at a zero residual.
@@ -69,9 +73,18 @@
  *     set of the solver's plan, filled in one launch, equals the face-by-face
  *     passes of its rules on random arrays, bitwise, edges and corners
  *     included; the moment fold equals the face-by-face doubling.  The rules
- *     themselves are checked against Collective's face codes and the
+ *     themselves are checked against the input face codes and the
  *     conductor image for the sets without open-face or case-wall passes
  *     (checkRuleTable).
+ *   particle-faces (a 4 x 1 x 2 decomposition whose last rank along x has
+ *     one cell, open-inflow bands that overlap in y): every cell of the
+ *     inflow bands is injected once, by the rank that holds it and for the
+ *     first of its faces; the host exchange drops a particle beyond an
+ *     outflow face and wraps one across a periodic face; a push that crosses
+ *     both y outflow faces deletes the particle and keeps its copies
+ *     (launchMover); with y periodic on its one rank, the mover wraps a push
+ *     across y and keeps the particle, or sends it on through its other
+ *     face, and wraps an outflow copy too.
  *
  * image-reference and closed-box also check that the operator, boundary rows
  * included, is linear and not affine: for the full and the local image A 0 = 0
@@ -94,8 +107,11 @@
 #include "Grid3DCU.h"
 #include "MPIdata.h"
 #include "Parameters.h"
+#include "ParticleCommInjection.h"
 #include "VCtopology3D.h"
 #include "cudaTypeDef.cuh"
+#include "moverKernel.cuh"
+#include "particleArrayCUDA.cuh"
 
 #include <algorithm>
 #include <array>
@@ -149,15 +165,6 @@ constexpr std::array<const char*, 8> kZeroSpeciesKeys = {
     "rhoINIT", "rhoINJECT", "uth", "vth", "wth", "u0", "v0", "w0"};
 constexpr std::array<const char*, 3> kUnitParticleKeys = {"npcelx", "npcely",
                                                           "npcelz"};
-constexpr std::array<const char*, 6> kPhiBoundaryKeys = {
-    "bcPHIfaceXright", "bcPHIfaceXleft",  "bcPHIfaceYright",
-    "bcPHIfaceYleft",  "bcPHIfaceZright", "bcPHIfaceZleft"};
-constexpr std::array<const char*, 6> kEmBoundaryKeys = {
-    "bcEMfaceXright", "bcEMfaceXleft",  "bcEMfaceYright",
-    "bcEMfaceYleft",  "bcEMfaceZright", "bcEMfaceZleft"};
-constexpr std::array<const char*, 6> kParticleBoundaryKeys = {
-    "bcPfaceXright", "bcPfaceXleft",  "bcPfaceYright",
-    "bcPfaceYleft",  "bcPfaceZright", "bcPfaceZleft"};
 constexpr std::array<const char*, 4> kDisabledOutputCycleKeys = {
     "FieldOutputCycle", "ParticlesOutputCycle", "RestartOutputCycle",
     "DiagnosticsOutputCycle"};
@@ -170,7 +177,8 @@ enum class TestCase {
   ConductorWall,
   ClosedBox,
   ConductorModes,
-  GhostFill
+  GhostFill,
+  ParticleFaces
 };
 
 struct NamedCase {
@@ -178,7 +186,7 @@ struct NamedCase {
   const char* name;
 };
 
-constexpr std::array<NamedCase, 8> kCases = {
+constexpr std::array<NamedCase, 9> kCases = {
     {{TestCase::ImageReference, "image-reference"},
      {TestCase::Manufactured, "manufactured"},
      {TestCase::ObliqueWave, "oblique-wave"},
@@ -186,7 +194,8 @@ constexpr std::array<NamedCase, 8> kCases = {
      {TestCase::ConductorWall, "conductor-wall"},
      {TestCase::ClosedBox, "closed-box"},
      {TestCase::ConductorModes, "conductor-modes"},
-     {TestCase::GhostFill, "ghost-fill"}}};
+     {TestCase::GhostFill, "ghost-fill"},
+     {TestCase::ParticleFaces, "particle-faces"}}};
 
 // conductor-modes acceptance.  Measured (2026-11-16): TM wall E_n / exact
 // 1.0005 (the discrete mode), div E 5e-14 and energy 6e-15 relative for TM
@@ -264,6 +273,11 @@ struct WaveStudyCriteria {
   double maximumFineLinf;
   WaveError WaveLevelResult::* errorMember;
 };
+
+/** The input key of face f (Face order) of a per-face boundary option. */
+std::string faceKey(const char* option, int f) {
+  return std::string(option) + kFaceNames[f];
+}
 
 template <size_t N, typename Value>
 void addConfigValues(ConfigFile& cfg, const std::array<const char*, N>& keys,
@@ -364,9 +378,11 @@ struct TestInput {
     addConfigValues(cfg, kZeroSpeciesKeys, 0);
     addConfigValues(cfg, kUnitParticleKeys, 1);
 
-    addConfigValues(cfg, kPhiBoundaryKeys, 1);
-    addConfigValues(cfg, kEmBoundaryKeys, 0);
-    addConfigValues(cfg, kParticleBoundaryKeys, 1);
+    for (int f = 0; f < kFaces; f++) {
+      cfg.add(faceKey("bcPHIface", f), 1);
+      cfg.add(faceKey("bcEMface", f), 0);
+      cfg.add(faceKey("bcPface", f), 1);
+    }
     // the open faces of these cases without the SAL (on by default)
     cfg.add("yes_sal", 0);
     cfg.add("ApplyInflowBcsEImage", 0);
@@ -377,10 +393,11 @@ struct TestInput {
       cfg.add("ApplyInflowBcsEImage", 1);
     }
     if (testCase == TestCase::ImageReference) {
-      // x-right open but not an inflow face: it keeps its operator rows, so
-      // the image reads the face-BC ghost cells there; conductor walls in y
+      // x-right open and lateral (mirrored particles): it keeps its operator
+      // rows, so the image reads the face-BC ghost cells there; conductor
+      // walls in y
       cfg.add("bcEMfaceXright", 2);
-      cfg.add("bcPfaceXright", 2);
+      cfg.add("bcPfaceXright", 1);
       cfg.add("PERIODICY", 0);
       cfg.add("PERIODICY_P", 0);
     }
@@ -421,32 +438,56 @@ struct TestInput {
 };
 
 /** A layout of the image-reference case (8 ranks).  Non-periodic x: open
- *  inflow face at x-left, open x-right face (outflowXright: the outflow
- *  closure, bcPfaceXright = 3); non-periodic y, z: conductor walls. */
+ *  inflow face at x-left, open lateral x-right face; non-periodic y, z:
+ *  conductor walls.  The faces of the mask outflow are open outflow faces
+ *  instead (bcEMface = 2, bcPface = 3: the outflow closure). */
 struct ImageLayout {
   const char* name;
   int cells[3];         // global cells
   int ranks[3];         // ranks per axis
   const char* periodic; // periodic axes: letters of "xyz"
-  bool outflowXright;
-  bool split; // with HaloOverlap = 1 the image overlaps its exchange
+  int outflow;          // outflow faces: bit f for face f (Face order)
+  bool split;           // with HaloOverlap = 1 the image overlaps its exchange
 };
 
 constexpr int kImageLayoutRanks = 8;
 constexpr ImageLayout kImageLayouts[] = {
-    {"3D, conductor y", {48, 62, 48}, {2, 2, 2}, "z", false, true},
-    {"3D, outflow", {64, 40, 48}, {2, 2, 2}, "z", true, true},
+    {"3D, conductor y", {48, 62, 48}, {2, 2, 2}, "z", 0, true},
+    {"3D, outflow", {64, 40, 48}, {2, 2, 2}, "z", 1 << FACE_XR, true},
     // y flat (one periodic cell)
-    {"2D x-z, outflow", {96, 1, 64}, {4, 1, 2}, "yz", true, true},
+    {"2D x-z, outflow", {96, 1, 64}, {4, 1, 2}, "yz", 1 << FACE_XR, true},
     // z flat
-    {"2D x-y, conductor y", {64, 48, 1}, {2, 4, 1}, "xz", false, true},
+    {"2D x-y, conductor y", {64, 48, 1}, {2, 4, 1}, "xz", 0, true},
     // y and z periodic onto the rank itself
-    {"3D, y z on the rank", {64, 20, 24}, {8, 1, 1}, "xyz", false, true},
-    {"3D, 37x23x29 per rank", {74, 46, 58}, {2, 2, 2}, "xyz", false, true},
-    // the fewest cells that split
-    {"3D, 3 cells in x", {6, 26, 14}, {2, 2, 2}, "y", true, true},
+    {"3D, y z on the rank", {64, 20, 24}, {8, 1, 1}, "xyz", 0, true},
+    {"3D, 37x23x29 per rank", {74, 46, 58}, {2, 2, 2}, "xyz", 0, true},
+    // the fewest cells that split (y), and beside the inflow face the fewest
+    // its n_layers_sal = 3 E layers allow (x)
+    {"3D, 3 cells in y", {8, 6, 14}, {2, 2, 2}, "y", 1 << FACE_XR, true},
     // too few: the blocking exchange
-    {"3D, 2 cells in z", {32, 20, 4}, {2, 2, 2}, "z", false, false},
+    {"3D, 2 cells in z", {32, 20, 4}, {2, 2, 2}, "z", 0, false},
+    // outflow on the other faces: a low face, the y and z axes, edges and
+    // corners between outflow faces, and between outflow and conductor faces
+    {"3D, outflow x-left", {64, 40, 48}, {2, 2, 2}, "z", 1 << FACE_XL, true},
+    {"3D, outflow y-right z-left",
+     {48, 40, 48},
+     {2, 2, 2},
+     "",
+     (1 << FACE_YR) | (1 << FACE_ZL),
+     true},
+    {"2D x-z, outflow z",
+     {96, 1, 64},
+     {4, 1, 2},
+     "y",
+     (1 << FACE_ZL) | (1 << FACE_ZR),
+     true},
+    {"3D, outflow everywhere", {48, 40, 32}, {2, 2, 2}, "", 63, true},
+    {"3D, outflow y on the rank",
+     {64, 20, 24},
+     {8, 1, 1},
+     "xz",
+     (1 << FACE_YL) | (1 << FACE_YR),
+     true},
 };
 
 struct Check {
@@ -1082,36 +1123,24 @@ void runInflowLayersCase(EMfields3D& fields, Grid3DCU& grid,
   const cudaStream_t stream = fields.gpuSolverStream();
   initializeManufacturedFields(fields, grid, input);
   fields.gpuSolverSyncH2D(stream);
-  prepareManufacturedMoments(fields);
-  fields.gpuCalculateE(0);
-
-  // max |a - value| over the layers 0..L of face f (0 x-left, 2 y-left,
-  // 3 y-right) of an array with extents n, on the interior of the other axes.
-  // For the node E (onNodes) also away from the face node planes of the
-  // other physical faces: where the y inflow layers cross the x-right
-  // conductor, they overwrite the wall's E_t = 0 after the solve, which the
-  // test does not assert as correct (kept as it is).
+  // Check startup separately: later layer fills can hide a wrong edge row.
+  const VirtualTopology3D& vct = fields.get_vct();
+  const bool owns[kFaces] = {vct.neighbour(FACE_XL) == MPI_PROC_NULL,
+                             false,
+                             vct.neighbour(FACE_YL) == MPI_PROC_NULL,
+                             vct.neighbour(FACE_YR) == MPI_PROC_NULL,
+                             false,
+                             false};
   const int L = input.inflowLayers;
-  const VirtualTopology3D& topo = fields.get_vct();
-  const bool physicalLo[3] = {topo.getXleft_neighbor() == MPI_PROC_NULL,
-                              topo.getYleft_neighbor() == MPI_PROC_NULL,
-                              topo.getZleft_neighbor() == MPI_PROC_NULL};
-  const bool physicalHi[3] = {topo.getXright_neighbor() == MPI_PROC_NULL,
-                              topo.getYright_neighbor() == MPI_PROC_NULL,
-                              topo.getZright_neighbor() == MPI_PROC_NULL};
   auto layerDeviation = [&](const PinnedVector<cudaSolverType>& a,
-                            const int n[3], int f, double value, bool onNodes) {
+                            const int n[3], int f, double value,
+                            bool faceOnly) {
     const int dir = f / 2;
     const int first = f % 2 ? n[dir] - L - 1 : 0;
     const int last = f % 2 ? n[dir] - 1 : L;
     int lo[3] = {1, 1, 1}, hi[3] = {n[0] - 2, n[1] - 2, n[2] - 2};
-    for (int a = 0; a < 3 && onNodes; a++)
-      if (a != dir) {
-        lo[a] += physicalLo[a] ? 1 : 0;
-        hi[a] -= physicalHi[a] ? 1 : 0;
-      }
-    lo[dir] = first;
-    hi[dir] = last;
+    lo[dir] = faceOnly ? (f % 2 ? n[dir] - 2 : 1) : first;
+    hi[dir] = faceOnly ? lo[dir] : last;
     double dev = 0.0;
     for (int i = lo[0]; i <= hi[0]; i++)
       for (int j = lo[1]; j <= hi[1]; j++)
@@ -1120,17 +1149,10 @@ void runInflowLayersCase(EMfields3D& fields, Grid3DCU& grid,
               dev, std::fabs(a[((size_t)i * n[1] + j) * n[2] + k] - value));
     return dev;
   };
-  const VirtualTopology3D& vct = fields.get_vct();
-  const bool owns[6] = {vct.getXleft_neighbor() == MPI_PROC_NULL,
-                        false,
-                        vct.getYleft_neighbor() == MPI_PROC_NULL,
-                        vct.getYright_neighbor() == MPI_PROC_NULL,
-                        false,
-                        false};
   // the deviation of three field components from a uniform value over the
   // layers of every inflow face this rank owns
   auto inflowDeviation = [&](GPUFieldArray3* const a[3], const int n[3],
-                             const Vec3& value, bool onNodes) {
+                             const Vec3& value, bool faceOnly) {
     const size_t size = (size_t)n[0] * n[1] * n[2];
     double dev = 0.0;
     for (int c = 0; c < 3; c++) {
@@ -1138,7 +1160,7 @@ void runInflowLayersCase(EMfields3D& fields, Grid3DCU& grid,
           toHost(a[c]->devPtr(), size, stream);
       for (int f = 0; f < 6; f++)
         if (owns[f])
-          dev = std::max(dev, layerDeviation(h, n, f, value[c], onNodes));
+          dev = std::max(dev, layerDeviation(h, n, f, value[c], faceOnly));
     }
     return dev;
   };
@@ -1146,13 +1168,19 @@ void runInflowLayersCase(EMfields3D& fields, Grid3DCU& grid,
   const int nodes[3] = {grid.getNXN(), grid.getNYN(), grid.getNZN()};
   const int cells[3] = {grid.getNXC(), grid.getNYC(), grid.getNZC()};
   const Vec3 e0 = input.driftElectric();
+  GPUFieldArray3* const initial[] = {&fields.gpuEx(), &fields.gpuEy(),
+                                     &fields.gpuEz()};
+  if (inflowDeviation(initial, nodes, e0, true) != 0.0)
+    check.fail("initial inflow E differs from E0 on a face or shared edge");
+  prepareManufacturedMoments(fields);
+  fields.gpuCalculateE(0);
   GPUFieldArray3* const solved[3] = {&fields.gpuExth(), &fields.gpuEyth(),
                                      &fields.gpuEzth()};
   GPUFieldArray3* const smoothed[3] = {
       &fields.gpuExForPcls(), &fields.gpuEyForPcls(), &fields.gpuEzForPcls()};
   double local[3];
-  local[0] = inflowDeviation(solved, nodes, e0, true);
-  local[1] = inflowDeviation(smoothed, nodes, e0, true);
+  local[0] = inflowDeviation(solved, nodes, e0, false);
+  local[1] = inflowDeviation(smoothed, nodes, e0, false);
 
   fields.gpuCalculateB(0);
   GPUFieldArray3* const bc[3] = {&fields.gpuBxc(), &fields.gpuByc(),
@@ -1698,45 +1726,47 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
   const size_t nodes = (size_t)nxn * nyn * nzn;
   // The reference is assembled from the stencils, the halo exchange and
   // the boundary rules of this test, written from the physics here (not
-  // read from the solver's plan).  Faces in Collective's order (XR, XL, YR,
-  // YL, ZR, ZL).
+  // read from the solver's plan).  Faces f in Face order (XL, XR, YL, YR,
+  // ZL, ZR).
   const VirtualTopology3D& vct = fields.get_vct();
   const Collective& col = fields.get_col();
-  const int neighbour[6] = {vct.getXright_neighbor(), vct.getXleft_neighbor(),
-                            vct.getYright_neighbor(), vct.getYleft_neighbor(),
-                            vct.getZright_neighbor(), vct.getZleft_neighbor()};
-  const int bcEM[6] = {col.getBcEMfaceXright(), col.getBcEMfaceXleft(),
-                       col.getBcEMfaceYright(), col.getBcEMfaceYleft(),
-                       col.getBcEMfaceZright(), col.getBcEMfaceZleft()};
-  const int bcP[6] = {col.getBcPfaceXright(), col.getBcPfaceXleft(),
-                      col.getBcPfaceYright(), col.getBcPfaceYleft(),
-                      col.getBcPfaceZright(), col.getBcPfaceZleft()};
-  auto physical = [&](int fc) { return neighbour[fc] == MPI_PROC_NULL; };
-  auto conductor = [&](int fc) { return physical(fc) && bcEM[fc] == 0; };
-  // inflow rows: open, bcPface = 2, not X-right, with ApplyInflowBcsEImage
-  auto inflow = [&](int fc) {
-    return physical(fc) && fc != 0 && bcEM[fc] == 2 && bcP[fc] == 2 &&
-           col.getApplyInflowBcsEImage();
+  auto physical = [&](int f) { return vct.neighbour(f) == MPI_PROC_NULL; };
+  auto conductor = [&](int f) {
+    return physical(f) && col.getBcEMface(f) == 0;
   };
-  // X-right outflow face: the cell stencils fill the ghost cell plane, whose
-  // face rule keeps it
-  const bool outflow = layout.outflowXright && physical(0);
-  const int iHi = outflow ? nxc - 1 : nxc - 2;
-  // The face rules of the operator's cell arrays (Collective's codes: 0
-  // odd, 1 zero, 2 even; kKeep leaves the plane): zero gradients and copied
+  auto open = [&](int f, int particleCode) {
+    return physical(f) && col.getBcEMface(f) == 2 &&
+           col.getBcPface(f) == particleCode;
+  };
+  // inflow rows: open, bcPface = 2, with ApplyInflowBcsEImage
+  auto inflow = [&](int f) {
+    return open(f, 2) && col.getApplyInflowBcsEImage();
+  };
+  // outflow faces (open, bcPface = 3): the cell stencils fill the ghost cell
+  // plane, whose face rule keeps it
+  auto outflow = [&](int f) { return open(f, 3); };
+  const int nc3[3] = {nxc, nyc, nzc};
+  PointSpan cellSpan[3];
+  for (int a = 0; a < 3; a++)
+    cellSpan[a] = pointRange(outflow(2 * a) ? 0 : 1,
+                             outflow(2 * a + 1) ? nc3[a] - 1 : nc3[a] - 2);
+  const PointBox cellBox = {cellSpan[0], cellSpan[1], cellSpan[2]};
+  // The face rules of the operator's cell arrays (codes: 0 odd, 1 zero, 2
+  // even; kKeep leaves the plane): zero gradients and copied
   // div D on the open faces, the outflow plane kept, and on a conductor the
   // image in the wall (E_n even, E_t odd about the face node; the image
   // charge opposite): grad_d E_c odd when (c == n) == (d == n), even
   // otherwise, and div D odd.
   constexpr int kKeep = -1;
-  auto opCode = [&](int a, int fc) {
-    if (fc == 0 && outflow)
+  auto opCode = [&](int a, int f) {
+    if (outflow(f))
       return kKeep;
+    const bool wall = col.getBcEMface(f) == 0;
     if (a == 9)
-      return bcEM[fc] == 0 ? 0 : 2;
-    if (bcEM[fc] != 0)
+      return wall ? 0 : 2;
+    if (!wall)
       return 1;
-    const int c = a / 3, d = a % 3, axis = fc / 2;
+    const int c = a / 3, d = a % 3, axis = f / 2;
     return (c == axis) == (d == axis) ? 0 : 2;
   };
   // applied on the host, face by face over the whole ghost planes in the
@@ -1749,9 +1779,8 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
       return ((size_t)c[0] * nyc + c[1]) * nzc + c[2];
     };
     for (int f = 0; f < 6; f++) {
-      const int fc = 2 * (f / 2) + (f % 2 ? 0 : 1); // Collective's order
-      const int code = opCode(array, fc);
-      if (!physical(fc) || code == kKeep)
+      const int code = opCode(array, f);
+      if (!physical(f) || code == kKeep)
         continue;
       const int axis = f / 2, u = (axis + 1) % 3, w = (axis + 2) % 3;
       int c[3], first[3];
@@ -1770,51 +1799,78 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
     // before the solver stream reads it
     cudaErrChk(cudaDeviceSynchronize());
   };
-  // the outflow face's ghost node plane: a copy of the face plane
-  auto outflowGhostNodes = [&](std::vector<GPUFieldArray3>& a) {
-    if (!outflow)
-      return;
-    const size_t plane = (size_t)nyn * nzn;
-    for (GPUFieldArray3& f : a)
-      cudaErrChk(cudaMemcpyAsync(
-          f.devPtr() + (nxn - 1) * plane, f.devPtr() + (nxn - 2) * plane,
-          plane * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  };
-  // the ghost rows of the outflow face's ghost cell plane: a physical face
-  // keeps its rule, a periodic image on this rank gives the partner row, a
-  // neighbour rank's row is stood in for by the adjacent row; y rows first
-  auto outflowGhostRows = [&](cudaSolverType* const* arrays, int count) {
-    if (!outflow)
-      return;
-    const size_t plane = (size_t)nyc * nzc;
-    const int self = vct.getCartesian_rank();
-    const int side[4] = {vct.getYleft_neighbor(), vct.getYright_neighbor(),
-                         vct.getZleft_neighbor(), vct.getZright_neighbor()};
-    auto source = [&](int s, int ghost, int extent) {
-      if (side[s] == self)
-        return ghost == 0 ? extent - 2 : 1;
-      return ghost == 0 ? 1 : extent - 2;
-    };
-    PinnedVector<cudaSolverType> h(plane);
-    for (int a = 0; a < count; a++) {
-      cudaSolverType* p = arrays[a] + (nxc - 1) * plane;
-      cudaErrChk(cudaStreamSynchronize(stream));
-      cudaErrChk(cudaMemcpy(h.data(), p, plane * sizeof(cudaSolverType),
-                            cudaMemcpyDeviceToHost));
-      for (int s = 0; s < 2; s++)
-        if (side[s] != MPI_PROC_NULL)
-          for (int k = 1; k < nzc - 1; k++) {
-            const int jg = s == 0 ? 0 : nyc - 1;
-            h[(size_t)jg * nzc + k] = h[(size_t)source(s, jg, nyc) * nzc + k];
+  // the outflow faces' ghost node planes: copies of their face planes, whole,
+  // face by face in the order XL, XR, YL, YR, ZL, ZR (a later face writes
+  // the shared edges)
+  auto outflowGhostNodes = [&](std::vector<GPUFieldArray3>& arrays) {
+    const int nn3[3] = {nxn, nyn, nzn};
+    for (GPUFieldArray3& arr : arrays) {
+      PinnedVector<cudaSolverType> h = toHost(arr.devPtr(), nodes, stream);
+      for (int f = 0; f < 6; f++) {
+        const int axis = f / 2;
+        if (!outflow(f))
+          continue;
+        const int u = (axis + 1) % 3, w = (axis + 2) % 3;
+        int c[3], d[3];
+        c[axis] = f % 2 ? nn3[axis] - 1 : 0;
+        d[axis] = f % 2 ? nn3[axis] - 2 : 1;
+        for (c[u] = 0; c[u] < nn3[u]; c[u]++)
+          for (c[w] = 0; c[w] < nn3[w]; c[w]++) {
+            d[u] = c[u];
+            d[w] = c[w];
+            h[((size_t)c[0] * nyn + c[1]) * nzn + c[2]] =
+                h[((size_t)d[0] * nyn + d[1]) * nzn + d[2]];
           }
-      for (int s = 2; s < 4; s++)
-        if (side[s] != MPI_PROC_NULL)
-          for (int j = 0; j < nyc; j++) {
-            const int kg = s == 2 ? 0 : nzc - 1;
-            h[(size_t)j * nzc + kg] = h[(size_t)j * nzc + source(s, kg, nzc)];
-          }
-      cudaErrChk(cudaMemcpy(p, h.data(), plane * sizeof(cudaSolverType),
+      }
+      cudaErrChk(cudaMemcpy(arr.devPtr(), h.data(),
+                            h.size() * sizeof(cudaSolverType),
                             cudaMemcpyHostToDevice));
+    }
+    // before the solver stream reads them
+    cudaErrChk(cudaDeviceSynchronize());
+  };
+  // the ghost rows of the outflow faces' ghost cell planes: a physical face
+  // keeps its rule, a periodic image on this rank gives the partner row, a
+  // neighbour rank's row is stood in for by the adjacent row; with u < w the
+  // two other axes, the rows along u over the interior of w first, then the
+  // rows along w over the whole of u
+  auto outflowGhostRows = [&](cudaSolverType* const* arrays, int count) {
+    const int self = vct.getCartesian_rank();
+    const size_t cellCount = (size_t)nxc * nyc * nzc;
+    for (int f = 0; f < 6; f++) {
+      const int axis = f / 2;
+      if (!outflow(f))
+        continue;
+      const int u = axis == 0 ? 1 : 0, w = axis == 2 ? 1 : 2;
+      for (int a = 0; a < count; a++) {
+        PinnedVector<cudaSolverType> h = toHost(arrays[a], cellCount, stream);
+        auto at = [&](const int c[3]) {
+          return ((size_t)c[0] * nyc + c[1]) * nzc + c[2];
+        };
+        auto rows = [&](int r, int span, int first, int last) {
+          for (int side = 0; side < 2; side++) {
+            const int nb = vct.neighbour(2 * r + side);
+            if (nb == MPI_PROC_NULL)
+              continue;
+            const int ghost = side ? nc3[r] - 1 : 0;
+            const int source =
+                nb == self ? (side ? 1 : nc3[r] - 2) : (side ? nc3[r] - 2 : 1);
+            int c[3], d[3];
+            c[axis] = d[axis] = f % 2 ? nc3[axis] - 1 : 0;
+            c[r] = ghost;
+            d[r] = source;
+            for (c[span] = first; c[span] <= last; c[span]++) {
+              d[span] = c[span];
+              h[at(c)] = h[at(d)];
+            }
+          }
+        };
+        rows(u, w, 1, nc3[w] - 2);
+        rows(w, u, 0, nc3[u] - 1);
+        cudaErrChk(cudaMemcpy(arrays[a], h.data(),
+                              cellCount * sizeof(cudaSolverType),
+                              cudaMemcpyHostToDevice));
+      }
     }
     // before the solver stream reads them
     cudaErrChk(cudaDeviceSynchronize());
@@ -1842,8 +1898,8 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
   };
   auto onWall = [&](int axis, int i, int j, int k) {
     const int c[3] = {i, j, k}, nn[3] = {nxn, nyn, nzn};
-    return (c[axis] == 1 && conductor(2 * axis + 1)) ||
-           (c[axis] == nn[axis] - 2 && conductor(2 * axis));
+    return (c[axis] == 1 && conductor(2 * axis)) ||
+           (c[axis] == nn[axis] - 2 && conductor(2 * axis + 1));
   };
   PinnedVector<cudaSolverType> hx = randomValues(n, 4321 + rank);
   for (int i = 1; i < nxn - 1; i++)
@@ -1864,7 +1920,7 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
   outflowGhostNodes(v);
   for (int c = 0; c < 3; c++)
     gpuGradN2C(g[3 * c].devPtr(), g[3 * c + 1].devPtr(), g[3 * c + 2].devPtr(),
-               v[c].devPtr(), nxc, nyc, nzc, ix, iy, iz, stream, 1, iHi);
+               v[c].devPtr(), nxc, nyc, nzc, ix, iy, iz, stream, &cellBox);
   fields.gpuMUdot(D[0], D[1], D[2], v[0], v[1], v[2]);
   // D through the conductor image, independently of the operator's selects
   // (ImageWalls): its components tangential to a wall written 0 on the face
@@ -1876,7 +1932,7 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
   }
   outflowGhostNodes(D);
   gpuDivN2C(divD.devPtr(), D[0].devPtr(), D[1].devPtr(), D[2].devPtr(), nxc,
-            nyc, nzc, ix, iy, iz, stream, 1, iHi);
+            nyc, nzc, ix, iy, iz, stream, &cellBox);
   cudaSolverType* cellPtr[10];
   for (int a = 0; a < 9; a++)
     cellPtr[a] = g[a].devPtr();
@@ -1922,8 +1978,7 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
 
   // The identity rows of the reference, node by node, where an inflow face,
   // or a conductor tangential to the component, holds the node.  A
-  // conductor's normal row keeps the row assembled above.  Faces as (axis,
-  // side): Collective index 2 axis + (low ? 1 : 0).
+  // conductor's normal row keeps the row assembled above.
   const int nn[3] = {nxn, nyn, nzn};
   for (int i = 1; i < nxn - 1; i++)
     for (int j = 1; j < nyn - 1; j++)
@@ -1932,13 +1987,13 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
         bool inflowNode = false;
         int cond = 0;
         for (int axis = 0; axis < 3; axis++) {
-          const int fc = c3[axis] == 1              ? 2 * axis + 1
-                         : c3[axis] == nn[axis] - 2 ? 2 * axis
-                                                    : -1;
-          if (fc < 0)
+          const int f = c3[axis] == 1              ? 2 * axis
+                        : c3[axis] == nn[axis] - 2 ? 2 * axis + 1
+                                                   : -1;
+          if (f < 0)
             continue;
-          inflowNode = inflowNode || inflow(fc);
-          if (conductor(fc))
+          inflowNode = inflowNode || inflow(f);
+          if (conductor(f))
             cond |= 1 << axis;
         }
         for (int c = 0; c < 3; c++)
@@ -1957,8 +2012,7 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
   long wallNodes = 0;
   for (int axis = 0; axis < 3; axis++)
     for (int low = 0; low < 2; low++) {
-      const int fc = 2 * axis + low;
-      if (!conductor(fc))
+      if (!conductor(2 * axis + (low ? 0 : 1)))
         continue;
       const int plane = low ? 1 : nn[axis] - 2;
       const int out = low ? -1 : 1; // the ghost side
@@ -2068,10 +2122,10 @@ void runImageReferenceCase(EMfields3D& fields, Grid3DCU& grid,
   // a conductor wall with room for the check: 5 nodes or more along both of
   // its in-plane axes (not a flat axis)
   int localWalls = 0, walls = 0;
-  for (int fc = 0; fc < 6; fc++) {
-    bool room = conductor(fc);
+  for (int f = 0; f < kFaces; f++) {
+    bool room = conductor(f);
     for (int e = 0; e < 3; e++)
-      room = room && (e == fc / 2 || nn[e] >= 5);
+      room = room && (e == f / 2 || nn[e] >= 5);
     localWalls = localWalls || room;
   }
   MPI_Allreduce(&localWalls, &walls, 1, MPI_INT, MPI_MAX,
@@ -2189,18 +2243,18 @@ void runLocalImageCase(EMfields3D& fields, Grid3DCU& grid,
 // Also the moment fold against face-by-face doubling.
 struct FillLayout {
   const char* name;
-  int bcEM[6]; // XR, XL, YR, YL, ZR, ZL (Collective's order)
-  int bcP[6];
+  int bcEM[kFaces]; // Face order
+  int bcP[kFaces];
   int sal;
   const char* simCase;
   int forceWallB; // the case's B forced on the wall layers (case-wall passes)
 };
 constexpr FillLayout kFillLayouts[] = {
     {"closed box, GEM", {0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 1, 1}, 0, "GEM", 1},
-    {"open, no SAL", {2, 2, 2, 2, 2, 2}, {3, 2, 3, 3, 3, 3}, 0, "Default", 0},
+    {"open, no SAL", {2, 2, 2, 2, 2, 2}, {2, 3, 3, 3, 3, 3}, 0, "Default", 0},
     {"open, SAL, y inflow",
      {2, 2, 2, 2, 2, 2},
-     {3, 2, 2, 2, 3, 3},
+     {2, 3, 2, 2, 3, 3},
      1,
      "Default",
      0},
@@ -2212,13 +2266,12 @@ constexpr FillLayout kFillLayouts[] = {
      1},
 };
 
-/** The rules of the plan against a reference written here from Collective's
- *  face codes (bcEx ... bcBz, which the solver applied before the plan) and
- *  the physics of the faces, not from the plan: the codes on the physical
- *  faces, the image of the fields on a conductor (E_n and B_t even, E_t and
- *  B_n odd about the face node; the cell B_n odd about the wall value),
- *  even moments on the particle-physical faces, the charge and Jhat of the
- *  field solve as the image on a conductor, phi the image (odd) on a
+/** The rules of the plan against a reference written here from the input
+ *  field and particle codes and the physics of the faces, not from the plan:
+ *  the codes on the physical faces, the image of the fields on a conductor (E_n
+ * and B_t even, E_t and B_n odd about the face node; the cell B_n odd about the
+ * wall value), even moments on the particle-physical faces, the charge and Jhat
+ * of the field solve as the image on a conductor, phi the image (odd) on a
  *  conductor and 0 beyond the other faces, psi no rule.  The sets whose
  *  rules also hold open-face and case-wall passes are checked by the decks
  *  and image-reference (OpCells).  Mismatches of this rank. */
@@ -2232,27 +2285,22 @@ long checkRuleTable(const EMfields3D& fields, const char* layout, int rank) {
   const int nbP[6] = {vct.getXleft_neighbor_P(), vct.getXright_neighbor_P(),
                       vct.getYleft_neighbor_P(), vct.getYright_neighbor_P(),
                       vct.getZleft_neighbor_P(), vct.getZright_neighbor_P()};
-  const int bcEM[6] = {col.getBcEMfaceXleft(), col.getBcEMfaceXright(),
-                       col.getBcEMfaceYleft(), col.getBcEMfaceYright(),
-                       col.getBcEMfaceZleft(), col.getBcEMfaceZright()};
-  const int* const codeE[3] = {col.bcEx, col.bcEy, col.bcEz};
-  const int* const codeB[3] = {col.bcBx, col.bcBy, col.bcBz};
-  auto code = [](int c) {
-    return c == 0   ? GHOST_ODD_CELL
-           : c == 1 ? GHOST_ZERO
-           : c == 2 ? GHOST_EVEN_CELL
-                    : -1;
-  };
+  int bcEM[6];
+  for (int f = 0; f < 6; f++)
+    bcEM[f] = col.getBcEMface(f);
   long bad = 0;
+  // Independent PEC/PMC component parities of the input codes.
+  const auto bCopies = [&](int c, int f) {
+    return bcEM[f] == 0 ? c != f / 2 : c == f / 2;
+  };
   auto expect = [&](GhostSet set, const char* name, auto rule) {
     for (int a = 0; a < bc.slots(set); a++)
       for (int f = 0; f < 6; f++) {
-        // Collective's per-face arrays list XR, XL, YR, YL, ...
-        const int axis = f / 2, cf = 2 * axis + (f % 2 ? 0 : 1);
+        const int axis = f / 2;
         const bool physical = nb[f] == MPI_PROC_NULL;
         const bool conductor = physical && bcEM[f] == 0;
         const int want =
-            rule(a, axis, cf, physical, conductor, nbP[f] == MPI_PROC_NULL);
+            rule(a, axis, f, physical, conductor, nbP[f] == MPI_PROC_NULL);
         const GhostRuleDev& r = bc.rule(set, a, f);
         const bool ok =
             r.kind == want && (r.kind != GHOST_WALL || r.wall != nullptr);
@@ -2268,29 +2316,32 @@ long checkRuleTable(const EMfields3D& fields, const char* layout, int rank) {
   const auto bImage = [](int c, int axis) {
     return c == axis ? GHOST_ODD_NODE : GHOST_EVEN_NODE;
   };
-  expect(
-      GhostSet::ENode, "ENode",
-      [&](int c, int axis, int cf, bool phys, bool cond, bool) {
-        return !phys ? GHOST_KEEP : cond ? eImage(c, axis) : code(codeE[c][cf]);
-      });
+  expect(GhostSet::ENode, "ENode",
+         [&](int c, int axis, int face, bool phys, bool cond, bool) {
+           return !phys  ? GHOST_KEEP
+                  : cond ? eImage(c, axis)
+                         : (bCopies(c, face) ? GHOST_ZERO : GHOST_EVEN_CELL);
+         });
   expect(GhostSet::ENodeSmooth, "ENodeSmooth",
          [&](int, int, int, bool phys, bool, bool) {
            return phys ? GHOST_EVEN_NODE : GHOST_KEEP;
          });
-  expect(
-      GhostSet::BNode, "BNode",
-      [&](int c, int axis, int cf, bool phys, bool cond, bool) {
-        return !phys ? GHOST_KEEP : cond ? bImage(c, axis) : code(codeB[c][cf]);
-      });
+  expect(GhostSet::BNode, "BNode",
+         [&](int c, int axis, int face, bool phys, bool cond, bool) {
+           return !phys  ? GHOST_KEEP
+                  : cond ? bImage(c, axis)
+                         : (bCopies(c, face) ? GHOST_EVEN_CELL : GHOST_ZERO);
+         });
   expect(GhostSet::BNodeConductor, "BNodeConductor",
          [&](int c, int axis, int, bool, bool cond, bool) {
            return cond ? bImage(c, axis) : GHOST_KEEP;
          });
   expect(GhostSet::BCellStart, "BCellStart",
-         [&](int c, int axis, int cf, bool phys, bool cond, bool) {
-           return !phys               ? GHOST_KEEP
-                  : cond && c == axis ? GHOST_WALL
-                                      : code(codeB[c][cf]);
+         [&](int c, int axis, int face, bool phys, bool cond, bool) {
+           return !phys ? GHOST_KEEP
+                  : cond && c == axis
+                      ? GHOST_WALL
+                      : (bCopies(c, face) ? GHOST_EVEN_CELL : GHOST_ZERO);
          });
   // the charge of the field solve: the image charge is opposite
   expect(GhostSet::CellChargeP, "CellChargeP",
@@ -2331,9 +2382,9 @@ long runGhostFillLayout(const FillLayout& layout, const TestInput& baseInput,
   for (const char* key : {"PERIODICX", "PERIODICX_P", "PERIODICY",
                           "PERIODICY_P", "PERIODICZ", "PERIODICZ_P"})
     config.add(key, 0);
-  for (int f = 0; f < 6; f++) {
-    config.add(kEmBoundaryKeys[f], layout.bcEM[f]);
-    config.add(kParticleBoundaryKeys[f], layout.bcP[f]);
+  for (int f = 0; f < kFaces; f++) {
+    config.add(faceKey("bcEMface", f), layout.bcEM[f]);
+    config.add(faceKey("bcPface", f), layout.bcP[f]);
   }
   config.add("yes_sal", layout.sal);
   config.add("n_layers_sal", 3);
@@ -2454,7 +2505,9 @@ long runGhostFillLayout(const FillLayout& layout, const TestInput& baseInput,
           toHost(arrays[a].devPtr(), size, stream);
       long setFailures = 0;
       for (size_t m = 0; m < size; m++)
-        if (device[m] != h[m] && setFailures++ == 0) {
+        // bitwise: the sign of a zero too
+        if (std::memcmp(&device[m], &h[m], sizeof(cudaSolverType)) != 0 &&
+            setFailures++ == 0) {
           const int i = (int)(m / ((size_t)e[1] * e[2]));
           const int j = (int)((m / e[2]) % e[1]), k = (int)(m % e[2]);
           std::cerr << "ghost-fill [" << layout.name << "] rank " << rank
@@ -2534,6 +2587,66 @@ long runGhostFillLayout(const FillLayout& layout, const TestInput& baseInput,
 
 /** The image-reference case on one layout and halo mode; failures of this
  *  rank. */
+// The outflow layers of the plan against their rule, written here: on every
+// outflow face of this rank, in Face order, the node planes from the ghost
+// plane to L planes inside the face plane take the values of the reference
+// plane next to them (LayerSet::OutflowMoments), and the cells from the
+// ghost cell to L cells inside it lose the predicted charge
+// (FieldBoundary::zeroOutflowCharge).
+void checkOutflowLayers(const EMfields3D& fields, const Grid3DCU& grid,
+                        Check& check) {
+  const FieldBoundary& bc = fields.gpuBoundary();
+  const VirtualTopology3D& vct = fields.get_vct();
+  const Collective& col = fields.get_col();
+  const cudaStream_t stream = fields.gpuSolverStream();
+  const int L = std::max(3, col.getN_layers_sal());
+  // the node array (or the cell array) with every point its index, after
+  // the plan's layers and after the rule
+  const auto differs = [&](bool onNodes) {
+    const int n[3] = {onNodes ? grid.getNXN() : grid.getNXC(),
+                      onNodes ? grid.getNYN() : grid.getNYC(),
+                      onNodes ? grid.getNZN() : grid.getNZC()};
+    const size_t size = (size_t)n[0] * n[1] * n[2];
+    PinnedVector<cudaSolverType> h(size);
+    for (size_t m = 0; m < size; m++)
+      h[m] = 1.0 + m;
+    GPUFieldArray3 device(n[0], n[1], n[2]);
+    device.copyFromHost(h.data());
+    cudaErrChk(cudaDeviceSynchronize()); // before the solver stream reads it
+    if (onNodes)
+      bc.layers(LayerSet::OutflowMoments, device.devPtr(), device.devPtr(),
+                device.devPtr(), stream);
+    else
+      bc.zeroOutflowCharge(device.devPtr(), stream);
+    for (int f = 0; f < kFaces; f++) {
+      if (vct.neighbour(f) != MPI_PROC_NULL || col.getBcEMface(f) != 2 ||
+          col.getBcPface(f) != 3)
+        continue;
+      const int a = f / 2, last = n[a] - 1;
+      const int from = f % 2 ? last - L : 0, to = f % 2 ? last : L;
+      const int reference = f % 2 ? from - 1 : to + 1;
+      int c[3], r[3];
+      for (c[0] = 0; c[0] < n[0]; c[0]++)
+        for (c[1] = 0; c[1] < n[1]; c[1]++)
+          for (c[2] = 0; c[2] < n[2]; c[2]++) {
+            if (c[a] < from || c[a] > to)
+              continue;
+            for (int e = 0; e < 3; e++)
+              r[e] = e == a ? reference : c[e];
+            h[((size_t)c[0] * n[1] + c[1]) * n[2] + c[2]] =
+                onNodes ? h[((size_t)r[0] * n[1] + r[1]) * n[2] + r[2]] : 0.0;
+          }
+    }
+    const PinnedVector<cudaSolverType> got =
+        toHost(device.devPtr(), size, stream);
+    return !std::equal(h.begin(), h.end(), got.begin());
+  };
+  if (differs(true))
+    check.fail("the outflow layers of the node moments differ from the rule");
+  if (differs(false))
+    check.fail("the cells without predicted charge differ from the rule");
+}
+
 int runImageLayout(const ImageLayout& layout, const TestInput& baseInput,
                    int haloOverlap, int rank, int nprocs) {
   if (layout.ranks[0] * layout.ranks[1] * layout.ranks[2] != kImageLayoutRanks)
@@ -2553,8 +2666,11 @@ int runImageLayout(const ImageLayout& layout, const TestInput& baseInput,
   for (int a = 0; a < 3; a++)
     for (const char* key : periodicKeys[a])
       config.add(key, std::strchr(layout.periodic, "xyz"[a]) ? 1 : 0);
-  if (layout.outflowXright)
-    config.add("bcPfaceXright", 3);
+  for (int f = 0; f < kFaces; f++)
+    if (layout.outflow & (1 << f)) {
+      config.add(faceKey("bcEMface", f), 2);
+      config.add(faceKey("bcPface", f), 3);
+    }
 
   Collective col(config, "gpuMaxwellSolverTest");
   VCtopology3D vct(col);
@@ -2569,6 +2685,7 @@ int runImageLayout(const ImageLayout& layout, const TestInput& baseInput,
   check.rank = rank;
   check.tolerance = input.comparisonTolerance;
   runImageReferenceCase(fields, grid, input, layout, rank, check);
+  checkOutflowLayers(fields, grid, check);
   return check.failures;
 }
 
@@ -2905,13 +3022,222 @@ int runOnFields(TestCase testCase, EMfields3D& fields, Grid3DCU& grid,
   case TestCase::ObliqueWave:
   case TestCase::ImageReference:
   case TestCase::GhostFill:
+  case TestCase::ParticleFaces:
     throw std::logic_error("this case runs through its own layouts or levels");
   }
 
   return check.failures;
 }
 
+/** One push of the particles of a species in zero fields (launchMover): the
+ *  positions and departures of the particles and, after them, of the outflow
+ *  copies; the counters of the mover and its wrap axes. */
+struct ZeroFieldPush {
+  PinnedVector<cudaSolverType> x, y, z;
+  std::vector<departureArrayElementType> departure;
+  MoverCounters count;
+  unsigned wrapAxes;
+};
+
+ZeroFieldPush pushInZeroFields(ParticleSoAHost& species, Grid3DCU& grid) {
+  particleArrayCUDA particles(&species, 4);
+  DeviceArray<ParticleSoADevice> view(1);
+  particles.copyToDeviceAsync(view.devPtr(), 0);
+  auto counters = DeviceArray<MoverCounters>::zeroed(1);
+  auto sums =
+      DeviceArray<hashedSum>::zeroed(departureArrayElementType::HASHED_SUM_NUM);
+  auto departures =
+      DeviceArray<departureArrayElementType>::zeroed(particles.getCapacity());
+  moverParameter mover(&species, view.devPtr(), sums.devPtr(),
+                       counters.devPtr());
+  mover.departureArray = departures.devPtr();
+  const grid3DCUDA mesh(&grid);
+  auto fields =
+      DeviceArray<cudaFieldType>::zeroed(24 * mesh.nxc * mesh.nyc * mesh.nzn);
+  launchMover(mover, fields.devPtr(), mesh, particles.getNOP(), false, 0);
+
+  ZeroFieldPush push;
+  counters.copyToHost(&push.count);
+  const size_t n =
+      particles.getNOP() + push.count.openBCAppendCounters.accepted;
+  push.x = toHost(particles.getX(), n, 0);
+  push.y = toHost(particles.getY(), n, 0);
+  push.z = toHost(particles.getZ(), n, 0);
+  push.departure.resize(n);
+  cudaErrChk(cudaMemcpy(push.departure.data(), departures.devPtr(),
+                        n * sizeof(departureArrayElementType),
+                        cudaMemcpyDeviceToHost));
+  push.wrapAxes = mover.wrapAxes;
+  return push;
+}
+
+// A zero-field push crosses both Y outflows. The original exits, but the
+// shifted copy is inside. On the X band seam a second copy crosses X and Y.
+int checkOutflowPush(ConfigFile config, VCtopology3D& topology,
+                     Grid3DCU& grid) {
+  config.add("bcPfaceXright", BCparticles::EXIT);
+  config.add("bcPfaceYleft", BCparticles::OPEN_OUTFLOW);
+  config.add("bcPfaceYright", BCparticles::OPEN_OUTFLOW);
+  config.add("dt", 8.0);
+  Collective col(config, "outflow-push");
+  ParticleSoAHost species(0, &col, &topology, &grid);
+  const int rankX = topology.getCoordinates(0);
+  const double midX = (grid.getXstart() + grid.getXend()) / 2;
+  const double x = rankX == 1 ? grid.getXstart() : midX;
+  const double z = (grid.getZstart() + grid.getZend()) / 2;
+  const SpeciesParticle p(rankX == 1 ? 0.125 : 0., 0.5, 0., -1, x, 0.75, z, 0);
+  species.appendFromAoS(&p, 1);
+  const ZeroFieldPush push = pushInZeroFields(species, grid);
+  const int copies = rankX == 1 ? 2 : 1;
+  if (push.count.openBCAppendCounters.accepted != copies ||
+      push.count.openBCAppendCounters.rejected)
+    return 1;
+  int bad = push.departure[0].dest != departureArrayElementType::DELETE;
+  for (int i = 1; i < 1 + copies; ++i)
+    bad += std::abs(push.y[i] - (4.75 - 3 * grid.getDY())) > 1.e-12;
+  if (copies == 2)
+    bad += std::abs(std::min(push.x[1], push.x[2]) - 1.) > 1.e-12 ||
+           std::abs(std::max(push.x[1], push.x[2]) - (x + 1.)) > 1.e-12;
+  return bad;
+}
+
+// Y periodic on its one rank: the mover wraps a zero-field push across it
+// and keeps the particle; with another face crossed, the particle leaves
+// through it already wrapped in y.  On X-left (outflow) a push out of the
+// band also wraps its copy.  Z is periodic over two ranks: exchanged.
+int checkPeriodicWrap(ConfigFile config) {
+  config.add("PERIODICY_P", 1);
+  config.add("bcPfaceXleft", BCparticles::OPEN_OUTFLOW);
+  config.add("bcPfaceXright", BCparticles::EXIT);
+  config.add("dt", 4.0);
+  Collective col(config, "periodic-wrap");
+  VCtopology3D vct(col);
+  vct.setup_vctopology(MPIdata::get_PicGlobalComm());
+  Grid3DCU grid(&col, &vct);
+  ParticleSoAHost species(0, &col, &vct, &grid);
+  const int rankX = vct.getCoordinates(0);
+  const double Ly = col.getLy();
+  const double xm = (grid.getXstart() + grid.getXend()) / 2;
+  const double zm = (grid.getZstart() + grid.getZend()) / 2;
+  const double xe = grid.getXend(), ze = grid.getZend();
+  const double band = BCparticles::kOpenFaceLayers * grid.getDX();
+  // (u, v, w, q, x, y, z, id); dy = 4 v = 1.5 across the y faces
+  std::vector<SpeciesParticle> p = {
+      {0, 0.375, 0, -1, xm, Ly - 0.5, zm, 0},            // y-high: stays
+      {0, -0.375, 0, -1, xm, 0.5, zm, 1},                // y-low: stays
+      {0, 0.375, 0.075, -1, xm, Ly - 0.5, ze - 0.1, 2}}; // and z-high
+  if (rankX == 0) // y-high and out of the X-left band: a wrapped copy
+    p.push_back({0.15, 0.375, 0, -1, band - 0.3, Ly - 0.5, zm, 3});
+  else // y-low and x-high: the neighbour, or deleted by the EXIT face
+    p.push_back({0.075, -0.375, 0, -1, xe - 0.1, 0.5, zm, 3});
+  const int n = (int)p.size();
+  species.appendFromAoS(p.data(), n);
+  const ZeroFieldPush push = pushInZeroFields(species, grid);
+  if (push.wrapAxes != 1u << 1 ||
+      push.count.openBCAppendCounters.accepted != (rankX == 0 ? 1u : 0u))
+    return 1;
+  const auto wrapped = [&](double y) { return modulo(y, Ly, 1. / Ly); };
+  const auto off = [](double a, double b) { return std::abs(a - b) > 1.e-12; };
+  const auto& to = push.departure;
+  const uint32_t toZ = 1 + FACE_ZR, toX = 1 + FACE_XR;
+  int bad = to[0].dest != 0 || off(push.y[0], wrapped(Ly + 1.));
+  bad += to[1].dest != 0 || off(push.y[1], wrapped(-1.));
+  bad += to[2].dest != toZ || off(push.y[2], wrapped(Ly + 1.)) ||
+         off(push.z[2], ze + 0.2);
+  if (rankX == 0)
+    bad += to[3].dest != toX || off(push.y[3], wrapped(Ly + 1.)) ||
+           to[n].dest != 0 || off(push.x[n], 0.3) ||
+           off(push.y[n], wrapped(Ly + 1.));
+  else
+    bad += to[3].dest != (rankX == vct.getXLEN() - 1
+                              ? departureArrayElementType::DELETE
+                              : toX) ||
+           off(push.y[3], wrapped(-1.));
+  return bad;
+}
+
+// A one-cell last rank cuts the X-right band across an MPI interface.
+// Both Y bands overlap. Check ownership cell by cell, including the corners.
+int checkParticleFaces(TestInput input) {
+  input.nxc = 10;
+  input.nyc = 5;
+  input.nzc = 8;
+  input.xlen = 4;
+  input.ylen = 1;
+  input.zlen = 2;
+  ConfigFile config = input.config(TestCase::ParticleFaces);
+  config.add("PERIODICX_P", 0);
+  config.add("PERIODICY_P", 0);
+  config.add("bcPfaceXleft", 3);
+  config.add("bcPfaceXright", 2);
+  config.add("bcPfaceYleft", 2);
+  config.add("bcPfaceYright", 2);
+  config.add("rhoINJECT", 1);
+  config.add("nsTestPart", 1);
+  config.add("pitch_angle", 0);
+  config.add("energy", 0.1);
+  config.add("qom", "-1 -1");
+  for (const char* key : {"npcelx", "npcely", "npcelz"})
+    config.add(key, "1 1");
+
+  Collective col(config, "particle-faces");
+  VCtopology3D vct(col);
+  vct.setup_vctopology(MPIdata::get_PicGlobalComm());
+  Grid3DCU grid(&col, &vct);
+  ParticleSoAHost species(0, &col, &vct, &grid);
+  ParticleCommInjection exchange(species);
+  const auto injection = exchange.makeInjectionParameter();
+  const int nx = grid.getNXC() - 2, ny = grid.getNYC() - 2,
+            nz = grid.getNZC() - 2;
+  std::vector<int> visits(nx * ny * nz);
+  int bad = checkOutflowPush(config, vct, grid) + checkPeriodicWrap(config);
+  for (int f = 0; f < kFaces; ++f) {
+    const auto& r = injection.faces[f];
+    for (int cell = 0; cell < r.nCells; ++cell) {
+      const int i = r.ixBeg - 1 + cell / (r.nY * r.nZ);
+      const int j = r.iyBeg - 1 + (cell / r.nZ) % r.nY;
+      const int k = r.izBeg - 1 + cell % r.nZ;
+      if (i < 0 || i >= nx || j < 0 || j >= ny || k < 0 || k >= nz) {
+        ++bad;
+        continue;
+      }
+      ++visits[(i * ny + j) * nz + k];
+      const int expected = grid.getCellOffsetX() + i >= input.nxc - 3
+                               ? FACE_XR
+                               : (j < 3 ? FACE_YL : FACE_YR);
+      bad += f != expected;
+    }
+  }
+  bad += injection.totalInjected != nx * ny * nz;
+  bad +=
+      std::count_if(visits.begin(), visits.end(), [](int n) { return n != 1; });
+
+  // One particle escapes through outflow, the other wraps through Z.
+  // Some escaping particles begin several MPI hops away from X-left.
+  const double x = (grid.getXstart() + grid.getXend()) / 2;
+  const double z = (grid.getZstart() + grid.getZend()) / 2;
+  const SpeciesParticle p[] = {{0, 0, 0, -1, -0.5, 1, z, 0},
+                               {0, 0, 0, -1, x, 1, z + input.Lz, 1}};
+  exchange.appendFromAoS(p, 2);
+  exchange.separateAndSendParticles();
+  exchange.recommunicateParticlesUntilDone(1);
+  if (exchange.getCommNOP() != 1)
+    ++bad;
+  else {
+    const auto& kept = exchange.getCommPclsData()[0];
+    bad += kept.get_id() != 1 || kept.get_x() != x || kept.get_z() != z;
+  }
+  ParticleSoAHost tracer(1, &col, &vct, &grid);
+  ParticleCommInjection tracerExchange(tracer);
+  bad += tracerExchange.makeInjectionParameter().totalInjected != 0;
+  int global;
+  MPI_Allreduce(&bad, &global, 1, MPI_INT, MPI_SUM, vct.getParticleComm());
+  return global;
+}
+
 int runCase(TestCase testCase, int rank, int nprocs, const TestInput& input) {
+  if (testCase == TestCase::ParticleFaces)
+    return checkParticleFaces(input);
   if (testCase == TestCase::ObliqueWave ||
       testCase == TestCase::ImageReference || testCase == TestCase::GhostFill) {
     int localFailures = 0;

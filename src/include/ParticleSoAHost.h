@@ -29,14 +29,35 @@
 #include <mpi.h>
 #include <vector>
 
-#include "Alloc.h"       // array3_int
-#include "BCparticles.h" // BCparticles::Enum, kOpenFaceLayers
+#include "Alloc.h"         // array3_int
+#include "BoundaryFaces.h" // kFaces
 #include "ParticleIDGenerator.cuh"
 #include "aligned_vector.h" // vector_cudaParticleType_registered (pinned Larray)
 #include "cudaTypeDef.cuh"  // cudaParticleType, cudaCommonType
 #include "ipicdefs.h"       // DVECWIDTH
 #include "ipicfwd.h"        // Grid, Field, CollectiveIO, VirtualTopology3D
 #include "ipicmath.h"       // roundup_to_multiple, sample_maxwellian
+
+// Rank-local mover parameters. Inactive thresholds are outside the domain.
+// The flags are uniform over a launch: doOpenBC selects the kernel
+// (launchMover), doInflow, doReflect and wrapAxes guard their tests in it.
+// Those guards are run-time branches on purpose: every thread of a launch
+// takes the same way (uniform branches, BRA.U in the SASS), so no warp
+// diverges.  The branch-free forms measured 5 % slower, and template
+// parameters for the guards would multiply the mover kernels.
+struct MoverBoundaries {
+  bool doOpenBC = false, doInflow = false, doReflect = false; // any face
+  bool outflow[kFaces] = {};
+  unsigned exitDestinations = 0; // bit (face + 1), bit 0 is STAY
+  cudaCommonType deleteBoundary[kFaces] = {}, openBoundary[kFaces] = {};
+  cudaCommonType repopulateBoundary[kFaces] = {};
+  cudaCommonType reflectLo[3] = {}, reflectHi[3] = {};
+  // The periodic axes on which this rank is its own neighbour (bit a): the
+  // mover wraps a particle across them (modulo by wrapLength, wrapInverse =
+  // 1 / wrapLength) instead of sending it through the host exchange.
+  unsigned wrapAxes = 0;
+  cudaCommonType wrapLength[3] = {}, wrapInverse[3] = {};
+};
 
 // Forward declarations
 class moverParameter;
@@ -53,6 +74,7 @@ class moverParameter;
  */
 class ParticleSoAHost {
   friend class moverParameter;
+  friend class ParticleCommInjection;
 
 public:
   // ===== Construction / Destruction =====
@@ -420,74 +442,6 @@ public:
    */
   void sort_particles_parallel(int* cellCount, int* cellOffset);
 
-  // ===== BC configuration queries (for GPU kernel setup) =====
-
-  /** The open-inflow faces of this rank, those with bcPface OPEN_INFLOW and
-   *  no neighbour across (so not on a periodic axis), in the order Xleft,
-   *  Xright, Yleft, Yright, Zleft, Zright: the faces whose layers the mover
-   *  empties and the injection refills. */
-  void openInflowFaces(bool faces[6]) const;
-
-  /**
-   * @brief Fill the repopulation layers of the GPU mover: the
-   * BCparticles::kOpenFaceLayers cells before each open-inflow face of this
-   * rank (deleteRepopulateInjection).
-   *
-   * @param doRepopulateInjection Output flag that enables the deletion.
-   * @param doRepopulateInjectionSide Output per-face enable flags.
-   * @param repopulateBoundary Output per-face repopulation boundary positions.
-   */
-  void repopulate_particlesInfo(bool* doRepopulateInjection,
-                                bool* doRepopulateInjectionSide,
-                                cudaCommonType* repopulateBoundary) const;
-
-  /**
-   * @brief Fill open-boundary outflow info for GPU kernel configuration.
-   *
-   * @param doOpenBC Output global open-boundary enable flag.
-   * @param applyOpenBC Output per-face open-boundary enable flags.
-   * @param deleteBoundary Output per-face delete-boundary positions
-   * (unbounded on periodic particle axes).
-   * @param openBoundary Output per-face open-boundary positions.
-   */
-  void openbc_particles_outflowInfo(bool* doOpenBC, bool* applyOpenBC,
-                                    cudaCommonType* deleteBoundary,
-                                    cudaCommonType* openBoundary) const;
-
-  /**
-   * @brief Fill per-face EXIT BC flags for the GPU mover.
-   *
-   * @param isExitBC Output per-face flags; true means exiting particles are
-   * deleted locally.
-   */
-  void fillExitBCFlags(bool* isExitBC) const;
-
-  /**
-   * @brief Fill the reflecting walls of the GPU mover.
-   *
-   * A face of this rank reflects when it has no neighbour in the particle
-   * topology and its bcPface is PERFECT_MIRROR.  Its wall is the rank's own
-   * boundary, the number the departure classification compares with, so
-   * that a particle put on the wall stays on the rank.
-   *
-   * @param doReflect Output: any face reflects.
-   * @param lo Output per axis: the low boundary where it reflects, else
-   *        -infinity.
-   * @param hi Output per axis: the high boundary where it reflects, else
-   *        +infinity.
-   */
-  void reflectingWalls(bool* doReflect, cudaCommonType* lo,
-                       cudaCommonType* hi) const;
-
-  // ===== BC face config (read-only) =====
-
-  int getBcPfaceXleft() const { return bcPfaceXleft_; }
-  int getBcPfaceXright() const { return bcPfaceXright_; }
-  int getBcPfaceYleft() const { return bcPfaceYleft_; }
-  int getBcPfaceYright() const { return bcPfaceYright_; }
-  int getBcPfaceZleft() const { return bcPfaceZleft_; }
-  int getBcPfaceZright() const { return bcPfaceZright_; }
-
   // ===== Append from external AoS (for exosphere / planet injection) =====
 
   /**
@@ -519,6 +473,14 @@ public:
   LarrayRegistered<cudaPclType_ID> id;
 
 private:
+  MoverBoundaries moverBoundaries() const;
+  // Number of local cells in the global particle band on this face.
+  int openLayerCells(int f) const;
+  int globalFaceCode(int f) const;
+  double domainLength(int a) const {
+    return a == 0 ? domainLengthX_ : a == 1 ? domainLengthY_ : domainLengthZ_;
+  }
+
   // ===== Species identity =====
   int speciesNumber_ = 0;
   double chargeOverMass_ = 0.0; // qom
@@ -596,16 +558,7 @@ private:
   double reconThickness_ = 0.0; // delta
 
   // ===== Injection / open BC parameters =====
-  double injectionVelocity_ = 0.0; // Vinj
-  double injectionDensity_ = 0.0;  // Ninj
-
-  // ===== Boundary condition face types =====
-  int bcPfaceXleft_ = 0;
-  int bcPfaceXright_ = 0;
-  int bcPfaceYleft_ = 0;
-  int bcPfaceYright_ = 0;
-  int bcPfaceZleft_ = 0;
-  int bcPfaceZright_ = 0;
+  double injectionDensity_ = 0.0; // Ninj
 
   // ===== Sorting arrays =====
   array3_int* numParticlesInBucket_ = nullptr;

@@ -371,17 +371,17 @@ template void gpuMaxwellLocalNodeFused<PointList>(
 //  Launch sets
 // =========================================================================
 
-MaxwellImageBoxes maxwellImageBoxes(const int nCell[3], int cellEndX,
-                                    const bool flat[3], bool overlap) {
+MaxwellImageBoxes maxwellImageBoxes(const int nCell[3], const int cellStart[3],
+                                    const int cellEnd[3], const bool flat[3],
+                                    bool overlap) {
   MaxwellImageBoxes b{};
-  int nc[3], nn[3], cellEnd[3];
+  int nc[3], nn[3];
   PointSpan mudot[3], cells[3], nodes[3];
   for (int a = 0; a < 3; a++) {
     nc[a] = nCell[a];
     nn[a] = nCell[a] + 1;
-    cellEnd[a] = a == 0 ? cellEndX : nc[a] - 2;
     mudot[a] = pointRange(1, nn[a] - 2);
-    cells[a] = pointRange(1, cellEnd[a]);
+    cells[a] = pointRange(cellStart[a], cellEnd[a]);
     nodes[a] = pointRange(1, nn[a] - 2);
   }
   const PointBox mudotBox = {mudot[0], mudot[1], mudot[2]};
@@ -427,7 +427,7 @@ MaxwellImageBoxes maxwellImageBoxes(const int nCell[3], int cellEndX,
     cellIn[a] = pointRange(2, nc[a] - 3);
     nodeIn[a] = pointRange(2, nn[a] - 3);
     mudotSh[a] = pointRuns(1, 2, nn[a] - 3, nn[a] - 2);
-    cellSh[a] = pointRuns(1, 1, nc[a] - 2, cellEnd[a]);
+    cellSh[a] = pointRuns(cellStart[a], 1, nc[a] - 2, cellEnd[a]);
     nodeSh[a] = pointRuns(1, 1, nn[a] - 2, nn[a] - 2);
   }
   const PointBox mudotInBox = {mudotIn[0], mudotIn[1], mudotIn[2]};

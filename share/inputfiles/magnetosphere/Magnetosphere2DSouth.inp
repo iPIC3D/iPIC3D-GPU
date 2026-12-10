@@ -172,7 +172,7 @@ bcEMfaceZright = 2                      # [required]
 bcEMfaceZleft  = 2                      # [required]
 
 yes_sal      = 1                        # Enable absorbing layers [default: 1]
-n_layers_sal = 3                        # Layer thickness in cells; X-right outflow uses max(3, n_layers_sal) [default: 3]
+n_layers_sal = 3                        # Layer thickness in cells; outflow faces use max(3, n_layers_sal) [default: 3]
 
 # Particle BC: 0=exit, 1=mirror, 2=open inflow, 3=open outflow.
 bcPfaceXright = 3                       # [default: 1]
@@ -182,7 +182,7 @@ bcPfaceYleft  = 2                       # [default: 1]
 bcPfaceZright = 2                       # [default: 1]
 bcPfaceZleft  = 2                       # [default: 1]
 
-OutflowLayerFields = solved             # Fields on the X-right outflow layer (bcPfaceXright = 3): solved or copy (from x_s) [default: solved]
+OutflowLayerFields = solved             # Fields on the outflow layers (bcPface = 3): solved or copy (from x_s) [default: solved]
 
 ApplyInflowBcsEImage = 1                # Include inflow E terms [default: 1]
 planetReflectionType = 1                # 0=specular, 1=diffuse [default: 1]

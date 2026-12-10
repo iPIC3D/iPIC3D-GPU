@@ -25,53 +25,20 @@
 #include "MPIdata.h"
 #include "debug.h"
 #include "mpi.h"
+#include <algorithm>
 #include <iostream>
 
 using std::cout;
 using std::endl;
 
 /** DEFINE THE Topology HERE, setting XLEN,YLEN,ZLEN */
-VCtopology3D::VCtopology3D(const Collective& col) {
-  // *******************************************
-  // *******************************************
-  // change these values to change the topology
-  XLEN = col.getXLEN();
-  YLEN = col.getYLEN();
-  ZLEN = col.getZLEN();
-  nprocs = XLEN * YLEN * ZLEN;
-  // here you have to set the topology
-  PERIODICX = col.getPERIODICX();
-  PERIODICY = col.getPERIODICY();
-  PERIODICZ = col.getPERIODICZ();
-
-  PERIODICX_P = col.getPERIODICX_P();
-  PERIODICY_P = col.getPERIODICY_P();
-  PERIODICZ_P = col.getPERIODICZ_P();
-
-  // *******************************************
-  // *******************************************
-  XDIR = 0;
-  YDIR = 1;
-  ZDIR = 2;
-  RIGHT = 1;
-  LEFT = -1;
-
-  // Cray MPI has a bug when using reorder
-  reorder = 0;
-
-  dims[0] = XLEN;
-  dims[1] = YLEN;
-  dims[2] = ZLEN;
-
-  periods[0] = PERIODICX;
-  periods[1] = PERIODICY;
-  periods[2] = PERIODICZ;
-
-  periods_P[0] = PERIODICX_P;
-  periods_P[1] = PERIODICY_P;
-  periods_P[2] = PERIODICZ_P;
-
-  cVERBOSE = false; // communication verbose ?
+VCtopology3D::VCtopology3D(const Collective& col)
+    : dims{col.getXLEN(), col.getYLEN(), col.getZLEN()},
+      periods{col.getPERIODICX(), col.getPERIODICY(), col.getPERIODICZ()},
+      periods_P{col.getPERIODICX_P(), col.getPERIODICY_P(),
+                col.getPERIODICZ_P()} {
+  std::fill_n(fieldNeighbours, kFaces, MPI_PROC_NULL);
+  std::fill_n(particleNeighbours, kFaces, MPI_PROC_NULL);
 }
 
 /** Within CART_COMM, processes find about their new rank numbers, their
@@ -81,70 +48,21 @@ void VCtopology3D::setup_vctopology(MPI_Comm old_comm) {
     eprintf("The Cartesian topology has already been initialized.");
   topology_initialized = true;
 
-  // create a matrix with ranks, and neighbours for fields
-  MPI_Cart_create(old_comm, 3, dims, periods, reorder, &CART_COMM);
-
-  // create a matrix with ranks, and neighbours for Particles
-  MPI_Cart_create(old_comm, 3, dims, periods_P, reorder, &CART_COMM_P);
-
-  // field Communicator
-  if (CART_COMM != MPI_COMM_NULL) {
-    MPI_Comm_rank(CART_COMM, &cartesian_rank);
-    MPI_Cart_coords(CART_COMM, cartesian_rank, 3, coordinates);
-
-    MPI_Cart_shift(CART_COMM, XDIR, RIGHT, &xleft_neighbor, &xright_neighbor);
-    MPI_Cart_shift(CART_COMM, YDIR, RIGHT, &yleft_neighbor, &yright_neighbor);
-    MPI_Cart_shift(CART_COMM, ZDIR, RIGHT, &zleft_neighbor, &zright_neighbor);
-
-  } else {
-    // previous check that nprocs = XLEN*YLEN*ZLEN should prevent reaching this
-    // line.
-    eprintf("A process is thrown away from the new topology for fields.");
-  }
-  // Particles Communicator
-  // if (CART_COMM_P != MPI_COMM_NULL) {
-  //  int pcl_coordinates[3];
-  //  int pcl_cartesian_rank;
-  //  MPI_Comm_rank(CART_COMM_P, &pcl_cartesian_rank);
-  //  MPI_Cart_coords(CART_COMM_P, pcl_cartesian_rank, 3, pcl_coordinates);
-  //
-  // This seems to be assumed elsewhere in the code.
-  // We need to eliminate this assumption.
-  // This becomes important if we want
-  // a running program to have more than one
-  // mesh and processor topology.
-  // The MPI rank is for system-level code, e.g.
-  // to identify the process from which debug is coming.
-  // The cartesian rank is for application-level code.
+  // Keep the rank and coordinate order identical in both communicators.
+  MPI_Cart_create(old_comm, 3, dims, periods, 0, &CART_COMM);
+  MPI_Cart_create(old_comm, 3, dims, periods_P, 0, &CART_COMM_P);
+  if (CART_COMM == MPI_COMM_NULL || CART_COMM_P == MPI_COMM_NULL)
+    eprintf("A process is outside the configured Cartesian topology.");
+  MPI_Comm_rank(CART_COMM, &cartesian_rank);
+  MPI_Comm_rank(CART_COMM_P, &particle_cartesian_rank);
+  MPI_Cart_coords(CART_COMM, cartesian_rank, 3, coordinates);
   assert_eq(cartesian_rank, MPIdata::get_rank());
-
-  if (CART_COMM_P != MPI_COMM_NULL) {
-    MPI_Comm_rank(CART_COMM_P, &particle_cartesian_rank);
-    MPI_Cart_shift(CART_COMM_P, XDIR, RIGHT, &xleft_neighbor_P,
-                   &xright_neighbor_P);
-    MPI_Cart_shift(CART_COMM_P, YDIR, RIGHT, &yleft_neighbor_P,
-                   &yright_neighbor_P);
-    MPI_Cart_shift(CART_COMM_P, ZDIR, RIGHT, &zleft_neighbor_P,
-                   &zright_neighbor_P);
+  for (int a = 0; a < 3; ++a) {
+    MPI_Cart_shift(CART_COMM, a, 1, &fieldNeighbours[2 * a],
+                   &fieldNeighbours[2 * a + 1]);
+    MPI_Cart_shift(CART_COMM_P, a, 1, &particleNeighbours[2 * a],
+                   &particleNeighbours[2 * a + 1]);
   }
-
-  _isPeriodicXlower_P = PERIODICX_P && (coordinates[0] == 0);
-  _isPeriodicXupper_P = PERIODICX_P && (coordinates[0] == dims[0] - 1);
-  _isPeriodicYlower_P = PERIODICY_P && (coordinates[1] == 0);
-  _isPeriodicYupper_P = PERIODICY_P && (coordinates[1] == dims[1] - 1);
-  _isPeriodicZlower_P = PERIODICZ_P && (coordinates[2] == 0);
-  _isPeriodicZupper_P = PERIODICZ_P && (coordinates[2] == dims[2] - 1);
-
-  _noXleftNeighbor_P = (xleft_neighbor_P == MPI_PROC_NULL);
-  _noXrghtNeighbor_P = (xright_neighbor_P == MPI_PROC_NULL);
-  _noYleftNeighbor_P = (yleft_neighbor_P == MPI_PROC_NULL);
-  _noYrghtNeighbor_P = (yright_neighbor_P == MPI_PROC_NULL);
-  _noZleftNeighbor_P = (zleft_neighbor_P == MPI_PROC_NULL);
-  _noZrghtNeighbor_P = (zright_neighbor_P == MPI_PROC_NULL);
-
-  _isBoundaryProcess_P = _noXleftNeighbor_P || _noXrghtNeighbor_P ||
-                         _noYleftNeighbor_P || _noYrghtNeighbor_P ||
-                         _noZleftNeighbor_P || _noZrghtNeighbor_P;
 }
 /** destructor */
 VCtopology3D::~VCtopology3D() {
@@ -166,7 +84,8 @@ void VCtopology3D::Print() {
   cout << endl;
   cout << "Virtual Cartesian Processors Topology" << endl;
   cout << "-------------------------------------" << endl;
-  cout << "Processors grid: " << XLEN << "x" << YLEN << "x" << ZLEN << endl;
+  cout << "Processors grid: " << dims[0] << "x" << dims[1] << "x" << dims[2]
+       << endl;
   cout << "Periodicity X: " << periods[0] << endl;
   cout << "Periodicity Y: " << periods[1] << endl;
   cout << "Periodicity Z: " << periods[2] << endl;
@@ -179,9 +98,11 @@ void VCtopology3D::PrintMapping() {
   cout << "----------------------" << endl;
   cout << "Coordinates: X = " << coordinates[0] << "; Y = " << coordinates[1]
        << "; Z = " << coordinates[2] << endl;
-  cout << "Neighbors: xLeft = " << xleft_neighbor
-       << "; xRight = " << xright_neighbor << "; yLeft = " << yleft_neighbor
-       << "; yRight = " << yright_neighbor << "; zLeft = " << zleft_neighbor
-       << "; zRight = " << zright_neighbor << endl;
+  cout << "Neighbors: xLeft = " << neighbour(FACE_XL)
+       << "; xRight = " << neighbour(FACE_XR)
+       << "; yLeft = " << neighbour(FACE_YL)
+       << "; yRight = " << neighbour(FACE_YR)
+       << "; zLeft = " << neighbour(FACE_ZL)
+       << "; zRight = " << neighbour(FACE_ZR) << endl;
   cout << endl;
 }

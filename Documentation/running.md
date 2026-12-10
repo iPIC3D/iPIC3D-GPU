@@ -5,10 +5,10 @@
 ## Command line
 
 ```text
-iPIC3D [input file] [restart | restart=latest | restart=A | restart=B | restart A | restart B]
+iPIC3D [input file] [restart | restart=latest | restart=A | restart=B | restart A | restart B] [--check]
 ```
 
-The arguments may come in any order. Without an input file the code reads `inputfile`. A second input file, a repeated `restart` or an unknown slot stops the run with a usage message. See [Restart](restart.md). The README has an [example](../README.md#run), and an input file can be checked first with the [input check](tools.md#input-check).
+The arguments may come in any order. Without an input file the code reads `inputfile`. A second input file, a repeated `restart` or an unknown slot stops the run with a usage message. See [Restart](restart.md). The README has an [example](../README.md#run). With `--check` the code only checks the input and stops, on one process without a GPU: see the [input check](tools.md#input-check).
 
 The *Check Simulation Constraints* block of the startup report is advisory: the implicit scheme (`th` ≥ 0.5) does not need c·dt/dx < 1, and none of its lines stops the run, even those that say so.
 

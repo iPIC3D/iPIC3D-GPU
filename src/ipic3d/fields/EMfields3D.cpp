@@ -47,6 +47,9 @@ using namespace iPic3D;
 namespace {
 /** Relative round-off margin on the squared radius of the field masks. */
 constexpr double kPlanetRadiusMargin = 1e-12;
+/** The codes of the host ghost fill (BCface): a copy of the first cell
+ *  (Neumann 0) or 0 (Dirichlet 0, first order). */
+constexpr int kHostGhostCopy = 2, kHostGhostZero = 1;
 
 /** Mean square thermal speed (uth^2 + vth^2 + wth^2) / 3 of species s. */
 double thermalSpeed2(const Collective* col, int s) {
@@ -168,13 +171,6 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
   qom = AlignedAllocPinned(double, ns); // copied to the device (d_qom)
   for (int i = 0; i < ns; i++)
     qom[i] = col->getQOM(i);
-  // boundary conditions: EM fields
-  bcEMfaceXright = col->getBcEMfaceXright();
-  bcEMfaceXleft = col->getBcEMfaceXleft();
-  bcEMfaceYright = col->getBcEMfaceYright();
-  bcEMfaceYleft = col->getBcEMfaceYleft();
-  bcEMfaceZright = col->getBcEMfaceZright();
-  bcEMfaceZleft = col->getBcEMfaceZleft();
   // GEM challenge parameters
   B0x = col->getB0x();
   B0y = col->getB0y();
@@ -415,77 +411,23 @@ void EMfields3D::adjustNonPeriodicHeatFlux(int is) {
 }
 
 void EMfields3D::ConstantChargeOpenBC() {
-  const VirtualTopology3D* vct = &get_vct();
-  const Grid* grid = &get_grid();
-
-  double ff;
-
-  int nx = grid->getNXN();
-  int ny = grid->getNYN();
-  int nz = grid->getNZN();
-
+  const FieldBoundarySpec& S = bc_.spec();
+  const int* n = S.nodes;
   for (int is = 0; is < ns; is++) {
-
-    ff = qom[is] / fabs(qom[is]);
-
-    if (vct->getXleft_neighbor() == MPI_PROC_NULL && (bcEMfaceXleft == 2)) {
-      for (int j = 0; j < ny; j++)
-        for (int k = 0; k < nz; k++) {
-          rhons[is][0][j][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][1][j][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][2][j][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][3][j][k] = ff * rhoINIT[is] / FourPI;
-        }
-    }
-
-    if (vct->getXright_neighbor() == MPI_PROC_NULL && (bcEMfaceXright == 2)) {
-      for (int j = 0; j < ny; j++)
-        for (int k = 0; k < nz; k++) {
-          rhons[is][nx - 4][j][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][nx - 3][j][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][nx - 2][j][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][nx - 1][j][k] = ff * rhoINIT[is] / FourPI;
-        }
-    }
-
-    if (vct->getYleft_neighbor() == MPI_PROC_NULL && (bcEMfaceYleft == 2)) {
-      for (int i = 0; i < nx; i++)
-        for (int k = 0; k < nz; k++) {
-          rhons[is][i][0][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][1][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][2][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][3][k] = ff * rhoINIT[is] / FourPI;
-        }
-    }
-
-    if (vct->getYright_neighbor() == MPI_PROC_NULL && (bcEMfaceYright == 2)) {
-      for (int i = 0; i < nx; i++)
-        for (int k = 0; k < nz; k++) {
-          rhons[is][i][ny - 4][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][ny - 3][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][ny - 2][k] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][ny - 1][k] = ff * rhoINIT[is] / FourPI;
-        }
-    }
-
-    if (vct->getZleft_neighbor() == MPI_PROC_NULL && (bcEMfaceZleft == 2)) {
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          rhons[is][i][j][0] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][j][1] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][j][2] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][j][3] = ff * rhoINIT[is] / FourPI;
-        }
-    }
-
-    if (vct->getZright_neighbor() == MPI_PROC_NULL && (bcEMfaceZright == 2)) {
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          rhons[is][i][j][nz - 4] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][j][nz - 3] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][j][nz - 2] = ff * rhoINIT[is] / FourPI;
-          rhons[is][i][j][nz - 1] = ff * rhoINIT[is] / FourPI;
-        }
+    const double value = qom[is] / fabs(qom[is]) * rhoINIT[is] / FourPI;
+    double* rho = &rhons[is][0][0][0];
+    for (int f = 0; f < kFaces; f++) {
+      if (!S.face[f].open())
+        continue;
+      // the four outer node planes of the face, whole along the other axes
+      const int a = faceAxis(f), first = faceHigh(f) ? n[a] - 4 : 0;
+      int lo[3] = {0, 0, 0}, hi[3] = {n[0] - 1, n[1] - 1, n[2] - 1};
+      lo[a] = first;
+      hi[a] = first + 3;
+      for (int i = lo[0]; i <= hi[0]; i++)
+        for (int j = lo[1]; j <= hi[1]; j++)
+          for (int k = lo[2]; k <= hi[2]; k++)
+            rho[((size_t)i * n[1] + j) * n[2] + k] = value;
     }
   }
 }
@@ -613,14 +555,6 @@ void EMfields3D::driftElectricField(double E0[3]) const {
   E0[0] = -(ve0 * B0z - we0 * B0y) / c;
   E0[1] = -(we0 * B0x - ue0 * B0z) / c;
   E0[2] = -(ue0 * B0y - ve0 * B0x) / c;
-}
-
-// =========================================================================
-//  Zero-gradient ghost node on the X-right outflow face (Maxwell operator)
-// =========================================================================
-
-int EMfields3D::operatorCellEnd() const {
-  return bc_.spec().outflowXright ? nxc - 1 : nxc - 2;
 }
 
 /**
@@ -1301,17 +1235,24 @@ void EMfields3D::initGEMHarris() {
             dBzc(nxc, nyc, nzc);
         nodesToCentres(tempXN, tempYN, tempZN, dBxc, dByc, dBzc);
         // The ghost cells of dB, which the curl reads on the face nodes: the
-        // halo and the codes of the cell B (Collective), the only host ghost
-        // fill, as the GPU and its FieldBoundary do not exist yet.
-        communicateCenterBC(nxc, nyc, nzc, dBxc, col->bcBx[0], col->bcBx[1],
-                            col->bcBx[2], col->bcBx[3], col->bcBx[4],
-                            col->bcBx[5], vct, this);
-        communicateCenterBC(nxc, nyc, nzc, dByc, col->bcBy[0], col->bcBy[1],
-                            col->bcBy[2], col->bcBy[3], col->bcBy[4],
-                            col->bcBy[5], vct, this);
-        communicateCenterBC(nxc, nyc, nzc, dBzc, col->bcBz[0], col->bcBz[1],
-                            col->bcBz[2], col->bcBz[3], col->bcBz[4],
-                            col->bcBz[5], vct, this);
+        // halo and, on the physical faces, the cell-B ghost rule of the
+        // boundary spec (copyMagneticGhost), by the host ghost fill, as the
+        // GPU arrays do not exist yet (the host library takes the faces high
+        // side first)
+        const auto centerBC = [&](arr3_double v, int component) {
+          const auto code = [&](int f) {
+            return copyMagneticGhost(bc_.spec().face[f].conductor(), component,
+                                     faceAxis(f))
+                       ? kHostGhostCopy
+                       : kHostGhostZero;
+          };
+          communicateCenterBC(nxc, nyc, nzc, v, code(FACE_XR), code(FACE_XL),
+                              code(FACE_YR), code(FACE_YL), code(FACE_ZR),
+                              code(FACE_ZL), vct, this);
+        };
+        centerBC(dBxc, 0);
+        centerBC(dByc, 1);
+        centerBC(dBzc, 2);
         eqValue(0.0, tempXN, nxn, nyn, nzn);
         eqValue(0.0, tempYN, nxn, nyn, nzn);
         eqValue(0.0, tempZN, nxn, nyn, nzn);

@@ -22,6 +22,9 @@
  *   wall-time    wallTime against the roots of exact quadratics
  *   no-wall      pushWithWalls without walls is the free push, bitwise
  *   relativistic the relativistic push with walls: inside, gamma kept
+ *   inflow-crossing the planes of the open-inflow layers a push crosses
+ *                (inflowCrossing, inflowTransit): at edges, after a
+ *                reflection, and between two layers through the box
  *   stopped      a push that deletes the particle stops the step
  */
 
@@ -335,6 +338,53 @@ int testWallTime() {
   return check(worst < 1e-12, "not the root of the quadratic");
 }
 
+int testInflowCrossing() {
+  const real edge[] = {3, 13, 3, 13, 3, 13};
+  int bad = 0;
+  // The end point is in two layers. The second axis' plane is reached
+  // first on exit and last on reverse entry.
+  for (int first = 0; first < 4; ++first) {
+    for (int second = 2 * (first / 2 + 1); second < 6; ++second) {
+      real box[] = {7.75, 7.75, 7.75}, layer[] = {8.75, 8.75, 8.75}, hit[3];
+      const int a = first / 2, b = second / 2, tangent = 3 - a - b;
+      const int signA = first % 2 ? 1 : -1, signB = second % 2 ? 1 : -1;
+      box[a] = edge[first] - 0.75 * signA;
+      box[b] = edge[second] - 0.25 * signB;
+      layer[a] = box[a] + signA;
+      layer[b] = box[b] + signB;
+      int face = inflowCrossing(box, layer, edge, hit);
+      bad +=
+          check(face == second && hit[b] == edge[second] && hit[tangent] == 8,
+                "wrong corner plane or tangential patch coordinate");
+      layer[b] = 2 * edge[second] - layer[b];
+      real next[3];
+      face = inflowCrossing(hit, layer, edge, next);
+      bad +=
+          check(face == first && next[a] == edge[first] && next[tangent] == 8.5,
+                "wrong second hit after sheath reflection");
+      // Start in the first layer and finish in the second. Moving their
+      // intersection times across one another toggles the transit.
+      real start[] = {8, 8, 8}, end[] = {8, 8, 8}, inside[3];
+      start[a] = edge[first] + 0.25 * signA;
+      end[a] = edge[first] - 0.75 * signA;
+      start[b] = edge[second] - 0.75 * signB;
+      end[b] = edge[second] + 0.25 * signB;
+      bad += check(inflowTransit(start, end, edge, inside) &&
+                       inflowCrossing(inside, start, edge, hit) == first &&
+                       inflowCrossing(inside, end, edge, hit) == second,
+                   "missed a transit between layers");
+      start[b] = edge[second] - 0.25 * signB;
+      end[b] = edge[second] + 0.75 * signB;
+      bad += check(!inflowTransit(start, end, edge, inside),
+                   "a corner touch counted as transit");
+      start[a] = edge[first] + 0.75 * signA;
+      bad += check(!inflowTransit(start, end, edge, inside),
+                   "a layer-only path entered the box");
+    }
+  }
+  return bad;
+}
+
 int testNoWall() {
   const real B[3] = {0.3 * kB, -0.5 * kB, kB}, E[3] = {1e-4, -2e-4, 3e-4};
   const bool wall[3] = {false, false, false};
@@ -393,10 +443,15 @@ int testStopped() {
 
 int main(int argc, char** argv) {
   const std::pair<const char*, int (*)()> cases[] = {
-      {"invariants", testInvariants}, {"box", testBox},
-      {"corner", testCorner},         {"turned-back", testTurnedBack},
-      {"narrow", testNarrow},         {"wall-time", testWallTime},
-      {"no-wall", testNoWall},        {"relativistic", testRelativistic},
+      {"invariants", testInvariants},
+      {"box", testBox},
+      {"corner", testCorner},
+      {"turned-back", testTurnedBack},
+      {"narrow", testNarrow},
+      {"wall-time", testWallTime},
+      {"no-wall", testNoWall},
+      {"relativistic", testRelativistic},
+      {"inflow-crossing", testInflowCrossing},
       {"stopped", testStopped}};
   std::string only;
   for (int i = 1; i + 1 < argc; i++)

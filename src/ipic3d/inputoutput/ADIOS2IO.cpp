@@ -151,7 +151,8 @@ void ADIOS2Manager::appendParticleOutput(
 }
 
 void ADIOS2Manager::writeRestartOutput(int cycle, const string& restartDir,
-                                       double planetCarriedCharge) {
+                                       double planetCarriedCharge,
+                                       const SheathCheckpoint& sheath) {
   if (restartOptions.empty())
     return;
 
@@ -176,6 +177,16 @@ void ADIOS2Manager::writeRestartOutput(int cycle, const string& restartDir,
   engineRestart.Put<double>(
       _variableHelper<double>(ioRestart, RestartCheckpoint::planetChargeName),
       planetCarriedCharge);
+  if (!sheath.layout.empty()) {
+    const size_t ints = sheath.layout.size(), values = sheath.state.size();
+    engineRestart.Put<int>(
+        _variableHelper<int>(ioRestart, kSheathLayoutName, {ints}, {0}, {ints}),
+        sheath.layout.data(), adios2::Mode::Sync);
+    engineRestart.Put<double>(_variableHelper<double>(ioRestart,
+                                                      kSheathStateName,
+                                                      {values}, {0}, {values}),
+                              sheath.state.data(), adios2::Mode::Sync);
+  }
 
   engineRestart.EndStep();
   engineRestart.Close();

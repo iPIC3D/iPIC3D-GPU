@@ -118,7 +118,7 @@ struct GridFields {
 // ======= End inline mover helpers =======
 
 /** Classify a moved particle (see the departure classification below). */
-template <bool kOutflow>
+template <bool kOpenFaces>
 static __device__ void
 prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
                       commonType xstart, commonType ystart, commonType zstart,
@@ -339,6 +339,10 @@ static __device__ WALL_PUSH_INLINING WallPush pushAgainWithWalls(
  * subcycled relativistic, then the final state to the SoA and the departure
  * classification.
  *
+ * kOpenFaces: the rank has open faces whose rules follow the push from its
+ * start to its end, the open outflow faces (their copies) or the sheath of
+ * the open-inflow faces (launchMover); the other kernels hold neither.
+ *
  * A particle whose push ends beyond a reflecting wall is left untouched to
  * the wall pass (kWallPass), which pushes the particles of
  * moverParameter::wallList with the walls.  Few particles reach a wall in a
@@ -346,7 +350,7 @@ static __device__ WALL_PUSH_INLINING WallPush pushAgainWithWalls(
  * of their neighbours through the wall loop.  A particle the list has no
  * room for is pushed again here.
  */
-template <bool kRelativistic, bool kWallPass, bool kOutflow>
+template <bool kRelativistic, bool kWallPass, bool kOpenFaces>
 __device__ __forceinline__ void
 moveParticle(const moverParameter* moverParam,
              cudaTypeArray1<cudaFieldType> fieldForPcls,
@@ -399,10 +403,11 @@ moveParticle(const moverParameter* moverParam,
   if (how == PushEnd::Deleted)
     return;
 
-  // The open outflow faces need the position before the push: the SoA holds
-  // it until the write below.
+  // The open outflow faces and the sheath of the open-inflow faces need the
+  // position before the push, to find the planes the push crossed: the SoA
+  // holds it until the write below.
   commonType xstart = end.x[0], ystart = end.x[1], zstart = end.x[2];
-  if constexpr (kOutflow) {
+  if constexpr (kOpenFaces) {
     xstart = pclsArray->getX()[pidx];
     ystart = pclsArray->getY()[pidx];
     zstart = pclsArray->getZ()[pidx];
@@ -417,49 +422,49 @@ moveParticle(const moverParameter* moverParam,
   pclsArray->getW()[pidx] = end.v[2];
 
   // prepare the departure array
-  prepareDepartureArray<kOutflow>(end.x[0], end.x[1], end.x[2], xstart, ystart,
-                                  zstart, pidx, moverParam, grid);
+  prepareDepartureArray<kOpenFaces>(end.x[0], end.x[1], end.x[2], xstart,
+                                    ystart, zstart, pidx, moverParam, grid);
 }
 
 // Keep the regular mover's launch bounds; the wall pass has its own register
 // budget.
-template <bool kOutflow>
+template <bool kOpenFaces>
 __global__ void MOVER_LAUNCH_BOUNDS
 moverKernel(const KERNEL_CONSTANT moverParameter mover,
             cudaTypeArray1<cudaFieldType> fields,
             const KERNEL_CONSTANT grid3DCUDA grid) {
-  moveParticle<false, false, kOutflow>(&mover, fields, &grid);
+  moveParticle<false, false, kOpenFaces>(&mover, fields, &grid);
 }
 
-template <bool kOutflow>
+template <bool kOpenFaces>
 __global__ void MOVER_LAUNCH_BOUNDS
 moverSubcyclesKernel(const KERNEL_CONSTANT moverParameter mover,
                      cudaTypeArray1<cudaFieldType> fields,
                      const KERNEL_CONSTANT grid3DCUDA grid) {
-  moveParticle<true, false, kOutflow>(&mover, fields, &grid);
+  moveParticle<true, false, kOpenFaces>(&mover, fields, &grid);
 }
 
-template <bool kRelativistic, bool kOutflow>
+template <bool kRelativistic, bool kOpenFaces>
 __global__ void moverWallsKernel(const KERNEL_CONSTANT moverParameter mover,
                                  cudaTypeArray1<cudaFieldType> fields,
                                  const KERNEL_CONSTANT grid3DCUDA grid) {
-  moveParticle<kRelativistic, true, kOutflow>(&mover, fields, &grid);
+  moveParticle<kRelativistic, true, kOpenFaces>(&mover, fields, &grid);
 }
 
-template <bool kRelativistic, bool kOutflow>
+template <bool kRelativistic, bool kOpenFaces>
 static void launchMoverPasses(const moverParameter& mover,
                               cudaTypeArray1<cudaFieldType> fields,
                               const grid3DCUDA& grid, uint32_t nop,
                               cudaStream_t stream) {
-  const auto kernel =
-      kRelativistic ? moverSubcyclesKernel<kOutflow> : moverKernel<kOutflow>;
+  const auto kernel = kRelativistic ? moverSubcyclesKernel<kOpenFaces>
+                                    : moverKernel<kOpenFaces>;
   kernel<<<getGridSize(nop, uint32_t{kMoverBlockSize}), kMoverBlockSize, 0,
            stream>>>(mover, fields, grid);
   // The wall pass: the particles the mover left at a reflecting wall, then
   // the list is emptied for the next cycle.
   if (mover.doReflect) {
     if (mover.wallCapacity)
-      moverWallsKernel<kRelativistic, kOutflow>
+      moverWallsKernel<kRelativistic, kOpenFaces>
           <<<getGridSize(mover.wallCapacity, uint32_t{kMoverBlockSize}),
              kMoverBlockSize, 0, stream>>>(mover, fields, grid);
     cudaErrChk(cudaMemsetAsync(&mover.counters->wallCount, 0, sizeof(uint32_t),
@@ -473,12 +478,13 @@ void launchMover(const moverParameter& mover,
                  uint32_t nop, bool relativistic, cudaStream_t stream) {
   if (!nop)
     return;
+  const bool openFaces = mover.doOpenBC || mover.sheath.faces;
   if (relativistic) {
-    if (mover.doOpenBC)
+    if (openFaces)
       launchMoverPasses<true, true>(mover, fields, grid, nop, stream);
     else
       launchMoverPasses<true, false>(mover, fields, grid, nop, stream);
-  } else if (mover.doOpenBC) {
+  } else if (openFaces) {
     launchMoverPasses<false, true>(mover, fields, grid, nop, stream);
   } else {
     launchMoverPasses<false, false>(mover, fields, grid, nop, stream);
@@ -510,6 +516,180 @@ deleteRepopulateInjection(commonType xpcl, commonType ypcl, commonType zpcl,
                            (ypcl < edge[FACE_YL]) | (ypcl > edge[FACE_YR]) |
                            (zpcl < edge[FACE_ZL]) | (zpcl > edge[FACE_ZR]);
   return insideLayer ? departureArrayElementType::DELETE : 0;
+}
+
+/** The open-inflow layer a position lies in, the first in Face order where
+ *  layers overlap, or -1 outside them. */
+static __device__ int repopulationFace(commonType x, commonType y, commonType z,
+                                       const moverParameter* mover) {
+  if (!mover->doInflow)
+    return -1;
+  const auto& edge = mover->repopulateBoundary;
+  return BCparticles::departureFace(x, y, z, edge[FACE_XL], edge[FACE_XR],
+                                    edge[FACE_YL], edge[FACE_YR], edge[FACE_ZL],
+                                    edge[FACE_ZR]);
+}
+
+/** The entry of the sheath arrays of the patch of open-inflow face `face`
+ *  that holds the point (x, y, z) of its inner plane.  A point beyond the
+ *  rank's cells along an axis of the face counts for the rank's last patch
+ *  there. */
+static __device__ int sheathPatch(int face, commonType x, commonType y,
+                                  commonType z,
+                                  const moverParameter* moverParam,
+                                  const grid3DCUDA* grid) {
+  const SheathLayout& layout = moverParam->sheath;
+  // the position in the rank's cells
+  const commonType at[3] = {(x - grid->xStart) * grid->invdx,
+                            (y - grid->yStart) * grid->invdy,
+                            (z - grid->zStart) * grid->invdz};
+  const int axis = faceAxis(face);
+  const int b = slowAxis(axis), c = fastAxis(axis);
+  const auto localPatch = [&](int d) {
+    const int cell = min(max((int)floor(at[d]), 0), layout.cells[d] - 1);
+    return sheathPatchOf(layout.cellStart[d] + cell, layout.boxStart[d],
+                         layout.boxPatches[d]) -
+           layout.patchStart[d];
+  };
+  return layout.entry(moverParam->sheathFirst[face], face, localPatch(b),
+                      localPatch(c));
+}
+
+/**
+ * @brief The sheath of the layer face whose inner plane a push crosses, from
+ * `box` to `layer` (a particle that leaves the box) or the reverse
+ * (`entering`).
+ *
+ * Both directions use the same plane, patch and signed charge.  A crossing
+ * where the particle had already left the domain (beyond an outflow or exit
+ * face, at the point where the segment meets the plane) is not one: a
+ * leaving particle passes, an entering one is deleted.  Inside the copy band
+ * of an open outflow face the sheath does not act: a particle turned back
+ * there would stay in the band and make a copy each time it crossed the edge
+ * of the band inward.  Otherwise, on a face with a sheath, the step φ of the
+ * patch acts on the normal velocity v_n at the end of the push:
+ *  - a leaving particle with v_n^2/2 + (q/m) φ < 0 is turned back (reflected
+ *    by the caller), any sign of charge;
+ *  - an entering particle with q < 0 and v_n^2/2 < (q/m) φ is turned back
+ *    (deleted, returned to the layer); one that enters where (q/m) φ > 0 is
+ *    slowed to sqrt(v_n^2 - 2 (q/m) φ).  Ions always enter as they are.
+ * The patch adds |q| to the charge that reached its edge, and the charge the
+ * box gained (+q entering, -q leaving) if the particle crossed.
+ *
+ * @param box A point of the segment in the box.
+ * @param layer A point of the segment in the layers.
+ * @param hit Out: the point where the segment meets the plane.
+ * @return The face if the particle is turned back, else -1.
+ */
+template <bool entering>
+static __device__ int
+blockedInflowFace(const commonType box[3], const commonType layer[3],
+                  commonType hit[3], uint32_t pidx, const moverParameter* mover,
+                  const grid3DCUDA* grid) {
+  const int face = inflowCrossing(box, layer, mover->repopulateBoundary, hit);
+  if (!(mover->sheath.faces & (1 << face)))
+    return -1;
+  const commonType low[] = {grid->xStart, grid->yStart, grid->zStart};
+  const commonType high[] = {grid->xEnd, grid->yEnd, grid->zEnd};
+  bool band = false;
+  for (int f = 0; f < kFaces; ++f) {
+    const int d = faceAxis(f);
+    const bool outflow = mover->outflow[f];
+    if (!outflow && !(mover->exitDestinations & (1u << (f + 1))))
+      continue;
+    const commonType plane =
+        outflow ? mover->deleteBoundary[f] : (faceHigh(f) ? high[d] : low[d]);
+    if (faceHigh(f) ? hit[d] > plane : hit[d] < plane)
+      return entering ? face : -1; // the particle left the domain first
+    band |= outflow && (faceHigh(f) ? hit[d] >= mover->openBoundary[f]
+                                    : hit[d] <= mover->openBoundary[f]);
+  }
+  if (band)
+    return -1;
+
+  const int patch = sheathPatch(face, hit[0], hit[1], hit[2], mover, grid);
+  const auto particles = mover->pclsArray;
+  const double q = particles->getQ()[pidx];
+  atomicAdd(&mover->sheathExchange[patch], fabs(q));
+  if (!entering || mover->qom < 0) {
+    const int axis = faceAxis(face);
+    auto* velocity = axis == 0   ? particles->getU()
+                     : axis == 1 ? particles->getV()
+                                 : particles->getW();
+    const commonType vn = velocity[pidx];
+    const commonType step = mover->qom * mover->sheathPotential[patch];
+    if (0.5 * vn * vn < (entering ? step : -step)) {
+      if (!entering)
+        velocity[pidx] = -vn;
+      return face;
+    }
+    if (entering && step > 0)
+      velocity[pidx] = copysign(sqrt(fmax(0.0, vn * vn - 2 * step)), vn);
+  }
+  atomicAdd(&mover->sheathGain[patch], entering ? q : -q);
+  return -1;
+}
+
+/** A particle of the box that ends its push at `pos` in the layers: false if
+ *  the sheaths turn it back into the box, true if it leaves.  Each time it
+ *  is turned back, its position (in the SoA and in `pos`) is mirrored across
+ *  the plane it met, and the rest of the segment, from the point where it
+ *  met it (`box`), is tested again while it ends in a layer. */
+static __device__ bool leavesThroughInflow(commonType box[3], commonType pos[3],
+                                           uint32_t pidx,
+                                           const moverParameter* mover,
+                                           const grid3DCUDA* grid) {
+  do {
+    commonType hit[3];
+    const int face = blockedInflowFace<false>(box, pos, hit, pidx, mover, grid);
+    if (face < 0)
+      return true;
+    const int axis = faceAxis(face);
+    pos[axis] = 2 * hit[axis] - pos[axis];
+    auto p = mover->pclsArray;
+    (axis == 0   ? p->getX()
+     : axis == 1 ? p->getY()
+                 : p->getZ())[pidx] = pos[axis];
+    for (int d = 0; d < 3; ++d)
+      box[d] = hit[d];
+  } while (repopulationFace(pos[0], pos[1], pos[2], mover) >= 0);
+  return false;
+}
+
+/**
+ * @brief Whether a particle that crossed the inner plane of an open-inflow
+ * layer in its push is deleted, with the sheath of the open-inflow faces
+ * (moverParameter::sheath).
+ *
+ * A particle that ends in a layer leaves the box, unless the sheath turns it
+ * back (leavesThroughInflow), and one that starts in a layer and ends in the
+ * box enters it, unless the sheath turns it back.  A push between two
+ * layers that passes through the box does both; one within the layers
+ * (from one layer to the same, or past the box) is deleted.
+ *
+ * @param pos In: the position after the push; out: after the reflections.
+ * @param start The position before the push.
+ * @return True if the particle is deleted.
+ */
+static __device__ bool sheathDeletes(commonType pos[3],
+                                     const commonType start[3], uint32_t pidx,
+                                     const moverParameter* moverParam,
+                                     const grid3DCUDA* grid) {
+  const int to = repopulationFace(pos[0], pos[1], pos[2], moverParam);
+  const int from = repopulationFace(start[0], start[1], start[2], moverParam);
+  commonType hit[3];
+  if (to < 0)
+    return from >= 0 && blockedInflowFace<true>(pos, start, hit, pidx,
+                                                moverParam, grid) >= 0;
+  if (from == to)
+    return true;
+  commonType box[] = {start[0], start[1], start[2]};
+  if (from >= 0 &&
+      !inflowTransit(start, pos, moverParam->repopulateBoundary, box))
+    return true;
+  return (from >= 0 && blockedInflowFace<true>(box, start, hit, pidx,
+                                               moverParam, grid) >= 0) ||
+         leavesThroughInflow(box, pos, pidx, moverParam, grid);
 }
 
 /**
@@ -709,13 +889,33 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
 
 // ======= Departure classification =======
 
+/** Whether the coordinates of a position lie in the ranges `first`, `span`
+ *  of MoverBoundaries (its interior, or clear of its open faces), from
+ *  their high words: integer operations (see isfinite_fast). */
+static __device__ __forceinline__ bool inWordRanges(commonType x, commonType y,
+                                                    commonType z,
+                                                    const int first[3],
+                                                    const unsigned span[3]) {
+  const auto inside = [&](commonType coordinate, int a) {
+    return unsigned(__double2hiint(coordinate)) - unsigned(first[a]) < span[a];
+  };
+  return inside(x, 0) & inside(y, 1) & inside(z, 2);
+}
+
 /**
  * @brief Finalize departure metadata for one moved particle.
  *
- * The routine applies, in order, open-boundary outflow handling, repopulation
- * injection deletion, planet absorption, and regular domain-exit checks
+ * The routine applies, in order, repopulation-layer deletion (with the sheath
+ * of the open-inflow faces, if a face has one), open-boundary outflow
+ * handling, planet absorption, and regular domain-exit checks
  * (exchangeDestination, with its periodic wrap). Any non-staying destination
  * is registered in the matching hashed-sum bucket.
+ *
+ * Two integer tests on the high words of the coordinates
+ * (MoverBoundaries::interiorFirst, openClearFirst) spare most particles the
+ * double-precision compares of those rules: a particle in the interior of
+ * the rank meets only the planet's, and one clear of the open faces skips
+ * theirs.  The tests never pass a particle a rule applies to.
  *
  * @param xpcl Particle x position after the mover.
  * @param ypcl Particle y position after the mover.
@@ -727,7 +927,7 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
  * @param moverParam The mover parameters of the species.
  * @param grid The grid descriptor.
  */
-template <bool kOutflow>
+template <bool kOpenFaces>
 static __device__ void
 prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
                       commonType xstart, commonType ystart, commonType zstart,
@@ -736,29 +936,68 @@ prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
   departureArrayElementType* const departureArray = moverParam->departureArray;
   hashedSum* const hashedSumArray = moverParam->hashedSumArray;
 
-  // Safety: NaN positions bypass all comparison-based boundary checks
-  // (IEEE 754: NaN < x and NaN > x are both false), so a NaN particle
-  // would fall through to STAY and deposit NaN into the moments array.
-  if (!isfinite(xpcl) || !isfinite(ypcl) || !isfinite(zpcl)) {
-    markForDeletion(moverParam, pidx);
-    return;
-  }
-
   departureArrayElementType element;
 
   do {
-
-    if constexpr (kOutflow) {
-      element.dest = deleteAppendOpenBCOutflow(xpcl, ypcl, zpcl, xstart, ystart,
-                                               zstart, pidx, moverParam, grid);
-      if (element.dest != 0)
-        break;
+    // Most particles stay in the interior of the rank, where no rule of its
+    // faces applies (with open faces: the whole push, from its start).  The
+    // others, the ones that are not finite among them, take the exact tests
+    // below.
+    bool interior = inWordRanges(xpcl, ypcl, zpcl, moverParam->interiorFirst,
+                                 moverParam->interiorSpan);
+    if constexpr (kOpenFaces)
+      interior &=
+          inWordRanges(xstart, ystart, zstart, moverParam->interiorFirst,
+                       moverParam->interiorSpan);
+    if (interior) {
+      element.dest = moverParam->insidePlanet(xpcl, ypcl, zpcl)
+                         ? departureArrayElementType::PLANET
+                         : 0;
+      break;
     }
 
-    // INJECT
-    element.dest = deleteRepopulateInjection(xpcl, ypcl, zpcl, moverParam);
-    if (element.dest != 0)
-      break;
+    // Safety: NaN positions bypass all comparison-based boundary checks
+    // (IEEE 754: NaN < x and NaN > x are both false), so a NaN particle
+    // would fall through to STAY and deposit NaN into the moments array.
+    if (!isfinite_fast(xpcl) || !isfinite_fast(ypcl) || !isfinite_fast(zpcl)) {
+      markForDeletion(moverParam, pidx);
+      return;
+    }
+
+    // The rules of the open faces, unless the push stayed clear of their
+    // planes: a particle that only left the rank's box through another face
+    bool clear = inWordRanges(xpcl, ypcl, zpcl, moverParam->openClearFirst,
+                              moverParam->openClearSpan);
+    if constexpr (kOpenFaces)
+      clear &= inWordRanges(xstart, ystart, zstart, moverParam->openClearFirst,
+                            moverParam->openClearSpan);
+    if (!clear) {
+      // The open-inflow layers first: a particle in a layer at an edge of
+      // the domain counts for its layer, not for the outflow face next to
+      // it.  With a sheath the crossings of the layer edges decide, and a
+      // particle turned back goes on from its mirrored position.
+      if (kOpenFaces && moverParam->sheath.faces) {
+        commonType pos[] = {xpcl, ypcl, zpcl};
+        const commonType start[] = {xstart, ystart, zstart};
+        element.dest = sheathDeletes(pos, start, pidx, moverParam, grid)
+                           ? departureArrayElementType::DELETE
+                           : 0;
+        xpcl = pos[0];
+        ypcl = pos[1];
+        zpcl = pos[2];
+      } else {
+        element.dest = deleteRepopulateInjection(xpcl, ypcl, zpcl, moverParam);
+      }
+      if (element.dest != 0)
+        break;
+
+      if constexpr (kOpenFaces) {
+        element.dest = deleteAppendOpenBCOutflow(
+            xpcl, ypcl, zpcl, xstart, ystart, zstart, pidx, moverParam, grid);
+        if (element.dest != 0)
+          break;
+      }
+    }
 
     if (moverParam->insidePlanet(xpcl, ypcl, zpcl)) {
       element.dest = departureArrayElementType::PLANET;
@@ -776,4 +1015,56 @@ prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
   }
 
   departureArray[pidx] = element;
+}
+
+// ======= Sheath of the open-inflow faces =======
+
+static __device__ __forceinline__ double sheathPotential(double level,
+                                                         double scale) {
+  return scale * sinh(level);
+}
+
+/** Restore the mover's cache once, before any species reads it. */
+__global__ void restoreSheathPotentialKernel(const SheathArrays sheath,
+                                             const double scale) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < sheath.count)
+    sheath[SheathField::Potential][i] =
+        sheathPotential(sheath[SheathField::Level][i], scale);
+}
+
+__global__ void sheathUpdateKernel(const SheathArrays sheath,
+                                   const double potentialScale,
+                                   const double chargeFloor,
+                                   const int cyclesCounted) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= sheath.count)
+    return;
+  const double gain = sheath[SheathField::Gain][i];
+  const double exchange = sheath[SheathField::Exchange][i];
+  sheath[SheathField::Gain][i] = 0.0;
+  sheath[SheathField::Exchange][i] = 0.0;
+  const double ledger = sheath[SheathField::Ledger][i] + gain;
+  // The move of the level, over the mean exchange of the cycles before (the
+  // cycle's own would weigh its net charge by its size, and bias the
+  // ledger), and limited: a burst cannot throw the level.  No move until
+  // that mean holds kSheathSettleCycles cycles.
+  const double before = sheath[SheathField::Mean][i];
+  const double move =
+      cyclesCounted < kSheathSettleCycles
+          ? 0.0
+          : fmin(fmax(kSheathGain * (gain + kSheathLedgerGain * ledger) /
+                          fmax(before, chargeFloor),
+                      -kSheathMaxMove),
+                 kSheathMaxMove);
+  const double level =
+      fmin(fmax(sheath[SheathField::Level][i] + move, -kSheathMaxLevel),
+           kSheathMaxLevel);
+  // the plain mean of the first cycles, then the running mean
+  const double weight = fmax(kSheathMeanWeight, 1.0 / (cyclesCounted + 1));
+  const double mean = before + weight * (exchange - before);
+  sheath[SheathField::Ledger][i] = ledger;
+  sheath[SheathField::Mean][i] = mean;
+  sheath[SheathField::Level][i] = level;
+  sheath[SheathField::Potential][i] = sheathPotential(level, potentialScale);
 }

@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -878,10 +880,6 @@ void ParticleSoAHost::sort_particles_parallel(int* cellCount, int* cellOffset) {
 
 // ======= Boundary-condition configuration queries =======
 
-int ParticleSoAHost::globalFaceCode(int f) const {
-  return vct_->particlePeriodic(faceAxis(f)) ? -1 : col_->getBcPface(f);
-}
-
 int ParticleSoAHost::openLayerCells(int f) const {
   const int a = faceAxis(f);
   const int local[] = {numCellsX_ - 2, numCellsY_ - 2, numCellsZ_ - 2};
@@ -900,8 +898,11 @@ MoverBoundaries ParticleSoAHost::moverBoundaries() const {
   const double end[] = {subdomainXend_, subdomainYend_, subdomainZend_};
   const auto inf = std::numeric_limits<cudaCommonType>::infinity();
   const auto unbounded = std::numeric_limits<cudaCommonType>::max();
+  // The faces whose rules the mover applies on this rank, an inflow layer or
+  // an outflow band: their inner plane is openBoundary
+  bool openFace[kFaces] = {};
   for (int f = 0; f < kFaces; ++f) {
-    const int a = faceAxis(f), code = globalFaceCode(f);
+    const int a = faceAxis(f), code = col_->particleFaceCode(f);
     const bool high = faceHigh(f),
                physical = vct_->neighbourP(f) == MPI_PROC_NULL;
     const bool mirror = physical && code == BCparticles::PERFECT_MIRROR;
@@ -926,6 +927,7 @@ MoverBoundaries ParticleSoAHost::moverBoundaries() const {
     b.doInflow |= inflow;
     b.repopulateBoundary[f] =
         inflow ? b.openBoundary[f] : (high ? unbounded : -unbounded);
+    openFace[f] = inflow || b.outflow[f];
     if (physical && code == BCparticles::EXIT)
       b.exitDestinations |= 1u << (f + 1);
     b.doReflect |= mirror;
@@ -933,6 +935,39 @@ MoverBoundaries ParticleSoAHost::moverBoundaries() const {
       b.reflectHi[a] = mirror ? end[a] : inf;
     else
       b.reflectLo[a] = mirror ? start[a] : -inf;
+  }
+  // The ranges of the mover's integer tests: per axis, between the planes of
+  // the open faces (the inner edge of an inflow layer or of an outflow
+  // band), and those and the rank's box
+  const auto highWord = [](double x) {
+    std::int64_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    return std::int64_t(bits >> 32);
+  };
+  // the high words strictly between those of low and high (which a range
+  // without a plane on that side replaces by the least or largest word)
+  const auto wordRange = [&](bool hasLow, double low, bool hasHigh, double high,
+                             int& first, unsigned& span) {
+    const std::int64_t least = std::numeric_limits<int>::min(),
+                       largest = std::numeric_limits<int>::max();
+    const std::int64_t from = hasLow ? highWord(low) + 1 : least;
+    const std::int64_t to = hasHigh ? highWord(high) - 1 : largest;
+    const bool ordered = (!hasLow || low >= 0) && (!hasHigh || high >= 0);
+    first = int(from);
+    span = ordered && to >= from
+               ? unsigned(std::min<std::int64_t>(
+                     to - from + 1, std::numeric_limits<unsigned>::max()))
+               : 0u;
+  };
+  for (int a = 0; a < 3; ++a) {
+    const int lowFace = 2 * a, highFace = 2 * a + 1;
+    const bool hasLow = openFace[lowFace], hasHigh = openFace[highFace];
+    const double low = b.openBoundary[lowFace], high = b.openBoundary[highFace];
+    wordRange(hasLow, low, hasHigh, high, b.openClearFirst[a],
+              b.openClearSpan[a]);
+    wordRange(true, hasLow ? std::max(low, start[a]) : start[a], true,
+              hasHigh ? std::min(high, end[a]) : end[a], b.interiorFirst[a],
+              b.interiorSpan[a]);
   }
   // Both faces of an axis wrap only on the one rank along it: its own
   // periodic neighbour.

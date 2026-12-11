@@ -35,6 +35,7 @@
 #include <string>
 using std::string;
 
+#include "BenchmarkMode.h"
 #include "ExosphereIonization.h"
 #include "HeatFluxComponents.h"
 #include "OutputTagConfig.h" // ParticleOutputArrays
@@ -46,7 +47,7 @@ using std::string;
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
 #include "injectionKernel.cuh"
-#include "moverKernel.cuh"
+#include "moverSheath.cuh"
 #include "particleArrayCUDA.cuh"
 #include "particleControlKernel.cuh"
 #include "particleExchange.cuh"
@@ -195,6 +196,23 @@ public:
    * @param cycle Current simulation cycle, or -1 for pre-loop initialization.
    */
   void MomentsAwait(int cycle = -1);
+
+  // ======= Sheath of the open-inflow faces (OpenFaceSheath) =======
+  /** The patches of the faces of this rank that have a sheath, their device
+   *  arrays and the mover's view of them; on a restart the state of the
+   *  checkpoint (RestartReader::readOpenFaceSheath, with a warning when it
+   *  does not restore every patch of a rank).  Every rank calls it, after the
+   *  mover parameters exist. */
+  void initOpenFaceSheath();
+#if IPIC3D_COMPILE_DISK_OUTPUT
+  /** The net charge each face gained through its sheath, and the mean,
+   *  least and largest step in thermal energies, over all ranks to the log
+   *  of rank 0 (every rank calls it). */
+  void reportOpenFaceSheath(int cycle);
+  /** The sheath of this rank for its checkpoint file, after the update of
+   *  the last cycle: empty without patches. */
+  SheathCheckpoint sheathCheckpoint();
+#endif
 
   // ======= Output and diagnostics =======
   /**
@@ -563,6 +581,23 @@ private:
   double planetDiagRankCycles;     // cycles with planet hits on this rank
   int planetDiagCyclesAccumulated; // cycles since the last write
   string planetDiagFile;
+
+  // ======= Sheath of the open-inflow faces (OpenFaceSheath) =======
+  // One potential step per patch of the faces of this rank, on the device,
+  // saved in the rank's checkpoint file
+  MoverSheath sheath_;
+#if IPIC3D_COMPILE_DISK_OUTPUT
+  /** Copy the requested planes into sheathHost_ and return the number of values
+   * copied. */
+  std::size_t sheathStateD2H(SheathFieldRange fields, cudaStream_t stream);
+#endif
+  PinnedVector<double> sheathHost_;   // host copy of the state
+  int sheathCycles_ = 0;              // cycles in the mean charge exchanged
+  double sheathPotentialScale_ = 0.0; // potential scale of the steps
+  // thermal energy per charge of the reference species, the unit of the
+  // reported steps, and the charge of one of its macro-particles
+  double sheathThermalPotential_ = 0.0;
+  double sheathChargeFloor_ = 0.0;
 };
 
 } // namespace iPic3D

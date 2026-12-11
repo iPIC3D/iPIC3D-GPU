@@ -13,6 +13,7 @@
 #include "CUDA/planetKernel.cuh" // PlanetCharge
 #include "Grid3DCU.h"
 #include "MPIdata.h"
+#include "OpenFaceSheath.h"
 #include "RestartRemapPlan.h"
 #include "VCtopology3D.h"
 #include "debug.h"    // eprintf
@@ -1111,6 +1112,182 @@ bool readHdf5PlanetCharge(const std::string& path, double& value) {
 }
 #endif
 
+// The sheath of the open-inflow faces of a source rank: false if its file
+// has none.  A present array of another type or shape is a checkpoint error.
+#if defined(USE_ADIOS2) || !defined(NO_HDF5)
+bool hasSheathRecord(bool layout, bool state, const std::string& file) {
+  if (layout != state)
+    eprintf("Incomplete sheath checkpoint in %s: missing %s", file.c_str(),
+            layout ? kSheathStateName : kSheathLayoutName);
+  return layout;
+}
+#endif
+
+#ifdef USE_ADIOS2
+template <class T>
+bool getAdiosArray(adios2::IO& io, adios2::Engine& engine, const char* name,
+                   const std::string& file, std::vector<T>& values) {
+  if (io.VariableType(name).empty())
+    return false;
+  auto var = io.InquireVariable<T>(name);
+  if (!var || var.ShapeID() != adios2::ShapeID::GlobalArray ||
+      var.Shape().size() != 1) {
+    eprintf("Expected a one-dimensional array for %s in %s", name,
+            file.c_str());
+  }
+  values.resize(var.Shape()[0]);
+  var.SetSelection({adios2::Dims{0}, adios2::Dims{values.size()}});
+  engine.Get(var, values.data(), adios2::Mode::Sync);
+  return true;
+}
+
+bool readAdiosSheath(const std::string& file, int cycle,
+                     SheathCheckpoint& sheath) {
+  adios2::ADIOS adios;
+  auto io = adios.DeclareIO("SheathRestart");
+  io.SetEngine("BP5");
+  auto engine = io.Open(file, adios2::Mode::Read);
+  if (!beginLastAdiosStep(engine, cycle)) {
+    eprintf("No readable ADIOS2 restart step in %s", file.c_str());
+  }
+  const bool layout =
+      getAdiosArray(io, engine, kSheathLayoutName, file, sheath.layout);
+  const bool state =
+      getAdiosArray(io, engine, kSheathStateName, file, sheath.state);
+  engine.EndStep();
+  engine.Close();
+  return hasSheathRecord(layout, state, file);
+}
+#endif
+
+#ifndef NO_HDF5
+template <class T>
+bool readHdf5Array(hid_t file, const char* name, hid_t memoryType,
+                   H5T_class_t typeClass, const std::string& path,
+                   std::vector<T>& values) {
+  const htri_t found = H5Lexists(file, name, H5P_DEFAULT);
+  if (found < 0) {
+    eprintf("Could not look up %s in %s", name, path.c_str());
+  }
+  if (!found)
+    return false;
+  const hid_t dataset = H5Dopen2(file, name, H5P_DEFAULT);
+  const hid_t space = H5Dget_space(dataset);
+  const hid_t type = H5Dget_type(dataset);
+  if (space < 0 || type < 0 || H5Tget_class(type) != typeClass ||
+      H5Tget_size(type) != sizeof(T) ||
+      H5Sget_simple_extent_ndims(space) != 1) {
+    eprintf("Expected a one-dimensional array for %s in %s", name,
+            path.c_str());
+  }
+  values.resize(H5Sget_simple_extent_npoints(space));
+  if (!values.empty() && H5Dread(dataset, memoryType, H5S_ALL, H5S_ALL,
+                                 H5P_DEFAULT, values.data()) < 0) {
+    eprintf("Could not read %s in %s", name, path.c_str());
+  }
+  H5Tclose(type);
+  H5Sclose(space);
+  H5Dclose(dataset);
+  return true;
+}
+
+bool readHdf5Sheath(const std::string& path, SheathCheckpoint& sheath) {
+  const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+  const bool layout = readHdf5Array(file, kSheathLayoutName, H5T_NATIVE_INT,
+                                    H5T_INTEGER, path, sheath.layout);
+  const bool state = readHdf5Array(file, kSheathStateName, H5T_NATIVE_DOUBLE,
+                                   H5T_FLOAT, path, sheath.state);
+  H5Fclose(file);
+  return hasSheathRecord(layout, state, path);
+}
+#endif
+
+void checkFiniteSheathState(const double* state, size_t patches,
+                            const std::string& file) {
+  for (size_t i = 0; i < kSheathCheckpointFields.size(patches); ++i)
+    if (!std::isfinite(state[i]))
+      eprintf("Non-finite %s in %s (controller plane %zu, patch %zu)",
+              kSheathStateName, file.c_str(), i / patches, i % patches);
+}
+
+/** Call visit(f, b, c, kb, kc, entry) for every patch of the layout: its
+ *  face f, the face's axes b < c, its patches kb, kc of the domain along
+ *  them and its entry in the state arrays. */
+template <class Visit>
+void forEachSheathPatch(const SheathLayout& layout, Visit visit) {
+  for (int f = 0; f < kFaces; ++f) {
+    if (layout.facePatches(f) == 0)
+      continue;
+    const int b = slowAxis(faceAxis(f)), c = fastAxis(faceAxis(f));
+    for (int pc = 0; pc < layout.patches[c]; ++pc)
+      for (int pb = 0; pb < layout.patches[b]; ++pb)
+        visit(f, b, c, layout.patchStart[b] + pb, layout.patchStart[c] + pc,
+              layout.entry(layout.first(f), f, pb, pc));
+  }
+}
+
+/** Face cells of a patch, as an interval along each of the face's axes. */
+struct PatchPiece {
+  int begin[2], end[2];
+  long long area() const {
+    return static_cast<long long>(std::max(0, end[0] - begin[0])) *
+           std::max(0, end[1] - begin[1]);
+  }
+};
+/** The face cells the rank of `layout` holds of patch (kb, kc) along the
+ *  axes b, c of a face. */
+PatchPiece patchPiece(const SheathLayout& layout, int b, int c, int kb,
+                      int kc) {
+  PatchPiece piece;
+  layout.patchCells(b, kb, piece.begin[0], piece.end[0]);
+  layout.patchCells(c, kc, piece.begin[1], piece.end[1]);
+  return piece;
+}
+PatchPiece intersect(PatchPiece p, const PatchPiece& q) {
+  for (int i = 0; i < 2; ++i) {
+    p.begin[i] = std::max(p.begin[i], q.begin[i]);
+    p.end[i] = std::min(p.end[i], q.end[i]);
+  }
+  return p;
+}
+
+/** Add to `state` (of the patches of `destination`) what the source rank of
+ *  `source` holds of them, by the rules of RestartReader::readOpenFaceSheath;
+ *  `covered` counts the face cells of each destination patch restored.
+ *  Returns true if the source contributed any face cells. */
+bool addSheathPatches(const SheathLayout& source, const double* sourceState,
+                      const SheathLayout& destination,
+                      std::vector<double>& state,
+                      std::vector<long long>& covered) {
+  const size_t n = destination.count(), m = source.count();
+  bool contributed = false;
+  forEachSheathPatch(destination, [&](int f, int b, int c, int kb, int kc,
+                                      int d) {
+    const int sb = kb - source.patchStart[b], sc = kc - source.patchStart[c];
+    if (source.facePatches(f) == 0 || sb < 0 || sb >= source.patches[b] ||
+        sc < 0 || sc >= source.patches[c])
+      return;
+    const PatchPiece mine = patchPiece(destination, b, c, kb, kc);
+    const PatchPiece theirs = patchPiece(source, b, c, kb, kc);
+    const long long overlap = intersect(mine, theirs).area();
+    if (overlap == 0)
+      return;
+    const double ofMine = static_cast<double>(overlap) / mine.area();
+    const double ofTheirs = static_cast<double>(overlap) / theirs.area();
+    const size_t s = source.entry(source.first(f), f, sb, sc);
+    const auto add = [&](SheathField field, double weight) {
+      state[kSheathCheckpointFields.offset(field, n) + d] +=
+          sourceState[kSheathCheckpointFields.offset(field, m) + s] * weight;
+    };
+    add(SheathField::Ledger, ofTheirs);
+    add(SheathField::Mean, ofTheirs);
+    add(SheathField::Level, ofMine);
+    covered[d] += overlap;
+    contributed = true;
+  });
+  return contributed;
+}
+
 } // namespace
 
 namespace {
@@ -1296,6 +1473,75 @@ double RestartReader::readPlanetCharge(const VCtopology3D* vct,
               << " in " << restartDir
               << ". Source ranks without it contribute zero.\n";
   return share.value();
+}
+
+bool RestartReader::readOpenFaceSheath(
+    const VCtopology3D* vct, const std::string& restartDir, int last_cycle,
+    const SheathLayout& destination, std::vector<double>& state, int& cycles) {
+  const auto& context =
+      contextForRestartRead(restartDir, last_cycle, vct, nullptr);
+  const size_t n = destination.count();
+  state.assign(kSheathCheckpointFields.size(n), 0.0);
+  std::vector<long long> covered(n, 0);
+  cycles = 0;
+  int youngest = std::numeric_limits<int>::max();
+  for (const RestartCellCopy& copy : context.plan.cellCopies()) {
+    const std::string file = restartRankFilePath(
+        restartDir, context.checkpoint.backend, copy.sourceRank);
+    SheathCheckpoint sheath;
+    bool found = false;
+#ifdef USE_ADIOS2
+    if (context.checkpoint.backend == "adios2")
+      found = readAdiosSheath(file, last_cycle, sheath);
+#endif
+#ifndef NO_HDF5
+    if (context.checkpoint.backend == "hdf5")
+      found = readHdf5Sheath(file, sheath);
+#endif
+    if (!found)
+      continue;
+    SheathLayout source;
+    int sourceCycles = 0;
+    SheathFieldRange sourceFields{};
+    if (!sheathLayoutFromInts(sheath.layout, source, sourceCycles,
+                              sourceFields) ||
+        sourceCycles < 0)
+      eprintf("Malformed or unsupported %s in %s", kSheathLayoutName,
+              file.c_str());
+    const size_t m = source.count();
+    if (sheath.state.size() != sourceFields.size(m))
+      eprintf("Malformed %s in %s", kSheathStateName, file.c_str());
+    if (m == 0)
+      continue;
+    const double* sourceState =
+        sheath.state.data() +
+        sourceFields.offset(kSheathCheckpointFields.first, m);
+    checkFiniteSheathState(sourceState, m, file);
+    // the same patches of the domain, or none of them is restored
+    if (!std::equal(source.boxStart, source.boxStart + 3,
+                    destination.boxStart) ||
+        !std::equal(source.boxPatches, source.boxPatches + 3,
+                    destination.boxPatches))
+      continue;
+    if (addSheathPatches(source, sourceState, destination, state, covered)) {
+      youngest = std::min(youngest, sourceCycles);
+      cycles = std::max(cycles, sourceCycles);
+    }
+  }
+  // A rank has one averaging age. All settled ages use the same weight
+  // and enable feedback. During warm-up the contributing ages must agree.
+  bool whole = youngest == cycles || youngest >= kSheathSettleCycles;
+  forEachSheathPatch(destination, [&](int, int b, int c, int kb, int kc,
+                                      int d) {
+    whole = whole && covered[d] == patchPiece(destination, b, c, kb, kc).area();
+  });
+  if (!whole) {
+    state.assign(kSheathCheckpointFields.size(n), 0.0);
+    cycles = 0;
+  } else {
+    checkFiniteSheathState(state.data(), n, restartDir);
+  }
+  return whole;
 }
 
 // ===========================================================================

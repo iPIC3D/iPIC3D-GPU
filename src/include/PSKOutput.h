@@ -205,6 +205,12 @@ public:
   void write(const std::string& objname, double value) {
     output_adaptor.write(objname, value);
   }
+  /** A one-dimensional array as the dataset objname of the open file. */
+  template <class T>
+  void write(const std::string& objname, const std::vector<T>& values) {
+    output_adaptor.write(objname, Dimens(static_cast<int>(values.size())),
+                         values);
+  }
   // grid
   Grid* mygrid;
 };

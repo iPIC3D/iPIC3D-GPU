@@ -3230,6 +3230,16 @@ int checkParticleFaces(TestInput input) {
   ParticleSoAHost tracer(1, &col, &vct, &grid);
   ParticleCommInjection tracerExchange(tracer);
   bad += tracerExchange.makeInjectionParameter().totalInjected != 0;
+
+  // The reference species follows each read of the deck on the same object.
+  config.add("bcPfaceYright", BCparticles::EXIT);
+  config.add("uth", 0.1);
+  config.add("OpenFaceSheath", "0 0 1 0 0 0");
+  col.ReadInput(config);
+  bad += col.getOpenFaceSheathSpecies() != 0;
+  config.add("OpenFaceSheath", "0 0 0 0 0 0");
+  col.ReadInput(config);
+  bad += col.getOpenFaceSheathSpecies() != -1;
   int global;
   MPI_Allreduce(&bad, &global, 1, MPI_INT, MPI_SUM, vct.getParticleComm());
   return global;

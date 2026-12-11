@@ -19,10 +19,17 @@
  *
  * The pushes are templated on the field gather and the wall loop on the
  * push: the unit test runs them with analytic fields.
+ *
+ * Open-inflow layers.  The geometry of a push that crosses the inner planes
+ * of the refill layers (inflowFaceOnAxis, inflowCrossing, inflowTransit):
+ * which plane the straight segment from start to end meets first, and
+ * whether a segment between two layers passes through the box.  Host and
+ * device functions: the unit test runs them on the host.
  */
 
 #include <cmath>
 
+#include "BoundaryFaces.h"
 #include "cudaTypeDef.cuh"
 
 /** Square of the tolerance of the predictor-corrector iteration of a push,
@@ -42,6 +49,89 @@ inline constexpr int kMaxWallPushes = 10;
 struct MoverState {
   cudaParticleType x[3], v[3];
 };
+
+// =========================================================================
+//  Crossings of the inner planes of the open-inflow layers
+// =========================================================================
+
+/** The layer face of axis d that coordinate x lies beyond (edge: the inner
+ *  planes of the layers, in Face order, ± the largest value on a face
+ *  without one), or -1.  The low face owns an overlap of the two layers of
+ *  a thin axis; a point on a plane belongs to the box. */
+__host__ __device__ inline int
+inflowFaceOnAxis(int d, cudaParticleType x, const cudaParticleType edge[6]) {
+  const int low = 2 * d;
+  if (x < edge[low])
+    return low;
+  return x > edge[low + 1] ? low + 1 : -1;
+}
+
+/** The layer face whose inner plane the straight segment from `box` (in the
+ *  box) towards `layer` (in one layer or more) meets first, with the point
+ *  where it meets it in `hit`.  With the segment reversed, the last plane a
+ *  particle that enters the box from `layer` crosses.  Exact ties keep Face
+ *  order. */
+__host__ __device__ inline int inflowCrossing(const cudaParticleType box[3],
+                                              const cudaParticleType layer[3],
+                                              const cudaParticleType edge[6],
+                                              cudaParticleType hit[3]) {
+  int face = -1;
+  cudaParticleType distance = 0, travel = 0, plane = 0;
+#pragma unroll
+  for (int d = 0; d < 3; ++d) {
+    const int candidate = inflowFaceOnAxis(d, layer[d], edge);
+    if (candidate < 0)
+      continue;
+    const cudaParticleType boundary = edge[candidate];
+    const cudaParticleType before = fabs(boundary - box[d]);
+    const cudaParticleType delta = fabs(layer[d] - box[d]);
+    // the fraction of the segment before the plane, before / delta, the
+    // smallest yet (without the divisions)
+    if (face < 0 || before * travel < distance * delta) {
+      face = candidate;
+      distance = before;
+      travel = delta;
+      plane = boundary;
+    }
+  }
+  const cudaParticleType t = travel > 0 ? fmin(distance / travel, 1.0) : 0.0;
+#pragma unroll
+  for (int d = 0; d < 3; ++d)
+    hit[d] = faceAxis(face) == d ? plane : box[d] + t * (layer[d] - box[d]);
+  return face;
+}
+
+/** Whether the segment from `start` to `end`, both in layers (of different
+ *  faces), passes through the box: clipped to the inner planes, it has a
+ *  part between its entry and its exit, whose middle goes in `inside`.  A
+ *  segment that only touches the box at a corner does not. */
+__host__ __device__ inline bool inflowTransit(const cudaParticleType start[3],
+                                              const cudaParticleType end[3],
+                                              const cudaParticleType edge[6],
+                                              cudaParticleType inside[3]) {
+  cudaParticleType enter = 0, leave = 1;
+  for (int face = 0; face < kFaces; ++face) {
+    const int d = faceAxis(face);
+    const bool high = faceHigh(face);
+    const bool from = high ? start[d] > edge[face] : start[d] < edge[face];
+    const bool to = high ? end[d] > edge[face] : end[d] < edge[face];
+    if (!from && !to)
+      continue;
+    if (from && to)
+      return false;
+    const cudaParticleType t = (edge[face] - start[d]) / (end[d] - start[d]);
+    if (from)
+      enter = fmax(enter, t);
+    else
+      leave = fmin(leave, t);
+    if (enter >= leave)
+      return false;
+  }
+  const cudaParticleType mid = 0.5 * (enter + leave);
+  for (int d = 0; d < 3; ++d)
+    inside[d] = start[d] + mid * (end[d] - start[d]);
+  return true;
+}
 
 // =========================================================================
 //  The implicit push of one step

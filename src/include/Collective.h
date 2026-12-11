@@ -76,6 +76,10 @@ private:
   /** Reads and checks the data-analysis options (after ns, qom, the cells
    *  and XLEN, YLEN, ZLEN). */
   void readDataAnalysisInput(const ConfigFile& config);
+  /** Reads and checks OpenFaceSheath, and chooses its reference species
+   *  (after the species, the cells, the lengths, XLEN, YLEN, ZLEN, c, dt
+   *  and the particle boundary codes). */
+  void readOpenFaceSheath(const ConfigFile& config);
   /** Reads and checks the options of the two sets of probes (after Lx, Ly,
    *  Lz, the cells and XLEN, YLEN, ZLEN; before dx, dy, dz are set). */
   void readProbesInput(const ConfigFile& config);
@@ -248,6 +252,31 @@ public:
   FaceKind getFieldKind(int f) const {
     return fieldKindOf(bcEMface[f], bcPface[f]);
   }
+  /** The particle code of face f as a boundary of the domain: bcPface, or
+   *  -1 on an axis periodic for the particles, where the domain has none.
+   *  The one rule of the input checks, the injection and the mover. */
+  int particleFaceCode(int f) const {
+    return periodicP[faceAxis(f)] ? -1 : bcPface[f];
+  }
+  /** Whether face f is an open-inflow face of the particles: bcPface = 2 on
+   *  an axis not periodic for them. */
+  bool isOpenInflowFace(int f) const {
+    return particleFaceCode(f) == BCparticles::OPEN_INFLOW;
+  }
+  /** The cells of the domain in the layer of face f: those of an open-inflow
+   *  layer on an open-inflow face, else 0. */
+  int openInflowLayerCells(int f) const {
+    return isOpenInflowFace(f) ? BCparticles::kOpenFaceLayers : 0;
+  }
+  /** Whether open-inflow face f has a sheath at the inner edge of its layer
+   *  (OpenFaceSheath). */
+  bool getOpenFaceSheath(int f) const { return openFaceSheath[f]; }
+  /** The species whose thermal energy per charge sets the potential scale of
+   *  the sheath of the open-inflow faces, and one of whose macro-particles
+   *  is its least charge exchanged per cycle: the first refilled species
+   *  with q < 0 and a thermal spread, else the first refilled one with a
+   *  thermal spread; -1 without OpenFaceSheath. */
+  int getOpenFaceSheathSpecies() const { return openFaceSheathSpecies; }
   bool getApplyInflowBcsEImage() const { return applyInflowBcsEImage; }
   bool getForceWallB() const { return forceWallB; }
   bool getOutflowLayerSolved() const { return outflowLayerSolved; }
@@ -604,6 +633,10 @@ private:
   int bcEMface[kFaces];
   int bcPface[kFaces];
   int bcPHIface[kFaces];
+  /*! Open-inflow faces with a sheath at the inner edge of their layer
+   *  (OpenFaceSheath), and the species that sets its scale */
+  bool openFaceSheath[kFaces] = {};
+  int openFaceSheathSpecies = -1;
 
   /*! Inflow rows in the Maxwell image (default true), on the field inflow
    *  faces (FaceKind::Inflow) */

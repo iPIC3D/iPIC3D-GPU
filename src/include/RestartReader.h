@@ -13,10 +13,12 @@
 #ifndef RESTART_READER_H
 #define RESTART_READER_H
 
+#include "OpenFaceSheath.h"
 #include "RestartSlotManager.h"
 #include "aligned_vector.h" // vector_double, vector_cudaPclType_ID
 #include "arraysfwd.h"      // arr3_double, array4_double
 #include <string>
+#include <vector>
 
 // Forward declarations
 class VCtopology3D;
@@ -113,6 +115,30 @@ public:
    *  contribute zero. Rank zero warns once if any value is missing. */
   static double readPlanetCharge(const VCtopology3D* vct,
                                  const std::string& restartDir, int last_cycle);
+
+  /**
+   * @brief Restore the sheath of the open-inflow faces of this rank from the
+   * sheath_layout and sheath_state of the source ranks it overlaps (this
+   * rank's own file without a remap).
+   *
+   * The patches are those of the domain, so a patch of this rank takes from
+   * the pieces of the same patch the source ranks hold: the level
+   * weighted by the share of its face cells each piece gives it, the
+   * net charge gained and the mean charge exchanged in proportion to the
+   * share of each piece it takes.  Without a remap every patch takes its own
+   * values exactly.
+   *
+   * @param destination The patches of this rank.
+   * @param state Out: kSheathCheckpointFields of destination.count() patches,
+   * zero on false.
+   * @param cycles Out: the cycles in the mean charge exchanged; 0 on false.
+   * @return False for incomplete patch coverage or for contributing pieces
+   *         with different averaging ages while any is still settling.
+   */
+  static bool readOpenFaceSheath(const VCtopology3D* vct,
+                                 const std::string& restartDir, int last_cycle,
+                                 const SheathLayout& destination,
+                                 std::vector<double>& state, int& cycles);
 };
 
 #endif // RESTART_READER_H

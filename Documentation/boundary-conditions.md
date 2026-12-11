@@ -31,6 +31,8 @@ The fields of an open face (`bcEMface* = 2`) follow its particle code, by the sa
 
 An **open inflow face** is a face with `bcPface* = 2`, whatever its `bcEMface*`.
 
+Startup and `--check` warn when an axis with an active particle inflow or outflow face has six or fewer global cells. Each open particle face uses three cell layers.
+
 ## Boundary keys
 
 | Key | Default | Description |
@@ -41,6 +43,7 @@ An **open inflow face** is a face with `bcPface* = 2`, whatever its `bcEMface*`.
 | `ApplyInflowBcsEImage` | `1` | Rows of the field inflow faces in the Maxwell image, see [below](#boundary-rows-of-the-implicit-solve) |
 | `OutflowLayerFields` | `solved` | Fields on the [outflow layers](#open-outflow-faces): `solved` or `copy` |
 | `ForceWallB` | `0` | [GEM and ForceFree wall forcing](cases.md#wall-forcing) |
+| `OpenFaceSheath` | `0 0 0 0 0 0` | One 0/1 flag per face (Xleft Xright Yleft Yright Zleft Zright): a [sheath](#sheath-of-the-open-inflow-faces) at the inner edge of the layer of each flagged open-inflow face |
 
 ## Boundary rows of the implicit solve
 
@@ -98,11 +101,34 @@ A step takes at most 10 pushes. After them, the rest of the step is one free pus
 
 ## Open inflow faces
 
-With `bcPface* = 2` (any face, whatever its `bcEMface*`), every particle of every species that ends a push in the last 3 cells before the face is deleted, so planetary species leave the domain there. For every species with `rhoINJECT > 0`, the GPU then refills those cells with a drifting Maxwellian (`rhoINJECT`, the species' drift and thermal speeds), every cycle, with the same particles per cell as the initial loading. A drawn velocity at or above c is drawn again. Injecting species need nonzero charge-to-mass ratio and a drift and thermal spread that admit a velocity below c.
+With `bcPface* = 2` (any face, whatever its `bcEMface*`), every particle of every species that ends a push in the last 3 cells before the face is deleted, so planetary species leave the domain there. For every species with `rhoINJECT > 0`, the GPU then refills those cells with a drifting Maxwellian (`rhoINJECT`, the species' drift and thermal speeds), every cycle, with the same particles per cell as the initial loading. A drawn velocity at or above c is drawn again. Injecting species need nonzero charge-to-mass ratio and a drift and thermal spread that admit a velocity below c. On a face with a [sheath](#sheath-of-the-open-inflow-faces), the crossings of the inner edge of the layer decide instead: a particle that would leave or enter can be turned back.
 
 Each rank refills the part of each global inflow band that it owns. Where bands overlap, including opposite faces of a thin domain, each cell is refilled once in face order (X-left through Z-right).
 
 Each injected particle has its own Philox stream, set by the cycle, species, global cell and sub-cell, so ranks inject different plasma, the injection does not depend on `XLEN`, `YLEN` or `ZLEN`, and a restart repeats it.
+
+## Sheath of the open-inflow faces
+
+`OpenFaceSheath` flags the open-inflow faces (`bcPface* = 2` on an axis not periodic for the particles) that get a sheath at the inner edge of their layer; a flag on any other face stops the run at startup.
+
+The layer of an open-inflow face is a reservoir that does not change. Where the plasma next to the face differs from it (denser, hotter, or with electrons that cross the edge faster than the ions), the box gains a net charge through the edge every cycle, and nothing returns it. A plasma holds the net current through such a boundary at zero with the potential step of a sheath, a few Debye lengths thick, which the grid does not resolve. The code applies the step to the particles that cross the edge, one step φ (the potential of the box over that of the layer) per patch of the face.
+
+**Patches.** The patches are 4 cells along each axis of the face, laid out over the cells of the box of the domain, whatever the ranks. Along an axis they start at the inner edge of the layer of an open-inflow face at its low end (or at the first cell) and stop at that of its high end; the last patch takes the remaining 4–7 cells, and an interior shorter than 4 cells has one patch. A cell of a layer counts for the patch next to it, so a patch never overlaps the layer of another face, where it would see only part of the exchange. Each rank holds the patches of its faces: a rank boundary that cuts a patch makes two patches, one on each side.
+
+**Crossings.** A crossing counts for the patch where the straight segment from the start to the end of the push meets the inner plane of the layer. v_n is the velocity along the face normal at the end of the push, and the normal energy is the nonrelativistic m v_n²/2 with both movers.
+
+- A particle of the box that ends its push in the layer gains qφ: if v_n²/2 + (q/m)φ < 0 it cannot leave, and is reflected at the edge (position and normal velocity mirrored) instead of deleted. These are the slow electrons where φ > 0 and the slow ions where φ < 0. If the rest of its push ends in another layer, that crossing is tested in turn.
+- A particle of the layer with q < 0 that ends its push in the box pays qφ: if v_n²/2 < (q/m)φ it is returned to the layer, that is, deleted. An electron that enters where φ < 0 is slowed to v_n' = √(v_n² − 2(q/m)φ). The ions of the layer always enter with their velocity, so the step never stops the inflow; electrons that enter where φ > 0 keep theirs.
+- A push that enters two layers is tested at the first plane it meets; exactly simultaneous hits are taken in x, y, z order. A push between two layers that passes through the box enters, then leaves; one that stays within the layers counts for nothing.
+- A crossing where the particle had already left the domain, through an outflow or exit face, counts for nothing. Inside the copy band of an open outflow face (its last 3 cells) the sheath does not act: a particle turned back there would stay in the band and make a copy each time it crossed the edge of the band inward.
+
+Gyromotion that crosses the plane and returns within one push is not seen.
+
+**Steps.** Each cycle the mover adds up, per patch, the net charge g the box gained through it and the charge m that reached its edge, crossed or turned back. After the movers of all species, the level u of the patch moves by 0.1 (g + 0.01 Q)/m̄, at most 0.5 per cycle, with Q the net charge gained in all and m̄ the running mean of m over the earlier cycles (weight 0.05; in the division, at least the charge of one refilled macro-particle of the reference species). u stays within ±4.4, and φ = 0.25 (T/e) sinh u, so a step is at most 10 T/e: of the electrons a higher step acts on, hardly any passes it. T/e = (u_th² + v_th² + w_th²)/(3 |q/m|) is the thermal energy per charge of the reference species, the first refilled species (`rhoINJECT > 0`) with q < 0 and a thermal spread, otherwise the first refilled one with a thermal spread; without one the run stops at startup. The levels stay at 0 during the first 20 cycles, in which m̄ is measured: the initial particles sit on a lattice inside the cells, so hardly any reaches an edge in the first cycle.
+
+At an unsaturated steady state g = 0 and Q = 0: the net charge the box gained through each patch returns to zero. The response takes 100–200 cycles, on purpose: where B runs along a face the particles cross the edge back and forth as they gyrate, and a step that followed every crossing would turn that noise into a net current. For fixed distributions the outward current rises monotonically with φ, so the balance is unique, and it is reached where the currents at the two step limits bracket zero; a common drift and a larger electron thermal spread suffice for a neutral, singly charged wind. The step lets the fast electrons out and turns the slow ones back, so the face loses electrons only as fast as the ions leave: the box holds somewhat more plasma, with cooler electrons, than without the sheath.
+
+**Log, checkpoints, ranks.** In normal output builds, every 500 cycles the log gives, per face, the net charge gained and the mean, least and largest step in units of T/e. Benchmark modes 1 and 2 skip this report and still advance the sheath each cycle. Each rank on a flagged face saves its controller levels, ledgers and mean exchanges in its [checkpoint file](restart.md#checkpoint-content), and a restart restores them and rebuilds the potential steps, also onto another layout of the ranks. The patches need cells between the layers of the open-inflow faces along every axis. Where more than one rank lies along the normal of a flagged face, the ranks on the face must hold the 3 cells of the layer and more than c Δt beyond it, so that no particle of another rank, which has no sheath of that face, reaches the layer in a push. The run and the [input check](tools.md#input-check) stop otherwise.
 
 ## Open outflow faces
 

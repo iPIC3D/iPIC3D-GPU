@@ -234,7 +234,8 @@ void OutputWrapperFPP::setRestartParticleCellMetadata(
 }
 
 void OutputWrapperFPP::append_restart(int cycle, const string& restartDir,
-                                      double planetCarriedCharge) {
+                                      double planetCarriedCharge,
+                                      const SheathCheckpoint& sheath) {
 #ifndef NO_HDF5
   hdf5_agent.open(restartDir + "/restart" + std::to_string(cartesian_rank) +
                   ".hdf");
@@ -244,6 +245,10 @@ void OutputWrapperFPP::append_restart(int cycle, const string& restartDir,
   hdf5_agent.output("particle_cell_metadata", cycle);
   hdf5_agent.output("last_cycle", cycle);
   hdf5_agent.write(RestartCheckpoint::planetChargeName, planetCarriedCharge);
+  if (!sheath.layout.empty()) {
+    hdf5_agent.write(kSheathLayoutName, sheath.layout);
+    hdf5_agent.write(kSheathStateName, sheath.state);
+  }
   hdf5_agent.close();
 #endif
 }

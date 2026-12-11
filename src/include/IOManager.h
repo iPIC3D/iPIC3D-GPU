@@ -9,6 +9,7 @@
 #ifndef IO_MANAGER_H
 #define IO_MANAGER_H
 
+#include "OpenFaceSheath.h"
 #include "OutputTagConfig.h"
 #include "ParticleSample.h"
 #include "RestartSlotManager.h"
@@ -102,8 +103,11 @@ public:
    * @param planetCarriedCharge This rank's carried planet charge at the
    *              start of the cycle, stored in the rank's checkpoint file;
    *              0 without a planet.
+   * @param sheath This rank's sheath of the open-inflow faces, stored in
+   *              the rank's checkpoint file; empty without one.
    */
-  void writeRestart(int cycle, double planetCarriedCharge);
+  void writeRestart(int cycle, double planetCarriedCharge,
+                    SheathCheckpoint sheath);
 
   /**
    * @brief Wait for the deferred outputs, complete them (the last checkpoint

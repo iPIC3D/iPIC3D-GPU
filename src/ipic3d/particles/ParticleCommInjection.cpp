@@ -347,7 +347,7 @@ injectionParameter ParticleCommInjection::makeInjectionParameter() const {
   int hi[3] = {h.numCellsX_ - 1, h.numCellsY_ - 1, h.numCellsZ_ - 1};
   for (int f = 0; f < kFaces; ++f) {
     param.pclOffset[f] = param.totalInjected;
-    if (h.globalFaceCode(f) != BCparticles::OPEN_INFLOW)
+    if (!h.getCollective()->isOpenInflowFace(f))
       continue;
     const int a = faceAxis(f);
     int size[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};

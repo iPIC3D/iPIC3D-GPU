@@ -27,6 +27,7 @@
 //   This class should provide a mechanism to avoid having
 //   repeatedly opening and closing the same file.
 // ===
+#include "OpenFaceSheath.h"
 #include "PSKOutput.h"
 #include "ipicfwd.h"
 #ifndef NO_HDF5
@@ -71,9 +72,11 @@ public:
   setRestartParticleCellMetadata(const RestartParticleCellMetadata* metadata);
   // `cycle` is the restart label: the loop cycle to execute first after
   // restart. The rank's carried planet charge (0 without a planet) goes into
-  // the dataset /planet_carried_charge.
+  // the dataset /planet_carried_charge, its sheath of the open-inflow faces
+  // (none if empty) into /sheath_layout and /sheath_state.
   void append_restart(int cycle, const string& restartDir,
-                      double planetCarriedCharge);
+                      double planetCarriedCharge,
+                      const SheathCheckpoint& sheath);
 };
 
 #endif // OUTPUT_WRAPPER_FPP_H

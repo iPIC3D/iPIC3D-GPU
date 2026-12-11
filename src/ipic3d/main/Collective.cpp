@@ -724,8 +724,7 @@ void Collective::ReadInput(const ConfigFile& config) {
     bcPface[f] = boundaryInt("bcPface" + suffix, BoundaryDefaults::bcPface);
     validateCode("bcEMface" + suffix, bcEMface[f], kFieldCodeNames);
     validateCode("bcPface" + suffix, bcPface[f], kParticleCodeNames);
-    hasInflow |=
-        !periodicP[faceAxis(f)] && bcPface[f] == BCparticles::OPEN_INFLOW;
+    hasInflow |= isOpenInflowFace(f);
   }
   if (hasInflow) {
     for (int is = 0; is < ns; ++is) {
@@ -742,6 +741,7 @@ void Collective::ReadInput(const ConfigFile& config) {
           "open inflow cannot sample a velocity below c for species %d", is);
     }
   }
+  readOpenFaceSheath(config);
 
   // EM field absorbing boundary condition parameters (SAL on by default; it
   // acts only on open faces, bcEMface = 2)
@@ -787,6 +787,77 @@ void Collective::ReadInput(const ConfigFile& config) {
     RestartReadSlot = checkpoint.slot;
     last_cycle = checkpoint.cycle;
   }
+}
+
+void Collective::readOpenFaceSheath(const ConfigFile& config) {
+  const string text = config.read<string>("OpenFaceSheath", "0 0 0 0 0 0");
+  std::vector<int> values;
+  requireInput(readList(text, values) && values.size() == kFaces,
+               "OpenFaceSheath needs 6 values (Xleft Xright Yleft Yright "
+               "Zleft Zright), got '%s'",
+               text.c_str());
+  bool any = false;
+  for (int f = 0; f < kFaces; ++f) {
+    requireInput(values[f] == 0 || values[f] == 1,
+                 "OpenFaceSheath takes 0 or 1 per face, got %d", values[f]);
+    openFaceSheath[f] = values[f] == 1;
+    requireInput(!openFaceSheath[f] || isOpenInflowFace(f),
+                 "OpenFaceSheath: the %s face is not an open-inflow face "
+                 "(bcPface%s = %d, on an axis not periodic for the particles)",
+                 kFaceNames[f], kFaceNames[f], BCparticles::OPEN_INFLOW);
+    any |= openFaceSheath[f];
+  }
+  openFaceSheathSpecies = -1;
+  if (!any)
+    return;
+
+  const int cells[] = {nxc, nyc, nzc};
+  const int ranks[] = {XLEN, YLEN, ZLEN};
+  const double length[] = {Lx, Ly, Lz};
+  // The patches cover the cells of the box between the layers of the
+  // open-inflow faces, along every axis
+  for (int a = 0; a < 3; ++a) {
+    const int layers =
+        openInflowLayerCells(2 * a) + openInflowLayerCells(2 * a + 1);
+    requireInput(cells[a] > layers,
+                 "OpenFaceSheath needs cells between the layers of the "
+                 "open-inflow faces along %c, which has %d cells, %d of them "
+                 "in the layers",
+                 "xyz"[a], cells[a], layers);
+  }
+  // With more ranks along its normal, the rank on a face with a sheath holds
+  // the layer and more than c dt beyond it, so that no particle of another
+  // rank, which has no sheath of that face, reaches the layer in a push
+  for (int f = 0; f < kFaces; ++f) {
+    const int a = faceAxis(f);
+    if (!openFaceSheath[f] || ranks[a] == 1)
+      continue;
+    const RankSplit split{cells[a], ranks[a]};
+    const int own = split.cellsOf(faceHigh(f) ? ranks[a] - 1 : 0);
+    const double beyond =
+        (own - openInflowLayerCells(f)) * length[a] / cells[a];
+    requireInput(beyond > c * dt,
+                 "OpenFaceSheath: the ranks on the %s face have %d cells "
+                 "along %c; they need the %d cells of the layer and more "
+                 "than c dt = %g beyond it: use fewer ranks along %c",
+                 kFaceNames[f], own, "xyz"[a], openInflowLayerCells(f), c * dt,
+                 "xyz"[a]);
+  }
+  // The reference species: refilled (with qom != 0 and particles per cell,
+  // checked above) and with a thermal spread, q < 0 first
+  for (int priority : {0, 1}) {
+    for (int is = 0; is < ns && openFaceSheathSpecies < 0; ++is) {
+      const double spread =
+          uth[is] * uth[is] + vth[is] * vth[is] + wth[is] * wth[is];
+      if (rhoINJECT[is] > 0.0 && (qom[is] < 0.0) == (priority == 0) &&
+          spread > 0.0 && std::isfinite(spread))
+        openFaceSheathSpecies = is;
+    }
+  }
+  requireInput(openFaceSheathSpecies >= 0,
+               "OpenFaceSheath needs a refilled species (rhoINJECT > 0) with "
+               "a thermal spread (uth, vth, wth) to set the scale of its "
+               "potential steps");
 }
 
 void Collective::readDataAnalysisInput(const ConfigFile& config) {
@@ -1548,6 +1619,29 @@ void Collective::Print() {
   for (int f = 0; f < kFaces; f++)
     cout << kFaceNames[f] << (faceHigh(f) ? " : " : "  : ") << bcPface[f]
          << " (" << kParticleCodeNames[bcPface[f]] << ")" << endl;
+  const int domainCells[] = {nxc, nyc, nzc};
+  constexpr int twoOpenLayers = 2 * BCparticles::kOpenFaceLayers;
+  const auto openParticles = [&](int f) {
+    const int code = particleFaceCode(f);
+    return code == BCparticles::OPEN_INFLOW ||
+           code == BCparticles::OPEN_OUTFLOW;
+  };
+  for (int a = 0; a < 3; ++a) {
+    if (domainCells[a] <= twoOpenLayers &&
+        (openParticles(2 * a) || openParticles(2 * a + 1)))
+      cout << "WARNING: open particle boundary along " << "xyz"[a]
+           << " with only " << domainCells[a] << " global cells ("
+           << twoOpenLayers << " or fewer). Each open face uses "
+           << BCparticles::kOpenFaceLayers << " cell layers." << endl;
+  }
+  if (openFaceSheathSpecies >= 0) {
+    cout << "Open-inflow faces with a sheath :";
+    for (int f = 0; f < kFaces; f++)
+      if (openFaceSheath[f])
+        cout << " " << kFaceNames[f];
+    cout << " (potential scale from species " << openFaceSheathSpecies << ")"
+         << endl;
+  }
   cout << "E inflow BCs in Maxwell image : "
        << (applyInflowBcsEImage ? "yes" : "no")
        << " (on the open faces with bcPface = " << BCparticles::OPEN_INFLOW

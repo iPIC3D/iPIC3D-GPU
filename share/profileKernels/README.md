@@ -5,7 +5,7 @@ and the scripts that turn them into rooflines and speed-of-light tables:
 
 | Executable | Kernel | Particle order | Before each launch | Check |
 |---|---|---|---|---|
-| `profileMover` | `moverSubcyclesKernel`, the relativistic mover with subcycles | sorted by cell | positions and velocities put back, departure flags cleared | no particle deleted |
+| `profileMover` | `moverSubcyclesKernel`, the relativistic mover with subcycles | sorted by cell | positions and velocities put back, departure flags and sheath charge counters cleared | boundary deletion count matches final positions, all outflow copies fit |
 | `profileCellAwareMoment` | `cellAwareMomentKernel`, the deposit of the particles sorted by cell, one warp per cell | sorted by cell | moments zeroed | deposited charge = particle charge |
 | `profileMomentKernelNew` | `momentKernelNew`, the deposit of the unsorted tail, one thread per particle | random | moments zeroed | deposited charge = particle charge |
 | `profileCeilings` | streaming and FP64 FMA kernels: the measured ceilings of the rooflines | | | |
@@ -64,6 +64,12 @@ Differences from a production rank:
   take 4 subcycles of the push (`--subcycles`; the solar-wind B gives 1);
 - the particles start on the regular sub-grid of each cell, so the first push
   moves fewer of them out of the box.
+
+With an open-boundary input, `profileMover` binds the same sheath patches as
+the solver and prints their count in the timing result. Each launch starts
+with the fresh-run potential of zero and clears the charge counters before
+timing. The profile measures one mover push. The solver advances the sheath
+potential after all species have moved.
 
 ## Build
 

@@ -12,6 +12,7 @@
 #include "Collective.h"
 #include "EMfields3D.h"
 #include "Grid3DCU.h"
+#include "OpenFaceSheath.h"
 #include "ParticleSample.h"
 #include "ParticleSoAHost.h"
 #include "RestartParticleCellMetadata.h"
@@ -179,9 +180,12 @@ public:
    * @param restartDir Directory containing this checkpoint slot's rank files.
    * @param planetCarriedCharge The rank's carried planet charge, written as
    *              the single value planet_carried_charge; 0 without a planet.
+   * @param sheath The rank's sheath of the open-inflow faces, written as the
+   *              arrays sheath_layout and sheath_state; none if empty.
    */
   void writeRestartOutput(int cycle, const string& restartDir,
-                          double planetCarriedCharge);
+                          double planetCarriedCharge,
+                          const SheathCheckpoint& sheath);
 
   void
   setRestartParticleCellMetadata(const RestartParticleCellMetadata* metadata) {

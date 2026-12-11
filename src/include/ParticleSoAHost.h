@@ -39,7 +39,8 @@
 #include "ipicmath.h"       // roundup_to_multiple, sample_maxwellian
 
 // Rank-local mover parameters. Inactive thresholds are outside the domain.
-// The flags are uniform over a launch: doOpenBC selects the kernel
+// The flags are uniform over a launch: doOpenBC (or the sheath of the
+// open-inflow faces, moverParameter::sheath) selects the kernel
 // (launchMover), doInflow, doReflect and wrapAxes guard their tests in it.
 // Those guards are run-time branches on purpose: every thread of a launch
 // takes the same way (uniform branches, BRA.U in the SASS), so no warp
@@ -57,6 +58,21 @@ struct MoverBoundaries {
   // 1 / wrapLength) instead of sending it through the host exchange.
   unsigned wrapAxes = 0;
   cudaCommonType wrapLength[3] = {}, wrapInverse[3] = {};
+  // Two ranges per axis for the mover, as high words of the coordinates
+  // (nonnegative doubles order as their high words do): x is in a range if
+  // unsigned(highWord(x) - first[a]) < span[a], an integer test (a span of
+  // 0: an empty range).  A coordinate a high word short of a plane fails
+  // the test, and the mover applies the exact rules to its particle.
+  //  - the interior of the rank, where no rule of its faces applies:
+  //    strictly inside the rank's box, the layers of its open-inflow faces
+  //    and the bands of its open outflow faces;
+  //  - clear of the open faces: strictly inside those layers and bands
+  //    only (everywhere along an axis without them), where the rules of the
+  //    open faces do not apply.
+  int interiorFirst[3] = {};
+  unsigned interiorSpan[3] = {};
+  int openClearFirst[3] = {};
+  unsigned openClearSpan[3] = {};
 };
 
 // Forward declarations
@@ -476,7 +492,6 @@ private:
   MoverBoundaries moverBoundaries() const;
   // Number of local cells in the global particle band on this face.
   int openLayerCells(int f) const;
-  int globalFaceCode(int f) const;
   double domainLength(int a) const {
     return a == 0 ? domainLengthX_ : a == 1 ? domainLengthY_ : domainLengthZ_;
   }

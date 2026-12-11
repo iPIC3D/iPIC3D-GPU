@@ -45,6 +45,8 @@
 #include "GPUFieldPacking.cuh"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -991,6 +993,7 @@ int c_Solver::initCUDA() {
 
     injectionParams.push_back(particlesCommInj[i]->makeInjectionParameter());
   }
+  initOpenFaceSheath();
 
   // ======= Allocate device moment buffers =======
   auto gridSize = grid->getNXN() * grid->getNYN() * grid->getNZN();
@@ -1267,6 +1270,8 @@ int c_Solver::deInitCUDA() {
   departureCounts_.clear();
   openBCCountsHost_ = decltype(openBCCountsHost_){};
   moverCounters_.free();
+  sheath_ = {};
+  sheathHost_ = PinnedVector<double>{};
   departures_.clear();
   exchangeRecords_.clear();
   fillers_.clear();
@@ -2164,6 +2169,18 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
     std::abort();
   }
 
+  // The sheath of the open-inflow faces: the movers of all species have
+  // added their counts (awaited above).  The update precedes species 0's
+  // cycleEndEvent, which MomentsAwait waits for before the next movers read
+  // the steps.
+  if (sheath_.arrays.count > 0) {
+    sheathUpdateKernel<<<getGridSize(sheath_.arrays.count, DEFAULT_BLOCK_SIZE),
+                         DEFAULT_BLOCK_SIZE, 0, streams[0]>>>(
+        sheath_.arrays, sheathPotentialScale_, sheathChargeFloor_, sheathCycles_);
+    cudaErrChk(cudaGetLastError());
+    ++sheathCycles_;
+  }
+
   // ======= Planet processing on the dedicated planet stream =======
   if (doPlanet_)
     processPlanetParticles(cycle);
@@ -2482,6 +2499,13 @@ void c_Solver::MomentsAwait(int cycle) {
   if (col->getParticleMerging() && cycle >= 0)
     scheduleMerging();
 
+#if IPIC3D_COMPILE_DISK_OUTPUT
+  constexpr int SHEATH_REPORT_CYCLES = 500;
+  if (cycle >= 0 && cycle % SHEATH_REPORT_CYCLES == 0 &&
+      col->getOpenFaceSheathSpecies() >= 0)
+    reportOpenFaceSheath(cycle);
+#endif
+
   // Phase 1: ghost exchange of the species in batches of HALO_MAX_BATCH / 10
   // (2 halo exchanges per batch instead of 2 per species)
   EMf->gpuCommunicateGhostP2G_AllSpecies(cycle);
@@ -2516,6 +2540,137 @@ void c_Solver::MomentsAwait(int cycle) {
   if (heatFluxCalculationEnabled_)
     cudaErrChk(cudaEventRecord(momentsPipelineDoneEvt, EMf->gpuSolverStream()));
 }
+
+// ======= Sheath of the open-inflow faces (OpenFaceSheath) =======
+
+void c_Solver::initOpenFaceSheath() {
+  const int reference = col->getOpenFaceSheathSpecies();
+  if (reference < 0)
+    return;
+  sheath_ = MoverSheath(*col, *grid);
+  int missing = 0;
+  const int count = sheath_.arrays.count;
+  if (count > 0) {
+    // T/e of the reference species and the magnitude of one refilled particle.
+    const double u = col->getUth(reference), v = col->getVth(reference),
+                 w = col->getWth(reference);
+    sheathThermalPotential_ =
+        (u * u + v * v + w * w) / (3.0 * std::fabs(col->getQOM(reference)));
+    sheathPotentialScale_ = kSheathPotentialScale * sheathThermalPotential_;
+    sheathChargeFloor_ =
+        std::fabs(injectionParams[reference].chargePerParticle);
+    for (moverParameter& mover : moverParams)
+      sheath_.bind(mover);
+    if constexpr (BenchmarkConfig::DISK_OUTPUT_ENABLED)
+      sheathHost_.resize(std::max(kSheathCheckpointFields.size(count),
+                                  kSheathReportFields.size(count)));
+    if (restart_status != 0) {
+      std::vector<double> state;
+      missing = !RestartReader::readOpenFaceSheath(
+          vct, col->getRestartReadDirName(), first_cycle, sheath_.layout, state,
+          sheathCycles_);
+      if (!missing) {
+        const auto stream = streams[0];
+        cudaErrChk(cudaMemcpyAsync(
+            sheath_.arrays[kSheathCheckpointFields.first], state.data(),
+            state.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        restoreSheathPotentialKernel<<<getGridSize(count, DEFAULT_BLOCK_SIZE),
+                                       DEFAULT_BLOCK_SIZE, 0, stream>>>(
+            sheath_.arrays, sheathPotentialScale_);
+        cudaErrChk(cudaGetLastError());
+        // Other species can launch on independent streams after initialization.
+        cudaErrChk(cudaStreamSynchronize(stream));
+      }
+    }
+  }
+  // A restart that does not restore every patch of a rank starts the steps
+  // of that rank from 0
+  if (restart_status != 0) {
+    int ranks = 0;
+    MPI_Reduce(&missing, &ranks, 1, MPI_INT, MPI_SUM, 0,
+               MPIdata::get_PicGlobalComm());
+    if (myrank == 0 && ranks > 0)
+      std::cout << "WARNING: the checkpoint does not hold the sheath of the "
+                   "open-inflow faces of "
+                << ranks << " rank" << (ranks > 1 ? "s" : "")
+                << " (incomplete patch coverage or incompatible averaging "
+                   "ages): their steps "
+                   "start from 0"
+                << std::endl;
+  }
+}
+
+#if IPIC3D_COMPILE_DISK_OUTPUT
+std::size_t c_Solver::sheathStateD2H(SheathFieldRange fields,
+                                     cudaStream_t stream) {
+  const auto values = fields.size(sheath_.arrays.count);
+  cudaErrChk(cudaMemcpyAsync(sheathHost_.data(), sheath_.arrays[fields.first],
+                             values * sizeof(double), cudaMemcpyDeviceToHost,
+                             stream));
+  cudaErrChk(cudaStreamSynchronize(stream));
+  return values;
+}
+
+void c_Solver::reportOpenFaceSheath(int cycle) {
+  // Per face the net charge gained, the sum of the steps and the patches,
+  // in one sum over the ranks; the extrema as maxima of -step and step
+  std::array<double, 3 * kFaces> sums{};
+  std::array<double, 2 * kFaces> extrema;
+  extrema.fill(std::numeric_limits<double>::lowest());
+  if (sheath_.arrays.count > 0) {
+    // after the update of this cycle (MomentsAwait waited for it)
+    sheathStateD2H(kSheathReportFields, streams[0]);
+    const double* potential = sheathHost_.data();
+    const double* ledger =
+        potential +
+        kSheathReportFields.offset(SheathField::Ledger, sheath_.arrays.count);
+    for (int f = 0; f < kFaces; ++f) {
+      const int first = sheath_.layout.first(f);
+      const int patches = sheath_.layout.facePatches(f);
+      sums[3 * f + 2] = patches;
+      for (int k = first; k < first + patches; ++k) {
+        const double step = potential[k] / sheathThermalPotential_;
+        sums[3 * f] += ledger[k];
+        sums[3 * f + 1] += step;
+        extrema[2 * f] = std::max(extrema[2 * f], -step);
+        extrema[2 * f + 1] = std::max(extrema[2 * f + 1], step);
+      }
+    }
+  }
+  if (nprocs > 1) {
+    const auto reduce = [&](double* values, int count, MPI_Op op) {
+      MPI_Reduce(myrank == 0 ? MPI_IN_PLACE : values,
+                 myrank == 0 ? values : nullptr, count, MPI_DOUBLE, op, 0,
+                 MPIdata::get_PicGlobalComm());
+    };
+    reduce(sums.data(), sums.size(), MPI_SUM);
+    reduce(extrema.data(), extrema.size(), MPI_MAX);
+  }
+  if (myrank != 0)
+    return;
+  cout << "Sheath of the open-inflow faces at cycle " << cycle
+       << " (net charge gained; step mean, least, largest in thermal "
+          "energies):";
+  for (int f = 0; f < kFaces; ++f)
+    if (sums[3 * f + 2] > 0)
+      cout << " " << kFaceNames[f] << " " << sums[3 * f] << " "
+           << sums[3 * f + 1] / sums[3 * f + 2] << " " << -extrema[2 * f] << " "
+           << extrema[2 * f + 1] << ";";
+  cout << endl;
+}
+
+SheathCheckpoint c_Solver::sheathCheckpoint() {
+  if (sheath_.arrays.count == 0)
+    return {};
+  // The update of the last cycle is complete (MomentsAwait waited for it),
+  // and the mover that may run now only adds to the counts of its cycle,
+  // which are not saved
+  const auto values = sheathStateD2H(kSheathCheckpointFields, outputStream);
+  return {
+      sheathLayoutInts(sheath_.layout, sheathCycles_),
+      std::vector<double>(sheathHost_.begin(), sheathHost_.begin() + values)};
+}
+#endif
 
 /**
  * @brief Append the current per-species particle counts to the rank-local CSV
@@ -2631,7 +2786,7 @@ void c_Solver::WriteOutput(int cycle) {
         probes->flush();
     // SoA data is already in host vectors after outputCopyAsync — no conversion
     // needed
-    ioManager->writeRestart(cycle, planetCharge);
+    ioManager->writeRestart(cycle, planetCharge, sheathCheckpoint());
   }
 
   if (!Parameters::get_doWriteOutput())
@@ -3293,7 +3448,7 @@ void c_Solver::Finalize() {
     // Final restart data is written after the last loop iteration has
     // completed, so the resume label is the next loop cycle.
     prepareActiveRestartParticleCellMetadata();
-    ioManager->writeRestart(resumeCycle, planetCharge);
+    ioManager->writeRestart(resumeCycle, planetCharge, sheathCheckpoint());
   }
 
   if (ioManager) {

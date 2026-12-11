@@ -14,15 +14,19 @@
  * flags cleared, before each launch.
  */
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 
+#include "BCparticles.h"
 #include "GPUFieldPacking.cuh"
 #include "KernelProfile.cuh"
-#include "moverKernel.cuh"
+#include "ParticleArrayConfig.h"
+#include "moverSheath.cuh"
 
 namespace {
 
@@ -62,6 +66,43 @@ private:
   std::array<cudaParticleType*, kWrittenFields> live_;
 };
 
+/** On this one-rank profile the initial sheath potential is zero. Every
+ *  original particle ending outside the physical box or in an inflow layer
+ *  is deleted. Outflow copies are only appended inside those bounds. */
+int expectedBoundaryDeletes(profileKernels::KernelProfile& profile,
+                            const MoverBoundaries& mover) {
+  if (!mover.doInflow && !mover.doOpenBC && !mover.exitDestinations)
+    return 0;
+
+  auto& host = profile.particlesHost();
+  const auto* device = profile.pclsArrayHost();
+  const auto copy = [&](auto* to, const auto* from) {
+    cudaErrChk(cudaMemcpyAsync(to, from, profile.particleCount() * sizeof(*to),
+                               cudaMemcpyDeviceToHost, profile.stream()));
+  };
+  copy(host.getXallMut(), device->getX());
+  copy(host.getYallMut(), device->getY());
+  copy(host.getZallMut(), device->getZ());
+  cudaErrChk(cudaStreamSynchronize(profile.stream()));
+
+  double bounds[kFaces];
+  for (int f = 0; f < kFaces; ++f) {
+    const auto box = mover.deleteBoundary[f],
+               layer = mover.repopulateBoundary[f];
+    bounds[f] = faceHigh(f) ? std::min(box, layer) : std::max(box, layer);
+  }
+  int deleted = 0;
+  for (int i = 0; i < host.getNOP(); ++i) {
+    const auto x = host.getX(i), y = host.getY(i), z = host.getZ(i);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+      profileKernels::fail("non-finite position after the mover");
+    deleted += BCparticles::departureFace(
+                   x, y, z, bounds[FACE_XL], bounds[FACE_XR], bounds[FACE_YL],
+                   bounds[FACE_YR], bounds[FACE_ZL], bounds[FACE_ZR]) >= 0;
+  }
+  return deleted;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -100,35 +141,48 @@ int main(int argc, char** argv) {
   // no wall list
   DeviceArray<MoverCounters> counters(1);
   DeviceArray<hashedSum> counts(departureArrayElementType::HASHED_SUM_NUM);
-  DeviceArray<departureArrayElementType> departures(
-      profile.pclsArrayHost()->getCapacity());
-  moverParameter mover(&profile.particlesHost(), profile.pclsArrayDevice(),
-                       counts.devPtr(), counters.devPtr());
-  mover.departureArray = departures.devPtr();
+  auto& host = profile.particlesHost();
+  host.initializeParticleIDDeviceCounter(stream);
+  moverParameter mover(&host, profile.pclsArrayDevice(), counts.devPtr(),
+                       counters.devPtr());
   if (mover.doReflect)
-    fail("the input file has reflecting walls, whose pass "
-         "is not profiled: make the box periodic");
+    fail("profileMover requires an input without reflecting particle walls");
+
+  auto* particles = profile.pclsArrayHost();
+  if (mover.doOpenBC) {
+    particles->expand(n * ParticleArrayConfig::HEADROOM, stream);
+    particles->copyToDeviceAsync(profile.pclsArrayDevice(), stream);
+  }
+  DeviceArray<departureArrayElementType> departures(particles->getCapacity());
+  mover.departureArray = departures.devPtr();
+  MoverSheath sheath(profile.collective(), grid);
+  sheath.bind(mover);
 
   MoverInput input(profile);
   const int subcycles =
       moverSubcycles(profile.collective(), profile.options().species);
+  std::string parameter = "subcycles=" + std::to_string(subcycles);
+  if (mover.sheath.faces)
+    parameter += " sheath_patches=" + std::to_string(mover.sheath.count());
   profile.time(
-      "subcycles=" + std::to_string(subcycles), n, profiling::Region::Mover,
+      parameter, n, profiling::Region::Mover,
       [&] {
         input.restore();
         counts.setZero(stream);
         counters.setZero(stream);
         departures.setZero(stream);
+        sheath.reset(stream);
       },
       [&] {
         launchMover(mover, fieldForPcls.devPtr(), profile.gridCUDA(), n, true,
                     stream);
       });
 
-  // the departures of the last launch: a particle the mover deleted had a
-  // speed at or beyond c, or not finite
+  // Check the final launch after the timed region.
   PinnedVector<hashedSum> sums(counts.size());
   counts.copyToHostAsync(sums.data(), stream);
+  MoverCounters last;
+  counters.copyToHostAsync(&last, stream);
   cudaErrChk(cudaStreamSynchronize(stream));
   int leaving = 0;
   for (int j = departureArrayElementType::XLOW_HASHEDSUM_INDEX;
@@ -136,10 +190,13 @@ int main(int argc, char** argv) {
     leaving += sums[j].getSum();
   const int deleted =
       sums[departureArrayElementType::DELETE_HASHEDSUM_INDEX].getSum();
-  std::printf("  departure check: %d particles leave the box (%.3f %%), %d "
-              "deleted: %s\n",
-              leaving, 100.0 * leaving / n, deleted,
-              deleted == 0 ? "pass" : "FAIL");
-
-  return profile.finish(deleted == 0);
+  const int expected = expectedBoundaryDeletes(profile, mover);
+  const auto& copies = last.openBCAppendCounters;
+  const bool valid = deleted == expected && copies.rejected == 0;
+  std::printf("  departure check: %d particles leave the box (%.3f %%), "
+              "%d deleted (%d expected), outflow copies %u accepted, "
+              "%u rejected: %s\n",
+              leaving, 100.0 * leaving / n, deleted, expected, copies.accepted,
+              copies.rejected, valid ? "pass" : "FAIL");
+  return profile.finish(valid);
 }

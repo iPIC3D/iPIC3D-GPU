@@ -1,6 +1,7 @@
 #ifndef MOVER_KERNEL_CUH
 #define MOVER_KERNEL_CUH
 
+#include "OpenFaceSheath.h"
 #include "ParticleIDGenerator.cuh"
 #include "ParticleSoAHost.h"
 #include "cudaTypeDef.cuh"
@@ -57,6 +58,22 @@ public:
 
   ParticleIDGenerator particleIDGenerator;
 
+  // The sheath of the open-inflow faces (OpenFaceSheath): a potential step
+  // at the inner edge of the layer of each face patch, which holds the net
+  // current through the patch at zero.  The patches of the faces of the rank
+  // (sheath.faces, 0 without a sheath), and per patch the step (the
+  // potential of the box over that of the layer) and what the mover adds in
+  // a cycle: the net charge the box gained and the charge that crossed the
+  // edge or was turned back there.  A crossing counts for the patch at the
+  // intersection of the push segment with the layer's inner edge.
+  SheathLayout sheath;
+  // SheathLayout::first of each face, set once by the host: the mover reads
+  // the entry of a crossing's face with one load instead of the sum
+  int sheathFirst[kFaces] = {};
+  const cudaCommonType* sheathPotential = nullptr;
+  double* sheathGain = nullptr;
+  double* sheathExchange = nullptr;
+
   // For sphere
   int doSphere = 0; // 0: no sphere, 1: sphere, 2: sphere2D(XZ)
   cudaCommonType sphereOrigin[3] = {};
@@ -81,8 +98,9 @@ public:
    * @brief The parameters of species pclHost on its device buffers, with its
    * scalar constants and boundary flags; countersCUDAPtr must hold zeros.
    * The caller binds the current departure and wall buffers before each
-   * launch and sets reflectTol and the planet (doSphere, sphereOrigin,
-   * sphereRadius).
+   * launch and sets reflectTol, the planet (doSphere, sphereOrigin,
+   * sphereRadius) and the sheath of the open-inflow faces
+   * (c_Solver::initOpenFaceSheath).
    */
   __host__ moverParameter(const ParticleSoAHost* pclHost,
                           ParticleSoADevice* pclsArrayCUDAPtr,
@@ -112,10 +130,33 @@ static_assert(std::is_trivially_copyable_v<moverParameter>,
 #define MOVER_LAUNCH_BOUNDS
 #endif
 
-/** Advance this species and finish the particles on its wall list. Outflow
- *  and relativistic policies select the kernels once per launch. */
+/** Advance this species and finish the particles on its wall list. The
+ *  open-face (outflow faces or a sheath) and relativistic policies select the
+ *  kernels once per launch. */
 void launchMover(const moverParameter& mover,
                  cudaTypeArray1<cudaFieldType> fields, const grid3DCUDA& grid,
                  uint32_t nop, bool relativistic, cudaStream_t stream);
+
+/** Rebuild the mover's potential from checkpointed controller levels. */
+__global__ void restoreSheathPotentialKernel(SheathArrays sheath, double scale);
+
+/**
+ * @brief The sheath of the open-inflow faces after the movers of all species:
+ * add the cycle's net charge to the ledger, update the level and the
+ * potential step of every patch (see kSheathGain), and zero the cycle's
+ * counts.
+ *
+ * @param sheath The sheath arrays of the rank.
+ * @param potentialScale The potential scale (kSheathPotentialScale times the
+ * thermal energy per charge of the reference species).
+ * @param chargeFloor Lower bound of the mean charge exchanged per cycle: one
+ * particle of the reference species.
+ * @param cyclesCounted The cycles already in the mean charge exchanged (see
+ * kSheathSettleCycles).
+ */
+__global__ void sheathUpdateKernel(const SheathArrays sheath,
+                                   const double potentialScale,
+                                   const double chargeFloor,
+                                   const int cyclesCounted);
 
 #endif // MOVER_KERNEL_CUH

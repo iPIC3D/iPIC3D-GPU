@@ -52,6 +52,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -177,9 +178,19 @@ std::string deckText(const fs::path& deck, const Keys& keys) {
   return text;
 }
 
-/** Runs the deck in dir on the ranks; true if the run ended normally. */
+/** The first line of the text file that holds the text, or "". */
+std::string lineWith(const fs::path& file, const std::string& text) {
+  std::ifstream in(file);
+  for (std::string line; std::getline(in, line);)
+    if (line.find(text) != std::string::npos)
+      return line;
+  return "";
+}
+
+/** Run the deck and check for successful completion or the requested error. */
 bool runSolver(const Build& build, const fs::path& dir, const std::string& deck,
-               const Keys& keys, int ranks, bool restart = false) {
+               const Keys& keys, int ranks, bool restart = false,
+               const char* expectedError = nullptr) {
   fs::create_directories(dir);
   std::ofstream(dir / "deck.inp") << deckText(build.decks / deck, keys);
   const std::string log = restart ? "restart.log" : "run.log";
@@ -187,7 +198,14 @@ bool runSolver(const Build& build, const fs::path& dir, const std::string& deck,
       "cd " + quoted(dir.string()) + " && sh " + quoted(build.launch) + " " +
       std::to_string(ranks) + " " + quoted(build.binary) + " deck.inp" +
       (restart ? " restart" : "") + " > " + log + " 2>&1";
-  const bool ok = std::system(command.c_str()) == 0;
+  const int status = std::system(command.c_str());
+  if (expectedError) {
+    const bool rejected =
+        status != 0 && !lineWith(dir / log, expectedError).empty();
+    check(rejected, dir.filename().string() + ": " + expectedError);
+    return rejected;
+  }
+  const bool ok = status == 0;
   check(ok,
         dir.filename().string() + (restart ? ": restart ends" : ": run ends"));
   if (!ok) {
@@ -816,6 +834,197 @@ void testDecomposition(const Build& build) {
         "open faces, 1 and 4 ranks agree at cycle 4: " + sci(injected));
 }
 
+#ifdef TEST_SHDF5
+enum class SheathRestartCase { Settled, MixedAges, NonFinite };
+
+/** Merge the two pieces of an X-face patch without advancing a cycle.
+ *  The old four-plane input deliberately has a stale cached potential. */
+void testSheathCheckpointRemap(const Build& build, const Keys& setup,
+                               SheathRestartCase scenario) {
+  const bool mixed = scenario == SheathRestartCase::MixedAges;
+  const bool nonFinite = scenario == SheathRestartCase::NonFinite;
+  const fs::path dir = build.work / (mixed       ? "sheath_mixed_ages"
+                                     : nonFinite ? "sheath_nonfinite"
+                                                 : "sheath_checkpoint_remap");
+  const Keys keys = setup + Keys{{"OpenFaceSheath", "1 0 0 0 0 0"},
+                                 {"RestartWriteMethod", "shdf5"},
+                                 {"nzc", "26"},
+                                 {"RestartOutputCycle", "100"},
+                                 {"CallFinalize", "1"},
+                                 {"ncycles", "0"}};
+  if (!runSolver(build, dir, kExosphere, keys, 2))
+    return;
+  fs::path source;
+  for (const auto& entry : fs::recursive_directory_iterator(dir / "data"))
+    if (entry.path().filename() == "restart1.hdf")
+      source = entry.path().parent_path();
+  if (source.empty())
+    throw std::runtime_error("missing two-rank sheath checkpoint");
+  for (int rank = 0; rank < 2; ++rank) {
+    const auto path = source / ("restart" + std::to_string(rank) + ".hdf");
+    const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    if (file < 0)
+      throw std::runtime_error("cannot open " + path.string());
+    // Four patches along y. The z patch [11,15) straddles the cut at 13.
+    constexpr size_t n = 4 * 3;
+    hsize_t size = 0;
+    bool ok = H5LTget_dataset_info(file, "sheath_state", &size, nullptr,
+                                   nullptr) >= 0 &&
+              size == 3 * n;
+    std::array<int, 21> layout{};
+    ok = ok &&
+         H5LTget_dataset_info(file, "sheath_layout", &size, nullptr, nullptr) >=
+             0 &&
+         size == layout.size() &&
+         H5LTread_dataset_int(file, "sheath_layout", layout.data()) >= 0 &&
+         layout.back() == 2;
+    layout[0] = rank == 0 ? (mixed ? 0 : 20) : 21;
+    size = layout.size() - 1;
+    ok = ok && H5Ldelete(file, "sheath_layout", H5P_DEFAULT) >= 0 &&
+         H5LTmake_dataset_int(file, "sheath_layout", 1, &size, layout.data()) >=
+             0;
+    std::vector<double> legacy(4 * n, 99.0);
+    std::fill_n(legacy.begin() + n, n, rank + 1.0);     // ledger
+    std::fill_n(legacy.begin() + 2 * n, n, rank + 3.0); // mean
+    std::fill_n(legacy.begin() + 3 * n, n, 2.0 * rank); // level
+    if (rank == 0 && mixed)
+      std::fill(legacy.begin() + n, legacy.end(), 0.0);
+    if (rank == 0 && nonFinite)
+      legacy[3 * n] = std::numeric_limits<double>::quiet_NaN();
+    size = legacy.size();
+    ok = ok && H5Ldelete(file, "sheath_state", H5P_DEFAULT) >= 0 &&
+         H5LTmake_dataset_double(file, "sheath_state", 1, &size,
+                                 legacy.data()) >= 0;
+    H5Fclose(file);
+    if (!ok)
+      throw std::runtime_error("unexpected sheath state in " + path.string());
+  }
+  if (!runSolver(build, dir, kExosphere, keys + Keys{{"ZLEN", "4"}}, 4, true,
+                 nonFinite ? "Non-finite sheath_state" : nullptr) ||
+      nonFinite)
+    return;
+  for (const auto& entry : fs::recursive_directory_iterator(dir / "data")) {
+    if (entry.path().filename() != "restart1.hdf" ||
+        entry.path().parent_path() == source)
+      continue;
+    const hid_t file =
+        H5Fopen(entry.path().c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (file < 0)
+      throw std::runtime_error("cannot open " + entry.path().string());
+    constexpr int n = 4 * 2;
+    std::array<double, 3 * n> state{};
+    hsize_t size = 0;
+    bool ok = H5LTget_dataset_info(file, "sheath_state", &size, nullptr,
+                                   nullptr) >= 0 &&
+              size == state.size() &&
+              H5LTread_dataset_double(file, "sheath_state", state.data()) >= 0;
+    std::array<int, 21> layout{};
+    ok = ok && H5LTread_dataset_int(file, "sheath_layout", layout.data()) >= 0;
+    H5Fclose(file);
+    if (mixed) {
+      check(
+          ok && layout[0] == 0 &&
+              std::all_of(state.begin(), state.end(),
+                          [](double v) { return v == 0; }) &&
+              !lineWith(dir / "restart.log", "incompatible averaging ages")
+                   .empty(),
+          "a rank combining fresh and settled patches restarts its controller");
+      return;
+    }
+    ok = ok && layout[0] == 21;
+    // Rank 1 now spans [7,14). Its second z patch has two level-zero
+    // cells and one level-two cell. It receives all of source 0's ledger
+    // and mean for that patch and half of source 1's.
+    for (int y = 0; y < 4; ++y) {
+      const int patch = y + 4;
+      ok = ok && state[patch] == 2.0 && state[n + patch] == 5.0 &&
+           state[2 * n + patch] == 2.0 / 3.0;
+    }
+    check(ok, "legacy sheath remap conserves charge and averages the "
+              "controller level");
+    return;
+  }
+  check(false, "missing remapped sheath checkpoint");
+}
+#endif
+
+/** The sheath of the open-inflow faces on ranks that cut its faces, past the
+ *  cycles in which its steps settle: the log reports the steps of every face
+ *  that has one; a restart restores the state from the checkpoint, also
+ *  onto more ranks (remapped), and warns where the checkpoint has no sheath
+ *  of a face.  With a cold first species the potential scale comes from the
+ *  warm second one. */
+void testOpenFaceSheath(const Build& build) {
+  std::cout << "open-face sheath\n";
+  const fs::path dir = build.work / "open_face_sheath";
+  const std::string store = storeBackend(build);
+  const Keys keys = kQuiet +
+                    Keys{{"nxc", "24"},
+                         {"nyc", "24"},
+                         {"nzc", "24"},
+                         {"XLEN", "1"},
+                         {"YLEN", "1"},
+                         {"ZLEN", "2"},
+                         {"ncycles", "24"},
+                         {"npcelx", "2 2 0 0 0 0"},
+                         {"npcely", "2 2 0 0 0 0"},
+                         {"npcelz", "2 2 0 0 0 0"},
+                         {"AddExosphereInjection", "0"},
+                         {"VelocitySpectra", "0"},
+                         {"OpenFaceSheath", "1 0 1 1 0 0"}} +
+                    (store.empty() ? Keys{}
+                                   : Keys{{"RestartOutputCycle", "100"},
+                                          {"RestartWriteMethod", store},
+                                          {"CallFinalize", "1"}});
+  if (!runSolver(build, dir, kExosphere, keys, 2))
+    return;
+  const std::string report =
+      lineWith(dir / "run.log", "Sheath of the open-inflow faces at cycle 0");
+  bool faces = !report.empty();
+  for (const char* face : {"Xleft", "Yleft", "Yright"})
+    faces = faces && report.find(face) != std::string::npos;
+  for (const char* face : {"Xright", "Zleft", "Zright"})
+    faces = faces && report.find(face) == std::string::npos;
+  check(faces, "the steps of the three faces with a sheath are reported");
+  check(lineWith(dir / "run.log", "potential scale from species 0") != "",
+        "the first species sets the potential scale");
+  if (!store.empty()) {
+    const std::string warning = "does not hold the sheath";
+    const Keys more = keys + Keys{{"ncycles", "2"}};
+    if (!runSolver(build, dir, kExosphere, more, 2, true))
+      return;
+    check(lineWith(dir / "restart.log", warning).empty(),
+          "the restart restores the sheath of every rank");
+    const Keys remapped = more + Keys{{"YLEN", "2"}};
+    if (!runSolver(build, dir, kExosphere, remapped, kRanks, true))
+      return;
+    check(lineWith(dir / "restart.log", warning).empty(),
+          "a restart onto more ranks restores the sheath of every rank");
+    if (!runSolver(build, dir, kExosphere,
+                   remapped + Keys{{"OpenFaceSheath", "1 0 1 1 1 1"}}, kRanks,
+                   true))
+      return;
+    check(lineWith(dir / "restart.log", warning).find("of 4 ranks") !=
+              std::string::npos,
+          "a restart warns where the checkpoint has no sheath of a face");
+  }
+#ifdef TEST_SHDF5
+  for (auto scenario :
+       {SheathRestartCase::Settled, SheathRestartCase::MixedAges,
+        SheathRestartCase::NonFinite})
+    testSheathCheckpointRemap(build, keys, scenario);
+#endif
+  const fs::path cold = build.work / "open_face_sheath_cold";
+  if (runSolver(build, cold, kExosphere,
+                keys + Keys{{"ncycles", "1"},
+                            {"uth", "0 0.0063 0.045 0.0005 0.045 0.0005"},
+                            {"vth", "0 0.0063 0.045 0.0005 0.045 0.0005"},
+                            {"wth", "0 0.0063 0.045 0.0005 0.045 0.0005"}},
+                2))
+    check(lineWith(cold / "run.log", "potential scale from species 1") != "",
+          "a warm second species sets the potential scale");
+}
+
 void testMagnetosphere(const Build& build) {
   std::cout << "magnetosphere\n";
   const fs::path dir = build.work / "magnetosphere";
@@ -1145,6 +1354,7 @@ int main(int argc, char** argv) {
     testRestart(build);
     testDeposit(build);
     testDecomposition(build);
+    testOpenFaceSheath(build);
     testMagnetosphere(build);
     testFieldWriters(build);
     testCases(build);

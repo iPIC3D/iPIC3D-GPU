@@ -213,9 +213,22 @@ __host__ __device__ inline T modulo(T x, U L, U Linv) {
 /** A speed a particle may have, from its square and c^2: strictly below c
  *  (at c the Lorentz factor is infinite).  The one rule of the drift check
  *  of the initial state, the open-inflow check of the input and the
- *  injection sampler. */
+ *  samplers of the loaders and of the injection: every particle starts its
+ *  first push below c (Collective::pushReach). */
 __host__ __device__ inline bool subluminal(double speedSq, double cSq) {
   return speedSq < cSq;
+}
+
+/** A Maxwellian velocity (sample_maxwellian) below c: drawn again until it
+ *  is subluminal.  The drift must be below c (requireSubluminalDrift), so a
+ *  draw is accepted with a nonzero probability. */
+inline void sample_subluminal_maxwellian(double& u, double& v, double& w,
+                                         double ut, double vt, double wt,
+                                         double u0, double v0, double w0,
+                                         double c, std::mt19937_64& rng) {
+  do
+    sample_maxwellian(u, v, w, ut, vt, wt, u0, v0, w0, rng);
+  while (!subluminal(u * u + v * v + w * w, c * c));
 }
 
 #endif // IPIC_MATH_H

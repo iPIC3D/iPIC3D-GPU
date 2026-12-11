@@ -169,7 +169,8 @@ struct SheathArrays {
 //  Checkpoints
 // =========================================================================
 
-/** Layout and packed controller fields. A rank without patches leaves both empty. */
+/** Layout and packed controller fields. A rank without patches leaves both
+ * empty. */
 struct SheathCheckpoint {
   std::vector<int> layout;
   std::vector<double> state;

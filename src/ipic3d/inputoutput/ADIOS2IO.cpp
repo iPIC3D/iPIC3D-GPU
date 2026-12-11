@@ -5,6 +5,7 @@
 #include "Collective.h"
 #include "EMfields3D.h"
 #include "Grid3DCU.h"
+#include "OutflowCurrent.h"
 #include "OutputTagConfig.h"
 #include "ParticleSoAHost.h"
 #include "RestartSlotManager.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <type_traits>
 
 namespace ADIOS2IO {
 
@@ -150,9 +152,9 @@ void ADIOS2Manager::appendParticleOutput(
   engineParticle.EndStep();
 }
 
-void ADIOS2Manager::writeRestartOutput(int cycle, const string& restartDir,
-                                       double planetCarriedCharge,
-                                       const SheathCheckpoint& sheath) {
+void ADIOS2Manager::writeRestartOutput(
+    int cycle, const string& restartDir, double planetCarriedCharge,
+    const SheathCheckpoint& sheath, const std::vector<double>& outflowCurrent) {
   if (restartOptions.empty())
     return;
 
@@ -177,16 +179,17 @@ void ADIOS2Manager::writeRestartOutput(int cycle, const string& restartDir,
   engineRestart.Put<double>(
       _variableHelper<double>(ioRestart, RestartCheckpoint::planetChargeName),
       planetCarriedCharge);
-  if (!sheath.layout.empty()) {
-    const size_t ints = sheath.layout.size(), values = sheath.state.size();
-    engineRestart.Put<int>(
-        _variableHelper<int>(ioRestart, kSheathLayoutName, {ints}, {0}, {ints}),
-        sheath.layout.data(), adios2::Mode::Sync);
-    engineRestart.Put<double>(_variableHelper<double>(ioRestart,
-                                                      kSheathStateName,
-                                                      {values}, {0}, {values}),
-                              sheath.state.data(), adios2::Mode::Sync);
-  }
+  const auto putArray = [&](const char* name, const auto& array) {
+    if (array.empty())
+      return;
+    using T = typename std::decay_t<decltype(array)>::value_type;
+    const size_t n = array.size();
+    auto variable = _variableHelper<T>(ioRestart, name, {n}, {0}, {n});
+    engineRestart.Put(variable, array.data(), adios2::Mode::Sync);
+  };
+  putArray(kSheathLayoutName, sheath.layout);
+  putArray(kSheathStateName, sheath.state);
+  putArray(kOutflowCurrentName, outflowCurrent);
 
   engineRestart.EndStep();
   engineRestart.Close();

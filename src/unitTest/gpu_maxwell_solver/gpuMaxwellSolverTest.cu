@@ -106,6 +106,7 @@
 #include "GPUStencils.cuh"
 #include "Grid3DCU.h"
 #include "MPIdata.h"
+#include "OutflowCurrent.h"
 #include "Parameters.h"
 #include "ParticleCommInjection.h"
 #include "VCtopology3D.h"
@@ -3033,13 +3034,14 @@ int runOnFields(TestCase testCase, EMfields3D& fields, Grid3DCU& grid,
  *  positions and departures of the particles and, after them, of the outflow
  *  copies; the counters of the mover and its wrap axes. */
 struct ZeroFieldPush {
-  PinnedVector<cudaSolverType> x, y, z;
+  PinnedVector<cudaSolverType> x, y, z, q;
   std::vector<departureArrayElementType> departure;
   MoverCounters count;
   unsigned wrapAxes;
 };
 
-ZeroFieldPush pushInZeroFields(ParticleSoAHost& species, Grid3DCU& grid) {
+ZeroFieldPush pushInZeroFields(ParticleSoAHost& species, Grid3DCU& grid,
+                               double copyFactor = 1.0) {
   particleArrayCUDA particles(&species, 4);
   DeviceArray<ParticleSoADevice> view(1);
   particles.copyToDeviceAsync(view.devPtr(), 0);
@@ -3048,9 +3050,12 @@ ZeroFieldPush pushInZeroFields(ParticleSoAHost& species, Grid3DCU& grid) {
       DeviceArray<hashedSum>::zeroed(departureArrayElementType::HASHED_SUM_NUM);
   auto departures =
       DeviceArray<departureArrayElementType>::zeroed(particles.getCapacity());
-  moverParameter mover(&species, view.devPtr(), sums.devPtr(),
+  const auto boundaries =
+      MoverBoundaries::build(*species.getCollective(), grid);
+  moverParameter mover(boundaries, &species, view.devPtr(), sums.devPtr(),
                        counters.devPtr());
   mover.departureArray = departures.devPtr();
+  mover.copyChargeFactor = copyFactor;
   const grid3DCUDA mesh(&grid);
   auto fields =
       DeviceArray<cudaFieldType>::zeroed(24 * mesh.nxc * mesh.nyc * mesh.nzn);
@@ -3063,6 +3068,7 @@ ZeroFieldPush pushInZeroFields(ParticleSoAHost& species, Grid3DCU& grid) {
   push.x = toHost(particles.getX(), n, 0);
   push.y = toHost(particles.getY(), n, 0);
   push.z = toHost(particles.getZ(), n, 0);
+  push.q = toHost(particles.getQ(), n, 0);
   push.departure.resize(n);
   cudaErrChk(cudaMemcpy(push.departure.data(), departures.devPtr(),
                         n * sizeof(departureArrayElementType),
@@ -3098,6 +3104,38 @@ int checkOutflowPush(ConfigFile config, VCtopology3D& topology,
   if (copies == 2)
     bad += std::abs(std::min(push.x[1], push.x[2]) - 1.) > 1.e-12 ||
            std::abs(std::max(push.x[1], push.x[2]) - (x + 1.)) > 1.e-12;
+  // Y owns the pure Y copy. X owns the diagonal copy even when X is
+  // unselected. The physical loss through Y-right counts once.
+  bad += push.count.openBCAppendCounters.copiedCharge != 0 ||
+         push.count.openBCAppendCounters.lostCharge != 0;
+  config.add("OpenFaceZeroCurrent", "0 0 1 1 0 0");
+  Collective controlled(config, "controlled-outflow-push");
+  ParticleSoAHost beam(0, &controlled, &topology, &grid);
+  beam.appendFromAoS(&p, 1);
+  const auto counted = pushInZeroFields(beam, grid, 1.5);
+  const auto& flux = counted.count.openBCAppendCounters;
+  bad += flux.accepted != copies || flux.rejected != 0 ||
+         flux.copiedCharge != -1.5 || flux.lostCharge != -1;
+  if (flux.accepted == copies) {
+    bad += counted.q[0] != -1;
+    bad += std::count(counted.q.begin() + 1, counted.q.end(), -1.5) != 1;
+    bad +=
+        std::count(counted.q.begin() + 1, counted.q.end(), -1.0) != copies - 1;
+  }
+  // A single integral step can cross either limit. The next cycle must
+  // recover as soon as the error recedes, including after a checkpoint.
+  OutflowCurrent feedback;
+  const unsigned bands = 1;
+  for (const double sign : {-1.0, 1.0}) {
+    const double limit =
+        sign > 0 ? kOutflowCurrentMaxFactor : kOutflowCurrentMinFactor;
+    feedback.integral = -10 * sign;
+    bad += feedback.copyFactor(10 * sign, 1, 1, true) != limit;
+    OutflowCurrent resumed;
+    bad += !resumed.restore(feedback.record(bands), bands);
+    bad += resumed.restore(feedback.record(bands), bands + 1);
+    bad += resumed.copyFactor(10 * sign - (limit - 1), 1, 1, false) != 1;
+  }
   return bad;
 }
 
@@ -3227,6 +3265,39 @@ int checkParticleFaces(TestInput input) {
     const auto& kept = exchange.getCommPclsData()[0];
     bad += kept.get_id() != 1 || kept.get_x() != x || kept.get_z() != z;
   }
+  // Every X rank sends a long flight past X-left. Even the global boundary
+  // fallback must deliver its loss to the one owner along this rank line.
+  ConfigFile longFlight = config;
+  longFlight.add("nxc", 4 * input.xlen);
+  longFlight.add("bcPfaceYright", BCparticles::EXIT);
+  longFlight.add("bcPfaceYleft", BCparticles::OPEN_OUTFLOW);
+  longFlight.add("OpenFaceZeroCurrent", "1 0 1 0 0 0");
+  longFlight.add("dt", 0.5);
+  Collective selected(longFlight, "outflow-exchange");
+  Grid3DCU selectedGrid(&selected, &vct);
+  ParticleSoAHost selectedSpecies(0, &selected, &vct, &selectedGrid);
+  ParticleCommInjection selectedExchange(selectedSpecies);
+  const SpeciesParticle corner(0, 0, 0, -2, -0.5, input.Ly + 1, z, 2);
+  selectedExchange.appendFromAoS(p, 1);
+  selectedExchange.appendFromAoS(&corner, 1);
+  selectedExchange.separateAndSendParticles();
+  const double lost = selectedExchange.recommunicateParticlesUntilDone(1);
+  bad += lost != (vct.getCoordinates(0) == 0 ? -3 * input.xlen : 0);
+  bad += selectedExchange.getCommNOP() != 0;
+  selectedExchange.separateAndSendParticles();
+  bad += selectedExchange.recommunicateParticlesUntilDone(1) != 0;
+  if (vct.getCoordinates(0) == 0) {
+    // At two selected band edges the X, Y and diagonal copies all contribute.
+    const int layers = BCparticles::kOpenFaceLayers;
+    const SpeciesParticle source(0.25, 0.25, 0, -1,
+                                 layers * selectedGrid.getDX(),
+                                 layers * selectedGrid.getDY(), z, 0);
+    selectedSpecies.appendFromAoS(&source, 1);
+    const auto pushed = pushInZeroFields(selectedSpecies, selectedGrid, 1.5);
+    const auto& flux = pushed.count.openBCAppendCounters;
+    bad += flux.accepted != 3 || flux.rejected != 0 ||
+           flux.copiedCharge != -4.5 || flux.lostCharge != 0;
+  }
   ParticleSoAHost tracer(1, &col, &vct, &grid);
   ParticleCommInjection tracerExchange(tracer);
   bad += tracerExchange.makeInjectionParameter().totalInjected != 0;
@@ -3243,6 +3314,72 @@ int checkParticleFaces(TestInput input) {
   int global;
   MPI_Allreduce(&bad, &global, 1, MPI_INT, MPI_SUM, vct.getParticleComm());
   return global;
+}
+
+// Compare the cleaning potential against an ordinary solve with the buffer
+// charge removed explicitly. Xright spans two ranks (5 cells split 3+2);
+// Yleft meets it at a corner. Zleft's outflow code is on a periodic axis.
+int checkOpenLayerCleaning(TestInput input, int rank) {
+  input.Lx = input.nxc = 5;
+  input.Ly = input.nyc = 22;
+  input.Lz = input.nzc = 6;
+  ConfigFile config = input.config(TestCase::Manufactured);
+  config.add("PoissonCorrection", "yes");
+  config.add("PERIODICX_P", 0);
+  config.add("bcPfaceXright", BCparticles::OPEN_OUTFLOW);
+  config.add("PERIODICY", 0);
+  config.add("PERIODICY_P", 0);
+  config.add("bcPfaceYleft", BCparticles::OPEN_INFLOW);
+  config.add("bcEMfaceYleft", BCfields::OPEN);
+  config.add("n_layers_sal", 4);
+  config.add("bcPfaceZleft", BCparticles::OPEN_OUTFLOW);
+
+  Check check;
+  check.rank = rank;
+  check.tolerance = input.comparisonTolerance;
+  std::vector<double> reference;
+  for (bool mask : {false, true}) {
+    if (mask)
+      config.add("PoissonCorrectionExcludeOpenLayers", 1);
+    Collective col(config);
+    VCtopology3D vct(col);
+    vct.setup_vctopology(MPIdata::get_PicGlobalComm());
+    Grid3DCU grid(&col, &vct);
+    EMfields3D fields(&col, &grid, &vct);
+    fields.gpuSolverAllocate();
+    zeroFields(fields);
+    const auto stream = fields.gpuSolverStream();
+    fields.gpuSolverSyncH2D(stream);
+    const auto phi = fields.getPHI();
+    PinnedVector<cudaSolverType> rho(fields.gpuRhoc().size(), 0.0);
+    forEachIndex(interiorBounds(phi), [&](int i, int j, int k) {
+      const int x = grid.getCellOffsetX() + i - 1;
+      const int y = grid.getCellOffsetY() + j - 1;
+      if (mask || (x < input.nxc - BCparticles::kOpenFaceLayers &&
+                   y >= BCparticles::kOpenFaceLayers))
+        rho[(i * grid.getNYC() + j) * grid.getNZC() + k] = 1.0 + x + y;
+    });
+    fields.gpuRhoc().copyFromHostAsync(rho.data(), stream);
+    fields.gpuCalculateE(0);
+    FieldOutputArrays output;
+    output.phi = true;
+    fields.gpuSolverSyncD2H(output, stream);
+    size_t row = 0;
+    forEachIndex(interiorBounds(phi), [&](int i, int j, int k) {
+      if (!mask)
+        reference.push_back(phi.get(i, j, k));
+      else
+        check.near("open-layer cleaning potential", phi.get(i, j, k),
+                   reference[row++], i, j, k);
+    });
+  }
+  if (std::none_of(reference.begin(), reference.end(),
+                   [](double p) { return std::abs(p) > 1e-8; }))
+    check.fail("retained interior charge produced no cleaning potential");
+  int failures;
+  MPI_Allreduce(&check.failures, &failures, 1, MPI_INT, MPI_SUM,
+                MPIdata::get_PicGlobalComm());
+  return failures;
 }
 
 int runCase(TestCase testCase, int rank, int nprocs, const TestInput& input) {
@@ -3302,6 +3439,8 @@ int runCase(TestCase testCase, int rank, int nprocs, const TestInput& input) {
  *  them; oblique-wave also checks the split interpolation of B. */
 int runCaseInModes(TestCase testCase, int rank, int nprocs, TestInput input) {
   int failures = 0;
+  if (testCase == TestCase::InflowLayers)
+    failures += checkOpenLayerCleaning(input, rank);
   if (testCase == TestCase::ObliqueWave) {
     const int local = runInterpolationRangeComplementRegression(rank);
     MPI_Allreduce(&local, &failures, 1, MPI_INT, MPI_SUM,

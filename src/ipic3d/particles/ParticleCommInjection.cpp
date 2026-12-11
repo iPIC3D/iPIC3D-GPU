@@ -97,9 +97,11 @@ void ParticleCommInjection::flushSend() {
 // A long jump can cross several physical faces before its next MPI hop.
 void ParticleCommInjection::applyBCsGlobally(vector_SpeciesParticle& pcls) {
   const auto& h = hostParticles_;
+  const auto& topology = *h.getVirtualTopology();
+  const unsigned controlled = h.getCollective()->getZeroCurrentOutflowFaces();
   double low[3], high[3];
   for (int a = 0; a < 3; ++a) {
-    const bool periodic = h.getVirtualTopology()->particlePeriodic(a);
+    const bool periodic = topology.particlePeriodic(a);
     low[a] = periodic ? -std::numeric_limits<double>::infinity() : 0.;
     high[a] =
         periodic ? std::numeric_limits<double>::infinity() : h.domainLength(a);
@@ -112,17 +114,20 @@ void ParticleCommInjection::applyBCsGlobally(vector_SpeciesParticle& pcls) {
   for (int iteration = 0; start < (int)pcls.size(); ++iteration) {
     for (int f = 0; f < kFaces; ++f) {
       const int a = faceAxis(f);
-      if (h.getVirtualTopology()->particlePeriodic(a))
+      if (topology.particlePeriodic(a))
         continue;
-      const int first =
-          faceHigh(f) ? moveToEnd(pcls, start,
-                                  [&](const SpeciesParticle& p) {
-                                    return p.get_x(a) > high[a];
-                                  })
-                      : moveToEnd(pcls, start, [&](const SpeciesParticle& p) {
-                          return p.get_x(a) < low[a];
-                        });
-      applyFaceBC(pcls, first, f);
+      const auto beyondFace = [&](const SpeciesParticle& p) {
+        return faceHigh(f) ? p.get_x(a) > high[a] : p.get_x(a) < low[a];
+      };
+      if ((controlled & (1u << f)) && topology.neighbourP(f) != MPI_PROC_NULL) {
+        // Leave these for forwarding to the face owner, before a later
+        // face in the same corner can claim them.
+        start = moveToEnd(pcls, start, [&](const SpeciesParticle& p) {
+          return !beyondFace(p);
+        });
+      } else {
+        applyFaceBC(pcls, moveToEnd(pcls, start, beyondFace), f);
+      }
     }
     start = moveToEnd(pcls, start, outside);
     if (iteration >= 100 && start < (int)pcls.size()) {
@@ -142,10 +147,14 @@ void ParticleCommInjection::openInflowVelocity(double vel[3], int axis,
   const double vth[] = {hostParticles_.thermalVelocityX_,
                         hostParticles_.thermalVelocityY_,
                         hostParticles_.thermalVelocityZ_};
-  sample_maxwellian(vel[0], vel[1], vel[2], vth[0], vth[1], vth[2], bcRng_);
-  // Rayleigh-distributed normal speed for the flux through a thermal wall.
-  vel[axis] =
-      inward * vth[axis] * sqrt(-2.0 * log(sample_clopen_u_double(bcRng_)));
+  const double c = hostParticles_.speedOfLight_;
+  do {
+    sample_maxwellian(vel[0], vel[1], vel[2], vth[0], vth[1], vth[2], bcRng_);
+    // Rayleigh-distributed normal speed for the flux through a thermal wall.
+    vel[axis] =
+        inward * vth[axis] * sqrt(-2.0 * log(sample_clopen_u_double(bcRng_)));
+  } while (
+      !subluminal(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2], c * c));
 }
 
 void ParticleCommInjection::applyFaceBC(vector_SpeciesParticle& pcls, int start,
@@ -175,8 +184,13 @@ void ParticleCommInjection::applyFaceBC(vector_SpeciesParticle& pcls, int start,
     }
     break;
   }
-  case BCparticles::EXIT:
   case BCparticles::OPEN_OUTFLOW:
+    if (hostParticles_.getCollective()->getZeroCurrentOutflowFaces() &
+        (1u << f))
+      for (int i = start; i < (int)pcls.size(); ++i)
+        lostOutflowCharge_ += pcls[i].get_q();
+    [[fallthrough]];
+  case BCparticles::EXIT:
     pcls.resize(start);
     break;
   default:
@@ -274,9 +288,10 @@ int ParticleCommInjection::handleReceivedParticles(bool globalBCs) {
  * @param minNumIterations Minimum number of exchange iterations before
  * convergence checks.
  */
-void ParticleCommInjection::recommunicateParticlesUntilDone(
-    int minNumIterations) {
+double
+ParticleCommInjection::recommunicateParticlesUntilDone(int minNumIterations) {
   assert_gt(minNumIterations, 0);
+  lostOutflowCharge_ = 0;
 
   long long numPclsSent;
   for (int iteration = 0; iteration < minNumIterations; iteration++) {
@@ -311,6 +326,7 @@ void ParticleCommInjection::recommunicateParticlesUntilDone(
                   mpiComm_);
     commCount++;
   }
+  return lostOutflowCharge_;
 }
 
 /**
@@ -351,7 +367,8 @@ injectionParameter ParticleCommInjection::makeInjectionParameter() const {
       continue;
     const int a = faceAxis(f);
     int size[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
-    size[a] = std::min(size[a], h.openLayerCells(f));
+    size[a] = std::min(size[a],
+                       h.getCollective()->localOpenLayerCells(f, *h.getGrid()));
     int first[3] = {lo[0], lo[1], lo[2]};
     if (faceHigh(f)) {
       hi[a] -= size[a];

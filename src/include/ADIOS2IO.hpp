@@ -182,10 +182,14 @@ public:
    *              the single value planet_carried_charge; 0 without a planet.
    * @param sheath The rank's sheath of the open-inflow faces, written as the
    *              arrays sheath_layout and sheath_state; none if empty.
+   * @param outflowCurrent The record of the rank's zero-current outflow
+   *              control, written as the array outflow_current; none if
+   *              empty.
    */
   void writeRestartOutput(int cycle, const string& restartDir,
                           double planetCarriedCharge,
-                          const SheathCheckpoint& sheath);
+                          const SheathCheckpoint& sheath,
+                          const std::vector<double>& outflowCurrent);
 
   void
   setRestartParticleCellMetadata(const RestartParticleCellMetadata* metadata) {

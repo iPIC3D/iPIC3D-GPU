@@ -1,6 +1,7 @@
 #ifndef MOVER_KERNEL_CUH
 #define MOVER_KERNEL_CUH
 
+#include "BoundaryFaces.h"
 #include "OpenFaceSheath.h"
 #include "ParticleIDGenerator.cuh"
 #include "ParticleSoAHost.h"
@@ -13,10 +14,73 @@
 /** Threads per block of the mover kernels. */
 constexpr int kMoverBlockSize = 256;
 
+// Rank-local mover parameters. Inactive thresholds are outside the domain.
+// The flags are uniform over a launch: outflowFaces (or the sheath of the
+// open-inflow faces, moverParameter::sheath) selects the kernel
+// (launchMover), doInflow, doReflect and wrapAxes guard their tests in it.
+// Those guards are run-time branches on purpose: every thread of a launch
+// takes the same way (uniform branches, BRA.U in the SASS), so no warp
+// diverges.  The branch-free forms measured 5 % slower, and template
+// parameters for the guards would multiply the mover kernels.
+struct MoverBoundaries {
+  bool doInflow = false, doReflect = false; // any face
+  unsigned outflowFaces = 0; // bit f: this rank meets the copy band
+  // Subset of outflowFaces selected by OpenFaceZeroCurrent.
+  unsigned countOutflowFaces = 0;
+  unsigned exitDestinations = 0; // bit (face + 1), bit 0 is STAY
+  cudaCommonType deleteBoundary[kFaces] = {}, openBoundary[kFaces] = {};
+  cudaCommonType repopulateBoundary[kFaces] = {};
+  cudaCommonType reflectLo[3] = {}, reflectHi[3] = {};
+  cudaCommonType reflectTol = 0; // landing tolerance for pushWithWalls
+  // The periodic axes on which this rank is its own neighbour (bit a): the
+  // mover wraps a particle across them (modulo by wrapLength, wrapInverse =
+  // 1 / wrapLength) instead of sending it through the host exchange.
+  unsigned wrapAxes = 0;
+  cudaCommonType wrapLength[3] = {}, wrapInverse[3] = {};
+  // Two ranges per axis for the mover, as high words of the coordinates
+  // (nonnegative doubles order as their high words do): x is in a range if
+  // unsigned(highWord(x) - first[a]) < span[a], an integer test (a span of
+  // 0: an empty range).  A coordinate a high word short of a plane fails
+  // the test, and the mover applies the exact rules to its particle.
+  //  - the interior of the rank, where no rule of its faces applies:
+  //    strictly inside the rank's box, the layers of its open-inflow faces
+  //    and the bands of its open outflow faces;
+  //  - clear of the open faces: strictly inside those layers and bands
+  //    only (everywhere along an axis without them), where the rules of the
+  //    open faces do not apply.
+  int interiorFirst[3] = {};
+  unsigned interiorSpan[3] = {};
+  int openClearFirst[3] = {};
+  unsigned openClearSpan[3] = {};
+
+  // Planet geometry within reach of this rank: 0 for none, 1 for a sphere,
+  // 2 for a circle in the x-z plane.
+  int doSphere = 0;
+  cudaCommonType sphereOrigin[3] = {};
+  cudaCommonType sphereRadius = 0;
+
+  /** The surface itself is outside the absorbing region. */
+  __host__ __device__ bool insidePlanet(cudaCommonType x, cudaCommonType y,
+                                        cudaCommonType z) const {
+    if (doSphere == 0)
+      return false;
+    const auto dx = x - sphereOrigin[0];
+    const auto dy = doSphere == 1 ? y - sphereOrigin[1] : 0.0;
+    const auto dz = z - sphereOrigin[2];
+    return dx * dx + dy * dy + dz * dz < sphereRadius * sphereRadius;
+  }
+
+  static MoverBoundaries build(const Collective& col, const Grid3DCU& grid);
+};
+
 /** Per-cycle OpenBC append accounting shared by the mover and host pipeline. */
 struct OpenBCAppendCounters {
   uint32_t accepted = 0; ///< Dense initialized prefix at mover completion.
   uint32_t rejected = 0; ///< Reservations rejected because the tail was full.
+  /// Charge lost through the zero-current outflow faces (countOutflowFaces).
+  double lostCharge = 0;
+  /// Charge of the copies appended on the bands of those faces.
+  double copiedCharge = 0;
 };
 
 /** What the mover kernels of one species write (atomics), in device memory
@@ -74,43 +138,27 @@ public:
   double* sheathGain = nullptr;
   double* sheathExchange = nullptr;
 
-  // For sphere
-  int doSphere = 0; // 0: no sphere, 1: sphere, 2: sphere2D(XZ)
-  cudaCommonType sphereOrigin[3] = {};
-  cudaCommonType sphereRadius = 0;
-
-  /** The surface itself is outside the absorbing region. */
-  __host__ __device__ bool insidePlanet(cudaCommonType x, cudaCommonType y,
-                                        cudaCommonType z) const {
-    if (doSphere == 0)
-      return false;
-    const auto dx = x - sphereOrigin[0];
-    const auto dy = doSphere == 1 ? y - sphereOrigin[1] : 0.0;
-    const auto dz = z - sphereOrigin[2];
-    return dx * dx + dy * dy + dz * dz < sphereRadius * sphereRadius;
-  }
-
-  // Landing tolerance of a push on a reflecting wall (pushWithWalls); the
-  // walls are MoverBoundaries::reflectLo and reflectHi
-  cudaCommonType reflectTol = 0;
+  // g: the factor of the charge of the copies on the zero-current outflow
+  // bands (countOutflowFaces), over their source's (c_Solver sets it)
+  cudaCommonType copyChargeFactor = 1;
 
   /**
    * @brief The parameters of species pclHost on its device buffers, with its
    * scalar constants and boundary flags; countersCUDAPtr must hold zeros.
    * The caller binds the current departure and wall buffers before each
-   * launch and sets reflectTol, the planet (doSphere, sphereOrigin,
-   * sphereRadius) and the sheath of the open-inflow faces
-   * (c_Solver::initOpenFaceSheath).
+   * launch. The rank geometry is copied at initialization so kernels read
+   * it directly from the by-value launch parameter. MoverSheath::bind
+   * supplies the sheath patch layout and device buffers.
    */
-  __host__ moverParameter(const ParticleSoAHost* pclHost,
+  __host__ moverParameter(const MoverBoundaries& boundaries,
+                          const ParticleSoAHost* pclHost,
                           ParticleSoADevice* pclsArrayCUDAPtr,
                           hashedSum* hashedSumArrayCUDAPtr,
                           MoverCounters* countersCUDAPtr)
-      : MoverBoundaries(pclHost->moverBoundaries()),
-        pclsArray(pclsArrayCUDAPtr), hashedSumArray(hashedSumArrayCUDAPtr),
-        counters(countersCUDAPtr), dt(pclHost->timeStep_),
-        qom(pclHost->chargeOverMass_), c(pclHost->speedOfLight_),
-        invc(1.0 / pclHost->speedOfLight_),
+      : MoverBoundaries(boundaries), pclsArray(pclsArrayCUDAPtr),
+        hashedSumArray(hashedSumArrayCUDAPtr), counters(countersCUDAPtr),
+        dt(pclHost->timeStep_), qom(pclHost->chargeOverMass_),
+        c(pclHost->speedOfLight_), invc(1.0 / pclHost->speedOfLight_),
         NiterMover(pclHost->numMoverIterations_) {
     if (pclHost->tracksParticleID())
       particleIDGenerator = pclHost->getParticleIDGenerator();

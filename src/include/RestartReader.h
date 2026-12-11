@@ -23,6 +23,7 @@
 // Forward declarations
 class VCtopology3D;
 class Grid3DCU;
+struct OutflowCurrent;
 typedef Grid3DCU Grid;
 
 class RestartReader {
@@ -139,6 +140,22 @@ public:
                                  const std::string& restartDir, int last_cycle,
                                  const SheathLayout& destination,
                                  std::vector<double>& state, int& cycles);
+
+  /**
+   * @brief Read the record of the zero-current outflow control
+   * (kOutflowCurrentName, OutflowCurrent::record) of the source rank whose
+   * box is this rank's: the control belongs to the bands of that box.
+   *
+   * @param faces This rank's selected bands
+   * (MoverBoundaries::countOutflowFaces).
+   * @param state The initialized local controller. Updated on a matching
+   * record.
+   * @return False when a remap changed this rank's box or that rank wrote
+   *         no matching record. Nonfinite values and negative means are errors.
+   */
+  static bool readOutflowCurrent(const VCtopology3D* vct,
+                                 const std::string& restartDir, int last_cycle,
+                                 unsigned faces, OutflowCurrent& state);
 };
 
 #endif // RESTART_READER_H

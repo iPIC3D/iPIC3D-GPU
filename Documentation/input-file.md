@@ -96,8 +96,8 @@ A `qom` of 0 is allowed with a warning, but the charge sign qom/|qom| and the ma
 
 | Topic | Keys |
 |---|---|
-| [Field solver](field-solver.md#parameters) | `SolverType`, `GMREStol`, `DivCleaningTol`, `ChebyshevMaxIter`, `ChebyshevEigMin`, `ChebyshevEigMax`, `BlockJacobiSweeps`, `BlockJacobiOmega`, `PoissonCorrection`, `PoissonCorrectionCycle`, `PoissonCorrectionPlanetCells`, `divBCorrection`, `divBCorrectionCycle`, `PoissonChebMaxIter`, `PoissonChebEigRatio`, `PoissonChebRescaleEigMin`, `PoissonChebRescaleEigMax`, `Smooth`, `SmoothNiter`, `HaloOverlap`, `SolverSourceGrowthLimit`, `SolverStopOnNonConvergence` |
-| [Boundary conditions](boundary-conditions.md#boundary-keys) | `yes_sal`, `n_layers_sal`, `sal_tangential_B`, `ApplyInflowBcsEImage`, `OutflowLayerFields`, `ForceWallB`, `OpenFaceSheath` |
+| [Field solver](field-solver.md#parameters) | `SolverType`, `GMREStol`, `DivCleaningTol`, `ChebyshevMaxIter`, `ChebyshevEigMin`, `ChebyshevEigMax`, `BlockJacobiSweeps`, `BlockJacobiOmega`, `PoissonCorrection`, `PoissonCorrectionCycle`, `PoissonCorrectionPlanetCells`, `PoissonCorrectionExcludeOpenLayers`, `divBCorrection`, `divBCorrectionCycle`, `PoissonChebMaxIter`, `PoissonChebEigRatio`, `PoissonChebRescaleEigMin`, `PoissonChebRescaleEigMax`, `Smooth`, `SmoothNiter`, `HaloOverlap`, `SolverSourceGrowthLimit`, `SolverStopOnNonConvergence` |
+| [Boundary conditions](boundary-conditions.md#boundary-keys) | `yes_sal`, `n_layers_sal`, `sal_tangential_B`, `ApplyInflowBcsEImage`, `OutflowLayerFields`, `ForceWallB`, `OpenFaceSheath`, `OpenFaceZeroCurrent`, `OpenFaceZeroCurrentCycles`, `OpenFaceReportCycle` |
 | [Planet](boundary-conditions.md#planet-surface-dipole-dipole2d) | `Planet_radius`, `x_center_planet`, `y_center_planet`, `z_center_planet`, `planetReflectionType`, `PlanetReflectMinRadius`, `PlanetDiagnosticsCycle` |
 | [Dipole](cases.md#case-specific-keys) | `x_center_dipole`, `y_center_dipole`, `z_center_dipole`, `B1z` |
 | [Simulation cases](cases.md#case-specific-keys) | `delta`, `pertGEM`, `pertHump`, `deltaxHump`, `deltayHump`, `kxHump`, `kyHump`, `currentFromAmpere`, `spatiallyVaryingThermal` |

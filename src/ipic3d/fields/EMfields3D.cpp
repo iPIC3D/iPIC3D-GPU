@@ -448,7 +448,7 @@ bool EMfields3D::isPlanetNode(int i, int j, int k, bool planeXZ) const {
 }
 
 PinnedVector<int> EMfields3D::planetNodes() const {
-  const bool planeXZ = get_col().getCase() == "Dipole2D";
+  const bool planeXZ = get_col().getCaseType() == CaseType::Dipole2D;
   if (planeXZ)
     assert_eq(nyn, 4);
   PinnedVector<int> nodes;
@@ -468,19 +468,33 @@ double EMfields3D::planetChargeDensity(int is) const {
 
 PinnedVector<int> EMfields3D::correctionMaskRows() const {
   PinnedVector<int> rows;
-  const double planetCells = get_col().getPoissonCorrectionPlanetCells();
-  if (!get_col().hasPlanet() || planetCells < 0.0)
-    return rows;
+  const Collective& col = get_col();
   const Grid& grid = get_grid();
-  const bool planeXZ = get_col().getCase() == "Dipole2D";
-  const double rMax = Planet_radius + planetCells * grid.getDX();
+  const double planetCells = col.getPoissonCorrectionPlanetCells();
+  const bool maskPlanet = col.hasPlanet() && planetCells >= 0.0;
   const int n[3] = {nxc - 2, nyc - 2, nzc - 2};
+  int lo[3] = {}, hi[3] = {n[0], n[1], n[2]};
+  bool hasLocalLayer = false;
+  if (col.getPoissonCorrectionExcludeOpenLayers()) {
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = col.localOpenLayerCells(2 * a, grid);
+      hi[a] -= col.localOpenLayerCells(2 * a + 1, grid);
+      hasLocalLayer |= lo[a] > 0 || hi[a] < n[a];
+    }
+  }
+  if (!maskPlanet && !hasLocalLayer)
+    return rows;
+  const bool planeXZ = col.getCaseType() == CaseType::Dipole2D;
+  const double rMax = Planet_radius + planetCells * grid.getDX();
   for (int i = 0; i < n[0]; i++)
     for (int j = 0; j < n[1]; j++)
       for (int k = 0; k < n[2]; k++)
         // row (i, j, k) is the interior cell (i + 1, j + 1, k + 1)
-        if (withinPlanetRadius(grid.getGlobalXC(i + 1), grid.getGlobalYC(j + 1),
-                               grid.getGlobalZC(k + 1), rMax, planeXZ))
+        if (i < lo[0] || i >= hi[0] || j < lo[1] || j >= hi[1] || k < lo[2] ||
+            k >= hi[2] ||
+            (maskPlanet && withinPlanetRadius(
+                               grid.getGlobalXC(i + 1), grid.getGlobalYC(j + 1),
+                               grid.getGlobalZC(k + 1), rMax, planeXZ)))
           rows.push_back((i * n[1] + j) * n[2] + k);
   return rows;
 }
@@ -771,7 +785,7 @@ void EMfields3D::init() {
     }
     // TaylorGreen: reset the species densities on the node planes of each
     // open face (bcEMface = 2) to sign(q) rhoINIT / 4pi
-    else if (col->getCase().find("TaylorGreen") != std::string::npos) {
+    else if (col->getCaseType() == CaseType::TaylorGreen) {
       ConstantChargeOpenBC();
     }
 

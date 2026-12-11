@@ -46,6 +46,25 @@
 #include <string>
 #include <vector>
 
+namespace iPic3D {
+/** Simulation case selected by the input key Case. */
+enum class CaseType {
+  GEMnoPert,
+  ForceFree,
+  GEM,
+  GEMDoubleHarris,
+  Batsrus,
+  Dipole,
+  Dipole2D,
+  NullPoints,
+  TaylorGreen,
+  HumpPert,
+  RandomCase,
+  GEMHarris,
+  Default // unknown string → default initialisation
+};
+} // namespace iPic3D
+
 class ConfigFile;
 using namespace std;
 
@@ -76,10 +95,13 @@ private:
   /** Reads and checks the data-analysis options (after ns, qom, the cells
    *  and XLEN, YLEN, ZLEN). */
   void readDataAnalysisInput(const ConfigFile& config);
-  /** Reads and checks OpenFaceSheath, and chooses its reference species
-   *  (after the species, the cells, the lengths, XLEN, YLEN, ZLEN, c, dt
-   *  and the particle boundary codes). */
-  void readOpenFaceSheath(const ConfigFile& config);
+  /** The 0/1 flags of key, one per face (Xleft Xright Yleft Yright Zleft
+   *  Zright), as a mask (bit f: face f); 0 without the key. */
+  unsigned readFaceMask(const ConfigFile& config, const char* key) const;
+  /** Reads and checks OpenFaceSheath and OpenFaceZeroCurrent, and chooses
+   *  the reference species of the sheath (after the species, the cells, the
+   *  lengths, XLEN, YLEN, ZLEN, c, dt and the particle boundary codes). */
+  void readOpenFaceControls(const ConfigFile& config);
   /** Reads and checks the options of the two sets of probes (after Lx, Ly,
    *  Lz, the cells and XLEN, YLEN, ZLEN; before dx, dy, dz are set). */
   void readProbesInput(const ConfigFile& config);
@@ -263,6 +285,14 @@ public:
   bool isOpenInflowFace(int f) const {
     return particleFaceCode(f) == BCparticles::OPEN_INFLOW;
   }
+  bool isOpenParticleFace(int f) const {
+    const int code = particleFaceCode(f);
+    return code == BCparticles::OPEN_INFLOW ||
+           code == BCparticles::OPEN_OUTFLOW;
+  }
+  /** Number of this rank's interior cells along the face normal that belong
+   *  to the global open particle layer. Zero on closed or periodic faces. */
+  int localOpenLayerCells(int f, const Grid& grid) const;
   /** The cells of the domain in the layer of face f: those of an open-inflow
    *  layer on an open-inflow face, else 0. */
   int openInflowLayerCells(int f) const {
@@ -270,13 +300,25 @@ public:
   }
   /** Whether open-inflow face f has a sheath at the inner edge of its layer
    *  (OpenFaceSheath). */
-  bool getOpenFaceSheath(int f) const { return openFaceSheath[f]; }
+  bool getOpenFaceSheath(int f) const { return openFaceSheath & (1u << f); }
   /** The species whose thermal energy per charge sets the potential scale of
    *  the sheath of the open-inflow faces, and one of whose macro-particles
    *  is its least charge exchanged per cycle: the first refilled species
    *  with q < 0 and a thermal spread, else the first refilled one with a
    *  thermal spread; -1 without OpenFaceSheath. */
   int getOpenFaceSheathSpecies() const { return openFaceSheathSpecies; }
+  /** The faces selected by OpenFaceZeroCurrent (bit f: face f), open
+   *  particle outflows, and the relaxation time of their control in cycles
+   *  (OpenFaceZeroCurrentCycles). */
+  unsigned getZeroCurrentOutflowFaces() const {
+    return zeroCurrentOutflowFaces;
+  }
+  double getOpenFaceZeroCurrentCycles() const {
+    return openFaceZeroCurrentCycles;
+  }
+  /** Cycles between the log reports of the sheath and of the zero-current
+   *  outflows (OpenFaceReportCycle); <= 0: none. */
+  int getOpenFaceReportCycle() const { return openFaceReportCycle; }
   bool getApplyInflowBcsEImage() const { return applyInflowBcsEImage; }
   bool getForceWallB() const { return forceWallB; }
   bool getOutflowLayerSolved() const { return outflowLayerSolved; }
@@ -309,8 +351,19 @@ public:
   string getRestartSelectionReport() const { return (RestartSelectionReport); }
   string getinputfile() const { return (inputfile); }
   string getCase() const { return (Case); }
-  /** Whether the case has a planet (Dipole, Dipole2D). */
-  bool hasPlanet() const { return Case == "Dipole" || Case == "Dipole2D"; }
+  iPic3D::CaseType getCaseType() const { return caseType_; }
+  /** Planet cases use the relativistic mover and its kinetic diagnostics. */
+  bool hasPlanet() const {
+    return caseType_ == iPic3D::CaseType::Dipole ||
+           caseType_ == iPic3D::CaseType::Dipole2D;
+  }
+  /** The farthest one push moves a particle, c dt, with either mover: the
+   *  relativistic push moves it with its mean velocity, below c; the
+   *  standard push with the mean of its start velocity, below c
+   *  (subluminal at every source of particles, capped by every push), and
+   *  of its capped end velocity.  The ranks within it of a face apply the
+   *  rules of that face to the pushes. */
+  double pushReach() const { return c * dt; }
   string getSimName() const { return (SimName); }
   /** FieldWriteMethod: the field output backend. */
   string getFieldWriteMethod() const { return fieldWriteMethod; }
@@ -378,6 +431,9 @@ public:
    *  correction source. A negative value disables the mask. */
   double getPoissonCorrectionPlanetCells() const {
     return PoissonCorrectionPlanetCells;
+  }
+  bool getPoissonCorrectionExcludeOpenLayers() const {
+    return poissonCorrectionExcludeOpenLayers;
   }
   string getdivBCorrection() const { return (divBCorrection); }
   int getdivBCorrectionCycle() const { return (divBCorrectionCycle); }
@@ -586,8 +642,9 @@ private:
   /*! Energy for Test Particles */
   std::unique_ptr<double[]> energy;
 
-  /*! Case type */
+  /*! Original case name and its resolved simulation case. */
   string Case;
+  iPic3D::CaseType caseType_ = iPic3D::CaseType::Default;
   /*! Field output backend */
   string fieldWriteMethod;
   /*! Simulation name */
@@ -598,6 +655,7 @@ private:
   /*! cells within Planet_radius + this many dx of the planet centre are left
    *  out of the div(E) correction's source; negative (default -1): none */
   double PoissonCorrectionPlanetCells;
+  bool poissonCorrectionExcludeOpenLayers;
   string divBCorrection;
   int divBCorrectionCycle;
   /*! Sort particles every SortingCycle cycles (0=disabled) */
@@ -634,9 +692,15 @@ private:
   int bcPface[kFaces];
   int bcPHIface[kFaces];
   /*! Open-inflow faces with a sheath at the inner edge of their layer
-   *  (OpenFaceSheath), and the species that sets its scale */
-  bool openFaceSheath[kFaces] = {};
+   *  (OpenFaceSheath, bit f: face f), and the species that sets its scale */
+  unsigned openFaceSheath = 0;
   int openFaceSheathSpecies = -1;
+  /*! Open outflow faces with the zero-current control (OpenFaceZeroCurrent,
+   *  bit f: face f), its relaxation time in cycles, and the cycles between
+   *  the log reports of the sheath and of this control */
+  unsigned zeroCurrentOutflowFaces = 0;
+  double openFaceZeroCurrentCycles = 0.0;
+  int openFaceReportCycle = 0;
 
   /*! Inflow rows in the Maxwell image (default true), on the field inflow
    *  faces (FaceKind::Inflow) */

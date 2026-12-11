@@ -1025,6 +1025,156 @@ void testOpenFaceSheath(const Build& build) {
           "a warm second species sets the potential scale");
 }
 
+// A neutral cold beam crosses x+ and makes return copies at x-. Both
+// species carry a measurable current separately. Nothing crosses y+.
+void testOutflowZeroCurrent(const Build& build) {
+  const Keys beam = kQuiet + Keys{{"ncycles", "1"},
+                                  {"dt", "0.2"},
+                                  {"XLEN", "1"},
+                                  {"YLEN", "1"},
+                                  {"ZLEN", "1"},
+                                  {"Lx", "1.6"},
+                                  {"Ly", "1.6"},
+                                  {"Lz", "1.6"},
+                                  {"nxc", "16"},
+                                  {"nyc", "16"},
+                                  {"nzc", "16"},
+                                  {"PERIODICX", "1"},
+                                  {"PERIODICX_P", "0"},
+                                  {"PERIODICZ", "1"},
+                                  {"bcPfaceXleft", "3"},
+                                  {"B0z", "0"},
+                                  {"B1z", "0"},
+                                  {"x_center_planet", "-100"},
+                                  {"x_center_dipole", "-100"},
+                                  {"qom", "-1 1"},
+                                  {"rhoINIT", "0.0001 0.0001"},
+                                  {"u0", "0.6 0.6"},
+                                  {"uth", "0 0"},
+                                  {"vth", "0 0"},
+                                  {"wth", "0 0"},
+                                  {"SortingCycle", "0"}};
+  for (bool axial : {false, true}) {
+    const fs::path dir = build.work / (axial ? "control_x" : "control_y");
+    const Keys flags{
+        {"OpenFaceZeroCurrent", axial ? "0 1 0 0 0 0" : "0 0 0 1 0 0"}};
+    if (!runSolver(build, dir, "magnetosphere/testMagnetosphere3Dsmall.inp",
+                   beam + flags, 1))
+      continue;
+    std::ifstream log(dir / "run.log");
+    bool matched = false;
+    for (std::string line; std::getline(log, line);) {
+      const std::string ledger = "net charge gained per species: ";
+      const std::string copies = "copy charge per cycle: ";
+      const auto q = line.find(ledger), c = line.find(copies);
+      if (q == std::string::npos || c == std::string::npos)
+        continue;
+      std::istringstream charges(line.substr(q + ledger.size()));
+      std::istringstream copied(line.substr(c + copies.size()));
+      double qe, qi, ce, ci;
+      matched = (charges >> qe >> qi) && (copied >> ce >> ci) && ce == 0 &&
+                ci == 0 &&
+                (axial ? (qe > 0 && qi == -qe) : (qe == 0 && qi == 0));
+      break;
+    }
+    check(matched, axial ? "only x+ losses count, x- copies stay uncounted"
+                         : "y+ controller ignores both x faces");
+  }
+  // Only the inflowing copies at the left outflow carry the correction.
+  // Unequal source charges drive the electron factor below one on the first
+  // push.  Cycle zero writes slot A before the push, Finalize the updated
+  // state to B, and a zero-cycle restart from B writes it again to A.
+  const std::string deck = "magnetosphere/testMagnetosphere3Dsmall.inp";
+  const std::string warning = "does not hold the zero-current";
+  std::vector<std::string> stores;
+  if (build.adios2)
+    stores.push_back("adios2");
+  if (build.hdf5)
+    stores.push_back("shdf5");
+  for (const std::string& store : stores) {
+    const auto dir = build.work / ("outflow_feedback_restart_" + store);
+    const Keys control = beam + Keys{{"OpenFaceZeroCurrent", "1 0 0 0 0 0"},
+                                     {"OpenFaceZeroCurrentCycles", "2"},
+                                     {"rhoINIT", "0.0002 0.0001"},
+                                     {"RestartWriteMethod", store},
+                                     {"RestartOutputCycle", "20"},
+                                     {"CallFinalize", "1"}};
+    if (!runSolver(build, dir, deck, control, 1))
+      continue;
+    const std::string line = lineWith(dir / "run.log", "copy factors:");
+    const auto pos = line.find("copy factors:");
+    double electron = 0, ion = 0;
+    if (pos != std::string::npos) {
+      std::istringstream factors(
+          line.substr(pos + std::string("copy factors:").size()));
+      factors >> electron >> ion;
+    }
+    check(electron >= 0.5 && electron < 1 && ion == 1,
+          "an excess of negative copy charge reduces only the electron "
+          "weight");
+    if (!runSolver(build, dir, deck, control + Keys{{"ncycles", "0"}}, 1, true))
+      continue;
+    check(lineWith(dir / "restart.log", warning).empty(),
+          store + ": a restart restores the zero-current outflow control");
+#ifdef TEST_SHDF5
+    if (store == "shdf5") {
+      std::array<std::vector<double>, 2> records;
+      bool ok = true;
+      for (int slot = 0; slot < 2; ++slot) {
+        const auto path = dir / (slot ? "data/restart_A/restart0.hdf"
+                                      : "data/restart_B/restart0.hdf");
+        const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        hsize_t size = 0;
+        ok = ok && file >= 0 &&
+             H5LTget_dataset_info(file, "outflow_current", &size, nullptr,
+                                  nullptr) >= 0;
+        records[slot].resize(size);
+        ok = ok && size == 2 + 2 * 2 &&
+             H5LTread_dataset_double(file, "outflow_current",
+                                     records[slot].data()) >= 0;
+        if (file >= 0)
+          H5Fclose(file);
+      }
+      check(ok && records[0] == records[1] && records[0][0] == 1 &&
+                records[0][3] > 0,
+            "a zero-cycle restart writes the same outflow_current record");
+    }
+#endif
+    if (runSolver(build, dir, deck,
+                  control + Keys{{"ncycles", "0"},
+                                 {"OpenFaceZeroCurrent", "1 1 0 0 0 0"}},
+                  1, true))
+      check(lineWith(dir / "restart.log", warning).find("of 1 rank") !=
+                std::string::npos,
+            store + ": a restart with other bands starts their control "
+                    "from 0");
+  }
+  runSolver(build, build.work / "invalid_outflow_selection", deck,
+            beam + Keys{{"bcPfaceXleft", "2"},
+                        {"OpenFaceZeroCurrent", "1 0 0 0 0 0"}},
+            1, false, "must be an open particle outflow");
+  runSolver(build, build.work / "invalid_open_face_report", deck,
+            beam + Keys{{"OpenFaceReportCycle", "3.5"}}, 1, false,
+            "OpenFaceReportCycle needs one integer");
+  // Two ranks of 3 cells along x: the band of Xleft reaches the second rank
+  runSolver(build, build.work / "thin_outflow_rank", deck,
+            beam + Keys{{"OpenFaceZeroCurrent", "1 0 0 0 0 0"},
+                        {"nxc", "6"},
+                        {"XLEN", "2"}},
+            2, false, "they need more than the 3 cells of its band");
+  // The X rank spans 4 cells (0.4). A Y sheath crossing can reach the
+  // selected band from the next X rank in a flight of 0.2.
+  runSolver(build, build.work / "outflow_transverse_sheath", deck,
+            beam + Keys{{"OpenFaceZeroCurrent", "1 0 0 0 0 0"},
+                        {"OpenFaceSheath", "0 0 1 0 0 0"},
+                        {"PERIODICY_P", "0"},
+                        {"bcPfaceYleft", "2"},
+                        {"XLEN", "2"},
+                        {"nxc", "8"},
+                        {"Lx", "0.8"}},
+            2, false, "cells of the layer and more than c dt");
+}
+
 void testMagnetosphere(const Build& build) {
   std::cout << "magnetosphere\n";
   const fs::path dir = build.work / "magnetosphere";
@@ -1045,6 +1195,7 @@ void testMagnetosphere(const Build& build) {
                          {"PoissonCorrection", "yes"},
                          {"PoissonCorrectionCycle", "2"},
                          {"PoissonCorrectionPlanetCells", "1"},
+                         {"PoissonCorrectionExcludeOpenLayers", "1"},
                          {"FieldWriteMethod", build.hdf5 ? "shdf5" : "pvtk"},
                          {"FieldOutputCycle", "2"},
                          {"DiagnosticsOutputCycle", "2"},
@@ -1298,6 +1449,19 @@ void testCases(const Build& build) {
     runWithProbe(build, "case_" + name, run.first, run.second, average);
     average = !average;
   }
+
+  // Species 0 carries the whole Harris current. With B0x = 1, delta = 0.5
+  // and unit sheet density its derived drift is 2c, even with a small w0.
+  runSolver(build, build.work / "cold_superluminal_drift", kGem2D,
+            tiny2D + Keys{{"Case", "GEMHarris"},
+                          {"currentFromAmpere", "1"},
+                          {"B0x", "1"},
+                          {"w0", "0.1 0 0 0"},
+                          {"uth", "0 0 0 0"},
+                          {"vth", "0 0 0 0"},
+                          {"wth", "0 0 0 0"}},
+            kRanks, false,
+            "species 0: the initial state needs a drift speed of 2 c at (");
 }
 
 /** The E that the probes read: with theta = 1 the solver swaps it at each step
@@ -1355,6 +1519,7 @@ int main(int argc, char** argv) {
     testDeposit(build);
     testDecomposition(build);
     testOpenFaceSheath(build);
+    testOutflowZeroCurrent(build);
     testMagnetosphere(build);
     testFieldWriters(build);
     testCases(build);

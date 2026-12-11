@@ -82,12 +82,10 @@ inline constexpr FaceKind kOpenFieldKinds[] = {
 inline constexpr int kOpenBLayersMinCells = 9;
 
 namespace BCparticles {
-/** Cells of the particle layer of an open face.  An open-inflow face empties
- *  its layer in the mover and refills it (ParticleSoAHost::
- *  moverBoundaries, ParticleCommInjection::makeInjectionParameter); an
- *  open-outflow face makes the plasma beyond it from its layer
- *  (ParticleSoAHost::moverBoundaries), and the field outflow
- *  layer contains it (FieldBoundarySpec::outflowLayers). */
+/** Width in cells used by MoverBoundaries::build for inflow deletion and
+ *  outflow copying. ParticleCommInjection::makeInjectionParameter refills
+ *  the inflow layer. FieldBoundarySpec::outflowLayers covers the outflow
+ *  particle layer. */
 inline constexpr int kOpenFaceLayers = 3;
 } // namespace BCparticles
 
@@ -101,6 +99,8 @@ inline constexpr int n_layers_sal = 3;
 inline constexpr int sal_tangential_B = 1;
 inline constexpr int ApplyInflowBcsEImage = 1;
 inline constexpr int ForceWallB = 0;
+inline constexpr double OpenFaceZeroCurrentCycles = 50;
+inline constexpr int OpenFaceReportCycle = 300;
 inline constexpr const char* OutflowLayerFields[] = {"solved",
                                                      "copy"}; // default first
 } // namespace BoundaryDefaults

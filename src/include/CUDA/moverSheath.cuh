@@ -54,13 +54,19 @@ public:
   /** Restore the fresh-run state before replaying a mover launch. */
   void reset(cudaStream_t stream) { storage_.setZero(stream); }
 
-  void bind(moverParameter& mover) const {
-    mover.sheath = layout;
+  /** Bind this rank's patch offsets and shared buffers to its species. */
+  void bind(moverParameter* movers, std::size_t count) const {
+    int first[kFaces];
     for (int f = 0; f < kFaces; ++f)
-      mover.sheathFirst[f] = layout.first(f);
-    mover.sheathPotential = arrays[SheathField::Potential];
-    mover.sheathGain = arrays[SheathField::Gain];
-    mover.sheathExchange = arrays[SheathField::Exchange];
+      first[f] = layout.first(f);
+    for (std::size_t i = 0; i < count; ++i) {
+      auto& mover = movers[i];
+      mover.sheath = layout;
+      std::copy_n(first, kFaces, mover.sheathFirst);
+      mover.sheathPotential = arrays[SheathField::Potential];
+      mover.sheathGain = arrays[SheathField::Gain];
+      mover.sheathExchange = arrays[SheathField::Exchange];
+    }
   }
 
 private:

@@ -105,9 +105,13 @@ public:
    *              0 without a planet.
    * @param sheath This rank's sheath of the open-inflow faces, stored in
    *              the rank's checkpoint file; empty without one.
+   * @param outflowCurrent The record of this rank's zero-current outflow
+   *              control (OutflowCurrent::record), stored in the rank's
+   *              checkpoint file; empty without one.
    */
   void writeRestart(int cycle, double planetCarriedCharge,
-                    SheathCheckpoint sheath);
+                    SheathCheckpoint sheath,
+                    std::vector<double> outflowCurrent);
 
   /**
    * @brief Wait for the deferred outputs, complete them (the last checkpoint

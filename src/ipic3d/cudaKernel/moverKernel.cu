@@ -1,8 +1,14 @@
+#include <algorithm>
 #include <assert.h>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <math.h>
 
 #include "BCparticles.h"
+#include "Collective.h"
+#include "Grid3DCU.h"
+#include "VCtopology3D.h"
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
 #include "hashedSum.cuh"
@@ -25,6 +31,122 @@ constexpr int kMaxSubcycles = 1024;
 /** Alignment in bytes of the mover's field buffer (a cudaMalloc base),
  *  promised to the compiler for its 128-bit loads (GridFields). */
 constexpr std::uintptr_t kFieldBufferAlignment = 16;
+
+MoverBoundaries MoverBoundaries::build(const Collective& col,
+                                       const Grid3DCU& grid) {
+  const auto& topology = grid.get_vct();
+  MoverBoundaries b;
+  const double spacing[] = {grid.getDX(), grid.getDY(), grid.getDZ()};
+  const double start[] = {grid.getXstart(), grid.getYstart(), grid.getZstart()};
+  const double end[] = {grid.getXend(), grid.getYend(), grid.getZend()};
+  const double length[] = {col.getLx(), col.getLy(), col.getLz()};
+  const double reach = col.pushReach();
+  const auto inf = std::numeric_limits<cudaCommonType>::infinity();
+  const auto unbounded = std::numeric_limits<cudaCommonType>::max();
+  // The faces whose rules the mover applies on this rank, an inflow layer or
+  // an outflow band: their inner plane is openBoundary
+  bool openFace[kFaces] = {};
+  for (int f = 0; f < kFaces; ++f) {
+    const int a = faceAxis(f), code = col.particleFaceCode(f);
+    const bool high = faceHigh(f),
+               physical = topology.neighbourP(f) == MPI_PROC_NULL;
+    const bool mirror = physical && code == BCparticles::PERFECT_MIRROR;
+    const double width = BCparticles::kOpenFaceLayers * spacing[a];
+    b.openBoundary[f] = high ? length[a] - width : width;
+    // A particle exactly on a rank seam may belong to either rank.
+    const bool outflow =
+        code == BCparticles::OPEN_OUTFLOW &&
+        (high ? end[a] >= b.openBoundary[f] : start[a] <= b.openBoundary[f]);
+    if (outflow)
+      b.outflowFaces |= 1u << f;
+    b.deleteBoundary[f] = topology.particlePeriodic(a)
+                              ? (high ? unbounded : -unbounded)
+                              : (high ? length[a] : 0.);
+    // The inflow layer is global, so that a push that crosses a rank
+    // boundary into it is removed in the same cycle; it is tested on the
+    // ranks a push can reach it from.
+    const bool inflow = code == BCparticles::OPEN_INFLOW &&
+                        (high ? end[a] + reach >= b.openBoundary[f]
+                              : start[a] - reach <= b.openBoundary[f]);
+    b.doInflow |= inflow;
+    b.repopulateBoundary[f] =
+        inflow ? b.openBoundary[f] : (high ? unbounded : -unbounded);
+    openFace[f] = inflow || outflow;
+    if (physical && code == BCparticles::EXIT)
+      b.exitDestinations |= 1u << (f + 1);
+    b.doReflect |= mirror;
+    if (high)
+      b.reflectHi[a] = mirror ? end[a] : inf;
+    else
+      b.reflectLo[a] = mirror ? start[a] : -inf;
+  }
+  b.countOutflowFaces = b.outflowFaces & col.getZeroCurrentOutflowFaces();
+  // The ranges of the mover's integer tests: per axis, between the planes of
+  // the open faces (the inner edge of an inflow layer or of an outflow
+  // band), and those and the rank's box
+  const auto highWord = [](double x) {
+    std::int64_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    return std::int64_t(bits >> 32);
+  };
+  // the high words strictly between those of low and high (which a range
+  // without a plane on that side replaces by the least or largest word)
+  const auto wordRange = [&](bool hasLow, double low, bool hasHigh, double high,
+                             int& first, unsigned& span) {
+    const std::int64_t least = std::numeric_limits<int>::min(),
+                       largest = std::numeric_limits<int>::max();
+    const std::int64_t from = hasLow ? highWord(low) + 1 : least;
+    const std::int64_t to = hasHigh ? highWord(high) - 1 : largest;
+    const bool ordered = (!hasLow || low >= 0) && (!hasHigh || high >= 0);
+    first = int(from);
+    span = ordered && to >= from
+               ? unsigned(std::min<std::int64_t>(
+                     to - from + 1, std::numeric_limits<unsigned>::max()))
+               : 0u;
+  };
+  for (int a = 0; a < 3; ++a) {
+    const int lowFace = 2 * a, highFace = 2 * a + 1;
+    const bool hasLow = openFace[lowFace], hasHigh = openFace[highFace];
+    const double low = b.openBoundary[lowFace], high = b.openBoundary[highFace];
+    wordRange(hasLow, low, hasHigh, high, b.openClearFirst[a],
+              b.openClearSpan[a]);
+    wordRange(true, hasLow ? std::max(low, start[a]) : start[a], true,
+              hasHigh ? std::min(high, end[a]) : end[a], b.interiorFirst[a],
+              b.interiorSpan[a]);
+  }
+  // Both faces of an axis wrap only on the one rank along it: its own
+  // periodic neighbour.
+  for (int a = 0; a < 3; ++a)
+    if (topology.wrapsParticles(2 * a) && topology.wrapsParticles(2 * a + 1)) {
+      b.wrapAxes |= 1u << a;
+      b.wrapLength[a] = length[a];
+      b.wrapInverse[a] = 1. / length[a];
+    }
+  b.reflectTol =
+      kWallTolerance * std::min({spacing[0], spacing[1], spacing[2]});
+  if (col.hasPlanet()) {
+    const bool planeXZ = col.getCaseType() == iPic3D::CaseType::Dipole2D;
+    b.sphereOrigin[0] = col.getx_center_planet();
+    b.sphereOrigin[1] = planeXZ ? 0.0 : col.gety_center_planet();
+    b.sphereOrigin[2] = col.getz_center_planet();
+    b.sphereRadius = col.getPlanet_radius();
+    // Distance from the planet centre to the rank's box. Keep one cell of
+    // margin for round-off in the push.
+    double distance2 = 0;
+    for (int a = 0; a < 3; ++a) {
+      if (planeXZ && a == 1)
+        continue;
+      const double gap = std::max(
+          {start[a] - b.sphereOrigin[a], b.sphereOrigin[a] - end[a], 0.0});
+      distance2 += gap * gap;
+    }
+    const double margin = std::max({spacing[0], spacing[1], spacing[2]});
+    const double limit = b.sphereRadius + (reach + margin);
+    if (distance2 <= limit * limit)
+      b.doSphere = planeXZ ? 2 : 1;
+  }
+  return b;
+}
 
 // ======= Inline mover helpers =======
 
@@ -49,31 +171,41 @@ markForDeletion(const moverParameter* moverParam, uint32_t pidx) {
 /**
  * @brief Clamp finite superluminal velocities and delete non-finite particles.
  *
- * Operates on register-resident velocity components. Finite velocities with
- * |v| at or above the safety cap are rescaled back to it; NaN and Inf values
- * are marked for deletion because they would poison later gamma and moment
- * calculations.
+ * Operates on the end state of a push of duration h, in registers. Finite
+ * velocities with |v| at or above the safety cap are rescaled back to it;
+ * NaN and Inf values are marked for deletion because they would poison
+ * later gamma and moment calculations.
  *
- * @param ufinal In-out x-velocity component.
- * @param vfinal In-out y-velocity component.
- * @param wfinal In-out z-velocity component.
+ * kStandard: the end of a standard push (implicitPush), which moved the
+ * particle by h times the mean of its start and end velocities.  A capped
+ * end velocity moves the position back by h / 2 times its change, so that
+ * the push moves the particle by h times the mean of the start velocity and
+ * the capped one: less than c h (Collective::pushReach).  The relativistic
+ * push moves the particle with its mean velocity, below c, whatever the cap.
+ *
+ * @param e In-out: the end of the push.
+ * @param h The duration of the push (kStandard only).
  * @param v2max Square of the cap, in the units of the components
  *        ((kVelocityCapOverC c)^2 for physical velocities).
  * @param moverParam The mover parameters of the species.
  * @param pidx Particle index in the species SoA buffer.
  * @return True if the particle was deleted and the caller should return.
  */
+template <bool kStandard>
 __device__ __forceinline__ bool
-capVelocityOrDelete(commonType& ufinal, commonType& vfinal, commonType& wfinal,
-                    commonType v2max, const moverParameter* moverParam,
-                    uint32_t pidx) {
-  const commonType v2 = ufinal * ufinal + vfinal * vfinal + wfinal * wfinal;
+capVelocityOrDelete(MoverState& e, commonType h, commonType v2max,
+                    const moverParameter* moverParam, uint32_t pidx) {
+  const commonType v2 = e.v[0] * e.v[0] + e.v[1] * e.v[1] + e.v[2] * e.v[2];
   if (!(v2 < v2max)) {
     if (isfinite(v2)) {
       const commonType scale = sqrt(v2max / v2);
-      ufinal *= scale;
-      vfinal *= scale;
-      wfinal *= scale;
+#pragma unroll
+      for (int i = 0; i < 3; i++) {
+        const commonType capped = e.v[i] * scale;
+        if constexpr (kStandard)
+          e.x[i] += 0.5 * h * (capped - e.v[i]);
+        e.v[i] = capped;
+      }
     } else {
       markForDeletion(moverParam, pidx);
       return true;
@@ -165,8 +297,8 @@ __device__ __forceinline__ PushEnd pushToWalls(const moverParameter* moverParam,
 
 /**
  * @brief The standard push of one particle over the full solver time step:
- * the predictor-corrector push (implicitPush) from its SoA state, with or
- * without the walls (pushToWalls).
+ * the predictor-corrector push (implicitPush) from its SoA state, each push
+ * followed by the velocity cap, with or without the walls (pushToWalls).
  *
  * @param end Output: the state after the push.
  */
@@ -179,24 +311,16 @@ pushStandard(const moverParameter* moverParam, const GridFields& fields,
           pclsArray->getZ()[pidx]},
          {pclsArray->getU()[pidx], pclsArray->getV()[pidx],
           pclsArray->getW()[pidx]}};
+  // The non-relativistic implicit push has no speed limit of its own: an
+  // extreme E can give |v| >= c.  Each push caps its end velocity and moves
+  // the particle with the capped one (capVelocityOrDelete).
+  const commonType vmax = kVelocityCapOverC * moverParam->c;
   const auto push = [&](const MoverState& from, commonType h, MoverState& to) {
     implicitPush(from, h, moverParam->qom, moverParam->invc,
                  moverParam->NiterMover, fields, to);
-    return true;
+    return !capVelocityOrDelete<true>(to, h, vmax * vmax, moverParam, pidx);
   };
-  const PushEnd how =
-      pushToWalls<kWalls>(moverParam, end, moverParam->dt, 1.0, push);
-  if (how != PushEnd::Pushed)
-    return how;
-
-  // Cap velocity to prevent superluminal particles.
-  // The non-relativistic implicit mover has no intrinsic speed-of-light limit,
-  // so extreme E fields can produce |v| >= c.
-  const commonType vmax = kVelocityCapOverC * moverParam->c;
-  return capVelocityOrDelete(end.v[0], end.v[1], end.v[2], vmax * vmax,
-                             moverParam, pidx)
-             ? PushEnd::Deleted
-             : PushEnd::Pushed;
+  return pushToWalls<kWalls>(moverParam, end, moverParam->dt, 1.0, push);
 }
 
 /**
@@ -257,7 +381,8 @@ pushSubcycled(const moverParameter* moverParam, const GridFields& fields,
   const int sub_cycles = !(nsub >= 0)               ? 1
                          : nsub < kMaxSubcycles - 1 ? (int)nsub + 1
                                                     : kMaxSubcycles;
-  const commonType dt_sub = moverParam->dt / (commonType)(sub_cycles);
+  const commonType dt_sub =
+      sub_cycles == 1 ? moverParam->dt : moverParam->dt / sub_cycles;
 
   // Safety: check initial velocity before entering subcycle loop.
   // If beta² >= 1 or NaN (e.g. from MPI injection or previous-cycle noise),
@@ -278,9 +403,8 @@ pushSubcycled(const moverParameter* moverParam, const GridFields& fields,
   // gamma = 1 / sqrt(1 - beta^2); false when the particle was deleted
   const auto push = [&](const MoverState& from, commonType h, MoverState& to) {
     relativisticPush(from, h, qom, c, invc, moverParam->NiterMover, gather, to);
-    return !capVelocityOrDelete(to.v[0], to.v[1], to.v[2],
-                                kVelocityCapOverC * kVelocityCapOverC,
-                                moverParam, pidx);
+    return !capVelocityOrDelete<false>(
+        to, h, kVelocityCapOverC * kVelocityCapOverC, moverParam, pidx);
   };
 
   for (int cyc_cnt = 0; cyc_cnt < sub_cycles; cyc_cnt++) {
@@ -405,18 +529,23 @@ moveParticle(const moverParameter* moverParam,
 
   // The open outflow faces and the sheath of the open-inflow faces need the
   // position before the push, to find the planes the push crossed: the SoA
-  // holds it until the write below.
+  // holds it until the write below.  The position arrays are taken once: a
+  // store could change the SoA's pointers for all the compiler knows, and it
+  // would load them again between the read and the write.
+  auto* const x = pclsArray->getX();
+  auto* const y = pclsArray->getY();
+  auto* const z = pclsArray->getZ();
   commonType xstart = end.x[0], ystart = end.x[1], zstart = end.x[2];
   if constexpr (kOpenFaces) {
-    xstart = pclsArray->getX()[pidx];
-    ystart = pclsArray->getY()[pidx];
-    zstart = pclsArray->getZ()[pidx];
+    xstart = x[pidx];
+    ystart = y[pidx];
+    zstart = z[pidx];
   }
 
   // Write final state to SoA once
-  pclsArray->getX()[pidx] = end.x[0];
-  pclsArray->getY()[pidx] = end.x[1];
-  pclsArray->getZ()[pidx] = end.x[2];
+  x[pidx] = end.x[0];
+  y[pidx] = end.x[1];
+  z[pidx] = end.x[2];
   pclsArray->getU()[pidx] = end.v[0];
   pclsArray->getV()[pidx] = end.v[1];
   pclsArray->getW()[pidx] = end.v[2];
@@ -478,7 +607,7 @@ void launchMover(const moverParameter& mover,
                  uint32_t nop, bool relativistic, cudaStream_t stream) {
   if (!nop)
     return;
-  const bool openFaces = mover.doOpenBC || mover.sheath.faces;
+  const bool openFaces = mover.outflowFaces || mover.sheath.faces;
   if (relativistic) {
     if (openFaces)
       launchMoverPasses<true, true>(mover, fields, grid, nop, stream);
@@ -493,37 +622,10 @@ void launchMover(const moverParameter& mover,
 
 // ======= Boundary classification helpers =======
 
-/**
- * @brief Delete particles that end the push in the repopulation layers, the 3
- * cells before an open-inflow face.
- *
- * Applies to every species: the particles leave the domain there, and
- * injectionKernel refills the layers with the species that have rhoINJECT > 0.
- *
- * @param xpcl Particle x position after the mover.
- * @param ypcl Particle y position after the mover.
- * @param zpcl Particle z position after the mover.
- * @param moverParam The mover parameters of the species.
- * @return `DELETE` when the particle should be removed, otherwise 0.
- */
-static __device__ uint32_t
-deleteRepopulateInjection(commonType xpcl, commonType ypcl, commonType zpcl,
-                          const moverParameter* moverParam) {
-  if (!moverParam->doInflow)
-    return 0;
-  const auto& edge = moverParam->repopulateBoundary;
-  const bool insideLayer = (xpcl < edge[FACE_XL]) | (xpcl > edge[FACE_XR]) |
-                           (ypcl < edge[FACE_YL]) | (ypcl > edge[FACE_YR]) |
-                           (zpcl < edge[FACE_ZL]) | (zpcl > edge[FACE_ZR]);
-  return insideLayer ? departureArrayElementType::DELETE : 0;
-}
-
 /** The open-inflow layer a position lies in, the first in Face order where
  *  layers overlap, or -1 outside them. */
 static __device__ int repopulationFace(commonType x, commonType y, commonType z,
                                        const moverParameter* mover) {
-  if (!mover->doInflow)
-    return -1;
   const auto& edge = mover->repopulateBoundary;
   return BCparticles::departureFace(x, y, z, edge[FACE_XL], edge[FACE_XR],
                                     edge[FACE_YL], edge[FACE_YR], edge[FACE_ZL],
@@ -555,6 +657,12 @@ static __device__ int sheathPatch(int face, commonType x, commonType y,
                       localPatch(c));
 }
 
+/** First face (or axis) in the mover's ownership order, zero for an empty mask.
+ */
+static __device__ __forceinline__ unsigned firstBit(unsigned mask) {
+  return mask & -mask;
+}
+
 /**
  * @brief The sheath of the layer face whose inner plane a push crosses, from
  * `box` to `layer` (a particle that leaves the box) or the reverse
@@ -576,6 +684,11 @@ static __device__ int sheathPatch(int face, commonType x, commonType y,
  * The patch adds |q| to the charge that reached its edge, and the charge the
  * box gained (+q entering, -q leaving) if the particle crossed.
  *
+ * When a leaving segment reaches the layer beyond an outflow or exit, the
+ * first such face in Face order owns the loss. At a sheath hit within the
+ * domain, the first overlapping outflow band owns the crossing. In either
+ * case only a selected outflow contributes to the charge ledger.
+ *
  * @param box A point of the segment in the box.
  * @param layer A point of the segment in the layers.
  * @param hit Out: the point where the segment meets the plane.
@@ -587,29 +700,41 @@ blockedInflowFace(const commonType box[3], const commonType layer[3],
                   commonType hit[3], uint32_t pidx, const moverParameter* mover,
                   const grid3DCUDA* grid) {
   const int face = inflowCrossing(box, layer, mover->repopulateBoundary, hit);
-  if (!(mover->sheath.faces & (1 << face)))
+  const bool sheath = mover->sheath.faces & (1 << face);
+  if (!sheath && (entering || !mover->countOutflowFaces))
     return -1;
-  const commonType low[] = {grid->xStart, grid->yStart, grid->zStart};
-  const commonType high[] = {grid->xEnd, grid->yEnd, grid->zEnd};
-  bool band = false;
-  for (int f = 0; f < kFaces; ++f) {
-    const int d = faceAxis(f);
-    const bool outflow = mover->outflow[f];
-    if (!outflow && !(mover->exitDestinations & (1u << (f + 1))))
-      continue;
-    const commonType plane =
-        outflow ? mover->deleteBoundary[f] : (faceHigh(f) ? high[d] : low[d]);
-    if (faceHigh(f) ? hit[d] > plane : hit[d] < plane)
-      return entering ? face : -1; // the particle left the domain first
-    band |= outflow && (faceHigh(f) ? hit[d] >= mover->openBoundary[f]
-                                    : hit[d] <= mover->openBoundary[f]);
-  }
-  if (band)
-    return -1;
-
-  const int patch = sheathPatch(face, hit[0], hit[1], hit[2], mover, grid);
   const auto particles = mover->pclsArray;
   const double q = particles->getQ()[pidx];
+  const double gain = entering ? q : -q;
+  unsigned exits = 0, bands = 0;
+  for (int f = 0; f < kFaces; ++f) {
+    const int d = faceAxis(f);
+    const unsigned bit = 1u << f;
+    const bool outflow = mover->outflowFaces & bit;
+    if (!outflow && !(mover->exitDestinations & (1u << (f + 1))))
+      continue;
+    const commonType plane = mover->deleteBoundary[f];
+    if (faceHigh(f) ? hit[d] > plane : hit[d] < plane)
+      exits |= bit;
+    if (sheath && outflow &&
+        (faceHigh(f) ? hit[d] >= mover->openBoundary[f]
+                     : hit[d] <= mover->openBoundary[f]))
+      bands |= bit;
+  }
+  if (exits) {
+    if (!entering && (mover->countOutflowFaces & firstBit(exits)))
+      atomicAdd(&mover->counters->openBCAppendCounters.lostCharge, q);
+    return entering ? face : -1;
+  }
+  if (!sheath)
+    return -1;
+  if (bands) {
+    if (mover->countOutflowFaces & firstBit(bands))
+      atomicAdd(&mover->counters->openBCAppendCounters.lostCharge, -gain);
+    return -1;
+  }
+
+  const int patch = sheathPatch(face, hit[0], hit[1], hit[2], mover, grid);
   atomicAdd(&mover->sheathExchange[patch], fabs(q));
   if (!entering || mover->qom < 0) {
     const int axis = faceAxis(face);
@@ -626,7 +751,7 @@ blockedInflowFace(const commonType box[3], const commonType layer[3],
     if (entering && step > 0)
       velocity[pidx] = copysign(sqrt(fmax(0.0, vn * vn - 2 * step)), vn);
   }
-  atomicAdd(&mover->sheathGain[patch], entering ? q : -q);
+  atomicAdd(&mover->sheathGain[patch], gain);
   return -1;
 }
 
@@ -645,21 +770,22 @@ static __device__ bool leavesThroughInflow(commonType box[3], commonType pos[3],
     if (face < 0)
       return true;
     const int axis = faceAxis(face);
-    pos[axis] = 2 * hit[axis] - pos[axis];
     auto p = mover->pclsArray;
-    (axis == 0   ? p->getX()
-     : axis == 1 ? p->getY()
-                 : p->getZ())[pidx] = pos[axis];
-    for (int d = 0; d < 3; ++d)
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+      if (d == axis) {
+        pos[d] = 2 * hit[d] - pos[d];
+        (d == 0 ? p->getX() : d == 1 ? p->getY() : p->getZ())[pidx] = pos[d];
+      }
       box[d] = hit[d];
+    }
   } while (repopulationFace(pos[0], pos[1], pos[2], mover) >= 0);
   return false;
 }
 
 /**
- * @brief Whether a particle that crossed the inner plane of an open-inflow
- * layer in its push is deleted, with the sheath of the open-inflow faces
- * (moverParameter::sheath).
+ * @brief Apply the open-inflow layers, including any sheath reflection and
+ * the charge ledger at a selected outflow.
  *
  * A particle that ends in a layer leaves the box, unless the sheath turns it
  * back (leavesThroughInflow), and one that starts in a layer and ends in the
@@ -671,11 +797,23 @@ static __device__ bool leavesThroughInflow(commonType box[3], commonType pos[3],
  * @param start The position before the push.
  * @return True if the particle is deleted.
  */
-static __device__ bool sheathDeletes(commonType pos[3],
+static __device__ bool inflowDeletes(commonType pos[3],
                                      const commonType start[3], uint32_t pidx,
                                      const moverParameter* moverParam,
                                      const grid3DCUDA* grid) {
   const int to = repopulationFace(pos[0], pos[1], pos[2], moverParam);
+  // Without a sheath an entering particle always passes. Only a particle
+  // ending beyond the domain can have exited through a selected outflow
+  // before reaching the inflow layer.
+  if (!moverParam->sheath.faces) {
+    if (to < 0 || !moverParam->countOutflowFaces)
+      return to >= 0;
+    const auto& edge = moverParam->deleteBoundary;
+    if (BCparticles::departureFace(pos[0], pos[1], pos[2], edge[FACE_XL],
+                                   edge[FACE_XR], edge[FACE_YL], edge[FACE_YR],
+                                   edge[FACE_ZL], edge[FACE_ZR]) < 0)
+      return true;
+  }
   const int from = repopulationFace(start[0], start[1], start[2], moverParam);
   commonType hit[3];
   if (to < 0)
@@ -811,6 +949,12 @@ static __device__ bool appendOpenBCCopy(const commonType pos[3],
  * each set of them.  A copy is kept if it lies inside the domain and outside
  * the repopulation layers, which injectionKernel refills.
  *
+ * On the zero-current outflow bands (moverParameter::countOutflowFaces) a
+ * particle deleted beyond the face, the first in Face order, counts as lost
+ * through it (OpenBCAppendCounters::lostCharge), and a copy whose first
+ * shifted axis (x, y, z order) is that of such a band carries its source's
+ * charge times copyChargeFactor and counts as copied (copiedCharge).
+ *
  * @param xpcl Particle x position after the mover.
  * @param ypcl Particle y position after the mover.
  * @param zpcl Particle z position after the mover.
@@ -833,31 +977,31 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
   const commonType pos[3] = {xpcl, ypcl, zpcl};
   const commonType start[3] = {xstart, ystart, zstart};
 
-  // The axes whose band edge the particle crossed inward (one bit each), and
-  // the outward shift of the copies across them
-  int crossed = 0;
-  commonType shift[3] = {0, 0, 0};
-
-  // Beyond an outflow face the particle is deleted.  Its copies are still
-  // made: on a domain thinner than a push plus the band, a push from one
-  // band can end beyond the opposite face with its copy inside.
-  bool exited = false;
-  for (int f = 0; f < kFaces; f++) {
-    if (!moverParam->outflow[f])
+  // Crossing inward on the two faces of one axis requires opposite
+  // displacements, so a subset of crossed faces has at most one per axis.
+  unsigned crossed = 0;
+  // Beyond an outflow face the particle is deleted, lost through the first
+  // such face.  Its copies are still made: on a domain thinner than a push
+  // plus the band, a push from one band can end beyond the opposite face
+  // with its copy inside.
+  unsigned exited = 0;
+  for (int a = 0; a < 3; ++a) {
+    const unsigned faces = (moverParam->outflowFaces >> (2 * a)) & 3u;
+    if (!faces)
       continue;
-    const int a = faceAxis(f);
-    const bool high = faceHigh(f);
-    exited |= high ? pos[a] > delBdry[f] : pos[a] < delBdry[f];
-    // inner edge of the band crossed inward: the particle re-enters (the
-    // band includes its edge, so a particle that ends a push on it is
-    // counted when it leaves)
-    if (high ? start[a] >= openBdry[f] && pos[a] < openBdry[f]
-             : start[a] <= openBdry[f] && pos[a] > openBdry[f]) {
-      crossed |= 1 << a;
-      shift[a] = high ? openBdry[2 * a] : -openBdry[2 * a];
-    }
+    const int low = 2 * a, high = low + 1;
+    const unsigned outside = unsigned(pos[a] < delBdry[low]) |
+                             (unsigned(pos[a] > delBdry[high]) << 1);
+    const unsigned inward =
+        unsigned(start[a] <= openBdry[low] && pos[a] > openBdry[low]) |
+        (unsigned(start[a] >= openBdry[high] && pos[a] < openBdry[high]) << 1);
+    exited |= (outside & faces) << low;
+    crossed |= (inward & faces) << low;
   }
-  const uint32_t destination = exited ? departureArrayElementType::DELETE : 0;
+  if (moverParam->countOutflowFaces & firstBit(exited))
+    atomicAdd(&moverParam->counters->openBCAppendCounters.lostCharge,
+              (double)moverParam->pclsArray->getQ()[pidx]);
+  uint32_t destination = exited ? departureArrayElementType::DELETE : 0;
   if (crossed == 0)
     return destination;
 
@@ -865,24 +1009,41 @@ static __device__ uint32_t deleteAppendOpenBCOutflow(
   ParticleSoADevice* const pclsArray = moverParam->pclsArray;
   const commonType vel[3] = {pclsArray->getU()[pidx], pclsArray->getV()[pidx],
                              pclsArray->getW()[pidx]};
-  const commonType charge = pclsArray->getQ()[pidx];
+  const commonType sourceCharge = pclsArray->getQ()[pidx];
+  const commonType scaledCharge = sourceCharge * moverParam->copyChargeFactor;
+  double copiedCharge = 0;
 
   // One copy for each nonempty set of the crossed faces
-  for (int set = crossed; set != 0; set = (set - 1) & crossed) {
+  for (unsigned set = crossed; set != 0; set = (set - 1) & crossed) {
     commonType newPos[3];
-    for (int d = 0; d < 3; d++)
-      newPos[d] = (set >> d) & 1 ? pos[d] + shift[d] : pos[d];
+    for (int d = 0; d < 3; ++d) {
+      const unsigned faces = (set >> (2 * d)) & 3u;
+      const commonType width = openBdry[2 * d];
+      newPos[d] = faces ? pos[d] + (faces == 1 ? -width : width) : pos[d];
+    }
 
     // kept inside the domain and outside the repopulation layers
     if (!(newPos[0] > delBdry[FACE_XL] && newPos[0] < delBdry[FACE_XR] &&
           newPos[1] > delBdry[FACE_YL] && newPos[1] < delBdry[FACE_YR] &&
           newPos[2] > delBdry[FACE_ZL] && newPos[2] < delBdry[FACE_ZR]) ||
-        deleteRepopulateInjection(newPos[0], newPos[1], newPos[2], moverParam))
+        (moverParam->doInflow &&
+         repopulationFace(newPos[0], newPos[1], newPos[2], moverParam) >= 0))
       continue;
 
-    if (!appendOpenBCCopy(newPos, vel, charge, moverParam, grid))
-      return departureArrayElementType::DELETE;
+    // a copy across several faces belongs to the band of its first axis
+    const bool counted = (moverParam->countOutflowFaces & firstBit(set)) != 0;
+    const commonType charge = counted ? scaledCharge : sourceCharge;
+    if (!appendOpenBCCopy(newPos, vel, charge, moverParam, grid)) {
+      destination = departureArrayElementType::DELETE;
+      break;
+    }
+    if (counted)
+      copiedCharge += charge;
   }
+  // Edge and corner copies of the same source share one global atomic.
+  if (copiedCharge != 0)
+    atomicAdd(&moverParam->counters->openBCAppendCounters.copiedCharge,
+              copiedCharge);
 
   return destination;
 }
@@ -943,13 +1104,12 @@ prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
     // faces applies (with open faces: the whole push, from its start).  The
     // others, the ones that are not finite among them, take the exact tests
     // below.
-    bool interior = inWordRanges(xpcl, ypcl, zpcl, moverParam->interiorFirst,
-                                 moverParam->interiorSpan);
-    if constexpr (kOpenFaces)
-      interior &=
-          inWordRanges(xstart, ystart, zstart, moverParam->interiorFirst,
-                       moverParam->interiorSpan);
-    if (interior) {
+    const bool startClear =
+        !kOpenFaces ||
+        inWordRanges(xstart, ystart, zstart, moverParam->openClearFirst,
+                     moverParam->openClearSpan);
+    if (startClear & inWordRanges(xpcl, ypcl, zpcl, moverParam->interiorFirst,
+                                  moverParam->interiorSpan)) {
       element.dest = moverParam->insidePlanet(xpcl, ypcl, zpcl)
                          ? departureArrayElementType::PLANET
                          : 0;
@@ -966,30 +1126,32 @@ prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
 
     // The rules of the open faces, unless the push stayed clear of their
     // planes: a particle that only left the rank's box through another face
-    bool clear = inWordRanges(xpcl, ypcl, zpcl, moverParam->openClearFirst,
-                              moverParam->openClearSpan);
-    if constexpr (kOpenFaces)
-      clear &= inWordRanges(xstart, ystart, zstart, moverParam->openClearFirst,
-                            moverParam->openClearSpan);
-    if (!clear) {
+    if (!(startClear & inWordRanges(xpcl, ypcl, zpcl,
+                                    moverParam->openClearFirst,
+                                    moverParam->openClearSpan))) {
       // The open-inflow layers first: a particle in a layer at an edge of
       // the domain counts for its layer, not for the outflow face next to
       // it.  With a sheath the crossings of the layer edges decide, and a
-      // particle turned back goes on from its mirrored position.
-      if (kOpenFaces && moverParam->sheath.faces) {
-        commonType pos[] = {xpcl, ypcl, zpcl};
-        const commonType start[] = {xstart, ystart, zstart};
-        element.dest = sheathDeletes(pos, start, pidx, moverParam, grid)
-                           ? departureArrayElementType::DELETE
-                           : 0;
-        xpcl = pos[0];
-        ypcl = pos[1];
-        zpcl = pos[2];
-      } else {
-        element.dest = deleteRepopulateInjection(xpcl, ypcl, zpcl, moverParam);
+      // particle turned back goes on from its mirrored position; with
+      // zero-current outflow bands the same rules count what leaves through
+      // their faces before it reaches a layer.
+      if (moverParam->doInflow) {
+        bool deleted;
+        if constexpr (kOpenFaces) {
+          commonType pos[] = {xpcl, ypcl, zpcl};
+          const commonType start[] = {xstart, ystart, zstart};
+          deleted = inflowDeletes(pos, start, pidx, moverParam, grid);
+          xpcl = pos[0];
+          ypcl = pos[1];
+          zpcl = pos[2];
+        } else {
+          deleted = repopulationFace(xpcl, ypcl, zpcl, moverParam) >= 0;
+        }
+        if (deleted) {
+          element.dest = departureArrayElementType::DELETE;
+          break;
+        }
       }
-      if (element.dest != 0)
-        break;
 
       if constexpr (kOpenFaces) {
         element.dest = deleteAppendOpenBCOutflow(

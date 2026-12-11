@@ -23,6 +23,7 @@
 #include "EMfields3D.h"
 #include "Grid3DCU.h"
 #include "MPIdata.h"
+#include "OutflowCurrent.h"
 #include "OutputTagConfig.h"
 #include "ParticleSoAHost.h"
 #include "RestartParticleCellMetadata.h"
@@ -233,9 +234,9 @@ void OutputWrapperFPP::setRestartParticleCellMetadata(
 #endif
 }
 
-void OutputWrapperFPP::append_restart(int cycle, const string& restartDir,
-                                      double planetCarriedCharge,
-                                      const SheathCheckpoint& sheath) {
+void OutputWrapperFPP::append_restart(
+    int cycle, const string& restartDir, double planetCarriedCharge,
+    const SheathCheckpoint& sheath, const std::vector<double>& outflowCurrent) {
 #ifndef NO_HDF5
   hdf5_agent.open(restartDir + "/restart" + std::to_string(cartesian_rank) +
                   ".hdf");
@@ -249,6 +250,8 @@ void OutputWrapperFPP::append_restart(int cycle, const string& restartDir,
     hdf5_agent.write(kSheathLayoutName, sheath.layout);
     hdf5_agent.write(kSheathStateName, sheath.state);
   }
+  if (!outflowCurrent.empty())
+    hdf5_agent.write(kOutflowCurrentName, outflowCurrent);
   hdf5_agent.close();
 #endif
 }

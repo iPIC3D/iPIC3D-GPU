@@ -114,8 +114,9 @@ public:
   /**
    * @brief Iterative MPI exchange until all particles are in correct subdomain.
    * @param minNumIterations  Minimum number of flush/recv iterations.
+   * @return Signed charge removed on this rank at selected outflow faces.
    */
-  void recommunicateParticlesUntilDone(int minNumIterations = 3);
+  double recommunicateParticlesUntilDone(int minNumIterations = 3);
 
   // ===== Boundary injection =====
 
@@ -159,11 +160,14 @@ private:
   /** Velocity of a particle sent back into the domain by an open-inflow face
    *  normal to axis (0, 1, 2): Maxwellian tangential components, the
    *  flux-weighted normal speed, directed into the domain (inward = +1 on a
-   *  left face, -1 on a right face).  A fallback: the mover deletes the
-   *  particles before they reach such a face (deleteRepopulateInjection). */
+   *  left face, -1 on a right face), drawn again until it is below c
+   *  (subluminal).  A fallback: the mover deletes the
+   *  particles before they reach such a face (the open-inflow layers of
+   *  prepareDepartureArray). */
   void openInflowVelocity(double vel[3], int axis, double inward);
 
   const ParticleSoAHost& hostParticles_;
+  double lostOutflowCharge_ = 0; // reset for each exchange
   MPI_Comm mpiComm_;
   BlockCommunicator<SpeciesParticle> send_[kFaces], recv_[kFaces];
 

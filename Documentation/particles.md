@@ -6,7 +6,7 @@ Species keys are in [Input file](input-file.md#species), and face behaviour in [
 
 ## Loading
 
-On a fresh start, each species is loaded on a regular sub-grid of `npcelx`, `npcely`, `npcelz` particles per cell, with Maxwellian velocities about the density and drift its [case](cases.md) sets.
+On a fresh start, each species is loaded on a regular sub-grid of `npcelx`, `npcely`, `npcelz` particles per cell, with Maxwellian velocities about the density and drift its [case](cases.md) sets. A drawn velocity at or above c is drawn again, as in the [open-inflow injection](boundary-conditions.md#open-inflow-faces).
 
 ## Mover
 
@@ -17,6 +17,7 @@ On a fresh start, each species is loaded on a regular sub-grid of `npcelx`, `npc
 - The standard mover is the non-relativistic implicit push.
 - `Dipole` and `Dipole2D` use a relativistic push, subcycled by |B| at the particle's start so that each subcycle gyrates by at most π/4 there, with at most 1024 subcycles.
 - Both movers cap |v| at 0.9999 c. A particle whose velocity or position is not finite after the push is deleted, and so is one that starts a relativistic push at |v| ≥ c.
+- A push moves a particle less than c Δt with either mover: the relativistic push moves it with its mean velocity, below c, and the standard push with the mean of its start velocity and its end velocity, after the cap. The rules of the open faces and of the planet are applied on the ranks within c Δt of them, and the [rank checks](boundary-conditions.md#zero-current-particle-outflows) of `OpenFaceSheath` and `OpenFaceZeroCurrent` rely on this bound.
 - Reflection on `bcPface* = 1` faces is part of the push, see [Boundary conditions](boundary-conditions.md#particles-on-a-reflecting-face).
 
 ## Sorting

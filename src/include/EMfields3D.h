@@ -943,9 +943,8 @@ private: // initialization helpers
   PinnedVector<int> planetNodes() const;
   /** sign(q) rhoINIT / 4 pi of species is: its planet charge density. */
   double planetChargeDensity(int is) const;
-  /** Packed interior cell indices whose div(E) correction source is zero.
-   *  The shell thickness is measured in dx. Global cell positions make the
-   *  mask independent of the decomposition. */
+  /** Packed interior cells excluded from the div(E) source by the planet
+   *  and open particle layer masks. */
   PinnedVector<int> correctionMaskRows() const;
   /** Zero the species currents Jxs/Jys/Jzs and pressures p**sn. With
    *  fromAmpere, set the species currents to shares of J = (c/4pi) curl(B),

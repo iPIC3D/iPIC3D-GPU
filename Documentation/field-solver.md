@@ -31,6 +31,7 @@ Boundary rows of the solve are described in [Boundary conditions](boundary-condi
 | `HaloOverlap` | `0` | `1`: [overlap the halo exchanges](#overlapped-halo-exchange) with computation |
 | `PoissonCorrection`, `PoissonCorrectionCycle` | `no`, `10` | ∇·E correction (`yes`) and its interval, at least 1 when on |
 | `PoissonCorrectionPlanetCells` | `-1` | For p ≥ 0 in a planet case, zero the div(E) correction source in cells centred within R + p Δx of the planet centre (x-z distance in `Dipole2D`). This excludes their local Gauss error before the solver projects out its null space. The potential and electric-field correction still extend into the masked region. A negative value disables the mask. |
+| `PoissonCorrectionExcludeOpenLayers` | `0` | Set to `1` to omit the outer three cells on every open particle inflow or outflow face from the div(E) correction source. At `0` those cells contribute normally. |
 | `divBCorrection`, `divBCorrectionCycle` | `no`, `10` | ∇·B cleaning (`yes`) and its interval, at least 1 when on. Needs at least 2 cells along every non-periodic direction |
 | `DivCleaningTol` | `1e-6` | Relative tolerance of both corrections, in (0, 1) when one is on |
 | `PoissonChebMaxIter` | `20` | Operator applications of the corrections' Chebyshev preconditioner (residual polynomial of degree `PoissonChebMaxIter` + 1) |
@@ -84,7 +85,9 @@ Ghost cells of φ:
 - On a conductor, the odd image of φ: φ = 0 on the wall, which stays an equipotential, and the correction has no tangential part there.
 - On other domain faces, 0.
 
-With these rules gradC2N is minus the transpose of divN2C in the lumped inner product with E_t = 0 on the walls, so the step is the orthogonal projection onto the E of the discrete Gauss law.
+With these rules gradC2N is minus the transpose of divN2C in the lumped inner product with E_t = 0 on the walls. With the full source, the step is the orthogonal projection onto the E of the discrete Gauss law.
+
+With `PoissonCorrectionExcludeOpenLayers = 1`, the source is zero in the three-cell buffers of nonperiodic particle faces with `bcPface* = 2` or `3`. The buffer width is independent of `n_layers_sal`. When the planet mask is also enabled, the solver zeros the source in the union of both regions before projecting out the null space. The potential is solved over the full domain, so interior sources can still change E in the buffers.
 
 After the correction, the values the solve imposes are restored (see [Smoothing](#smoothing)), and Eⁿ gets the boundary of a solved E: ghost nodes are exchanged and filled, then the open-face layers are set. So for θ < 1 the E advance keeps the imposed face values.
 

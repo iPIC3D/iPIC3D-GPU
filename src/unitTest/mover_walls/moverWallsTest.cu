@@ -421,6 +421,24 @@ int testRelativistic() {
   std::printf("relativistic (device): max relative change of gamma = %.2e, "
               "outside %d\n",
               dg, out);
+  // In a collinear electric field the midpoint rapidity is the mean of
+  // the endpoint rapidities: beta_bar = (p0 + p1) / (gamma0 + gamma1).
+  // The implicit electric half kick gives sinh(rapidity_mid) directly.
+  const real zero[3]{}, electric[3] = {0.25, 0, 0};
+  const bool free[3]{};
+  const Setup parallel = setup(zero, electric, free);
+  PinnedVector<MoverState> beam;
+  for (real beta : {-0.99999999, -0.75, 0.0, 0.75, 0.99999999})
+    beam.push_back({{}, {beta, 0, 0}});
+  const auto accelerated = onDevice<true>(beam, 1, parallel);
+  for (size_t i = 0; i < beam.size(); ++i) {
+    const long double initial = std::atanh((long double)beam[i].v[0]);
+    const long double mid =
+        std::asinh(std::sinh(initial) + 0.5L * kDt * kQom * electric[0]);
+    if (!(std::abs(accelerated[i].v[0] - std::tanh(2 * mid - initial)) <
+          1e-12L))
+      return check(false, "electric push differs from the rapidity solution");
+  }
   return check(dg < 1e-10, "gamma changed") +
          check(out == 0, "a particle beyond a wall");
 }

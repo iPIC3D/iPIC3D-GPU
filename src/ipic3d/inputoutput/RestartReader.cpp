@@ -14,6 +14,7 @@
 #include "Grid3DCU.h"
 #include "MPIdata.h"
 #include "OpenFaceSheath.h"
+#include "OutflowCurrent.h"
 #include "RestartRemapPlan.h"
 #include "VCtopology3D.h"
 #include "debug.h"    // eprintf
@@ -1060,26 +1061,31 @@ void readHdf5ParticlesRemapped(RestartReadContext& context, int species,
 // A missing scalar identifies an older checkpoint. Type, shape and read
 // errors in a present scalar are checkpoint errors.
 #ifdef USE_ADIOS2
-bool readAdiosPlanetCharge(const std::string& file, int cycle, double& value) {
+template <class Read>
+bool readAdiosRankState(const std::string& file, int cycle, Read read) {
   adios2::ADIOS adios;
-  auto io = adios.DeclareIO("PlanetRestart");
+  auto io = adios.DeclareIO("RankStateRestart");
   io.SetEngine("BP5");
   auto engine = io.Open(file, adios2::Mode::Read);
-  if (!beginLastAdiosStep(engine, cycle)) {
+  if (!beginLastAdiosStep(engine, cycle))
     eprintf("No readable ADIOS2 restart step in %s", file.c_str());
-  }
-  const char* name = RestartCheckpoint::planetChargeName;
-  const bool found = !io.VariableType(name).empty();
-  if (found) {
-    auto var = io.InquireVariable<double>(name);
-    if (!var || var.ShapeID() != adios2::ShapeID::GlobalValue) {
-      eprintf("Expected a scalar double for %s in %s", name, file.c_str());
-    }
-    engine.Get(var, value, adios2::Mode::Sync);
-  }
+  const bool found = read(io, engine);
   engine.EndStep();
   engine.Close();
   return found;
+}
+
+bool readAdiosPlanetCharge(const std::string& file, int cycle, double& value) {
+  return readAdiosRankState(file, cycle, [&](auto& io, auto& engine) {
+    const char* name = RestartCheckpoint::planetChargeName;
+    if (io.VariableType(name).empty())
+      return false;
+    auto var = io.template InquireVariable<double>(name);
+    if (!var || var.ShapeID() != adios2::ShapeID::GlobalValue)
+      eprintf("Expected a scalar double for %s in %s", name, file.c_str());
+    engine.Get(var, value, adios2::Mode::Sync);
+    return true;
+  });
 }
 #endif
 
@@ -1143,20 +1149,13 @@ bool getAdiosArray(adios2::IO& io, adios2::Engine& engine, const char* name,
 
 bool readAdiosSheath(const std::string& file, int cycle,
                      SheathCheckpoint& sheath) {
-  adios2::ADIOS adios;
-  auto io = adios.DeclareIO("SheathRestart");
-  io.SetEngine("BP5");
-  auto engine = io.Open(file, adios2::Mode::Read);
-  if (!beginLastAdiosStep(engine, cycle)) {
-    eprintf("No readable ADIOS2 restart step in %s", file.c_str());
-  }
-  const bool layout =
-      getAdiosArray(io, engine, kSheathLayoutName, file, sheath.layout);
-  const bool state =
-      getAdiosArray(io, engine, kSheathStateName, file, sheath.state);
-  engine.EndStep();
-  engine.Close();
-  return hasSheathRecord(layout, state, file);
+  return readAdiosRankState(file, cycle, [&](auto& io, auto& engine) {
+    const bool layout =
+        getAdiosArray(io, engine, kSheathLayoutName, file, sheath.layout);
+    const bool state =
+        getAdiosArray(io, engine, kSheathStateName, file, sheath.state);
+    return hasSheathRecord(layout, state, file);
+  });
 }
 #endif
 
@@ -1542,6 +1541,52 @@ bool RestartReader::readOpenFaceSheath(
     checkFiniteSheathState(state.data(), n, restartDir);
   }
   return whole;
+}
+
+bool RestartReader::readOutflowCurrent(const VCtopology3D* vct,
+                                       const std::string& restartDir,
+                                       int last_cycle, unsigned faces,
+                                       OutflowCurrent& state) {
+  std::vector<double> record;
+  const auto& context =
+      contextForRestartRead(restartDir, last_cycle, vct, nullptr);
+  // One source rank, all of whose cells this rank takes: the same box
+  const auto& copies = context.plan.cellCopies();
+  if (copies.size() != 1)
+    return false;
+  const RestartCellCopy& copy = copies.front();
+  const RestartRankBox source =
+      restartRankBoxFor(context.plan.sourceMesh(), copy.sourceRank);
+  if (boxValueCount(copy.global) != boxValueCount(source.activeCells))
+    return false;
+  const std::string file = restartRankFilePath(
+      restartDir, context.checkpoint.backend, copy.sourceRank);
+  bool found = false;
+#ifdef USE_ADIOS2
+  if (context.checkpoint.backend == "adios2") {
+    found = readAdiosRankState(file, last_cycle, [&](auto& io, auto& engine) {
+      return getAdiosArray(io, engine, kOutflowCurrentName, file, record);
+    });
+  }
+#endif
+#ifndef NO_HDF5
+  if (context.checkpoint.backend == "hdf5") {
+    const hid_t h5 = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    found = readHdf5Array(h5, kOutflowCurrentName, H5T_NATIVE_DOUBLE, H5T_FLOAT,
+                          file, record);
+    H5Fclose(h5);
+  }
+#endif
+  for (const double value : record)
+    if (!std::isfinite(value))
+      eprintf("Non-finite %s in %s", kOutflowCurrentName, file.c_str());
+  if (!found || !state.restore(record, faces))
+    return false;
+  for (const auto& species : state.species)
+    if (species.meanCopyCharge < 0)
+      eprintf("Negative mean copy charge in %s in %s", kOutflowCurrentName,
+              file.c_str());
+  return true;
 }
 
 // ===========================================================================

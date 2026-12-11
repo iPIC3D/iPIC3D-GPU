@@ -96,11 +96,10 @@ B1z = 0.0562                           # [default: 0.0]
 Smooth      = 0.5                      # Smoothing coefficient; 1 disables [default: 1.0]
 SmoothNiter = 6                        # Smoothing passes [default: 6]
 
-# Both corrections are on. The div(E) one keeps Gauss's law: without it, long
-# runs can build up net charge and a numerical flux rope above the cusps.
-PoissonCorrection      = yes           # Exact "yes" enables div(E) cleaning [default: no]
+PoissonCorrection      = no            # div(E) cleaning [default: no]
 PoissonCorrectionCycle = 50           # div(E) cleaning interval [default: 10]
 PoissonCorrectionPlanetCells = -1       # Zero the div(E) source within Planet_radius + p*dx for p >= 0 [default: -1, disabled]
+PoissonCorrectionExcludeOpenLayers = 0  # 1 omits the three-cell particle inflow and outflow buffers from the div(E) source [default: 0]
 divBCorrection         = yes           # Exact "yes" enables div(B) cleaning [default: no]
 divBCorrectionCycle    = 10            # div(B) cleaning interval [default: 10]
 
@@ -205,8 +204,23 @@ VelocitySpectraSpecies = 1 1 1 1        # Per-species enable mask [default: all 
 # %%%%%%%%%%%%%%%%%%%% PROBES %%%%%%%%%%%%%%%%%%%%
 # E, B and the species moments at fixed positions (stationary probes) and along
 # trajectories (moving probes). All keys: Documentation/output.md.
-StationaryProbeOutputCycle  = 0         # Sampling interval; <=0 disables [default: 0]
-StationaryProbeAverageCells = 0         # Half-widths cx cy cz in cells, or one for all; 0=CIC [default: 0]
+StationaryProbeOutputCycle  = 1         # Sample every cycle, in step with the moving probes
+StationaryProbeAverageCells = 1         # Average over 3 x 3 x 3 cells
+StationaryProbeNumber       = 11
+# Positions are absolute (x y z). Each comment gives the target region and the
+# offset from the planet centre in planet radii. The dipole equator is at +0.2 R.
+StationaryProbePositions    = 16.90  22.00  22.00    # 0  subsolar magnetosheath  (-1.7, 0, 0.2)
+                              19.60  27.40  22.00    # 1  dawn magnetosheath flank  (-0.8, 1.8, 0.2)
+                              19.60  16.60  22.00    # 2  dusk magnetosheath flank  (-0.8, -1.8, 0.2)
+                              20.20  22.00  24.85    # 3  northern dayside cusp  (-0.6, 0, 1.15)
+                              20.20  22.00  17.95    # 4  southern dayside cusp  (-0.6, 0, -1.15)
+                              29.50  22.00  22.00    # 5  near-tail plasma sheet  (2.5, 0, 0.2)
+                              37.00  22.00  22.00    # 6  downtail plasma sheet  (5, 0, 0.2)
+                              37.00  22.00  25.00    # 7  northern tail lobe  (5, 0, 1.2)
+                              37.00  22.00  19.00    # 8  southern tail lobe  (5, 0, -0.8)
+                               7.00  22.00  22.00    # 9  upstream solar wind  (-5, 0, 0.2)
+                              37.00  22.00  21.40    # 10  magnetotail on the planet centreline  (5, 0, 0)
+
 # Three spacecraft on orbits of the size of that of Mio, 590 km x 11640 km. The
 # Sun is at -x, midnight at +x, dusk at -y and dawn at +y:
 #   probe 0  80 degrees from the equator (90: over the poles), periapsis at
@@ -278,6 +292,14 @@ bcPfaceYleft  = 2                       # [default: 1]
 bcPfaceZright = 2                       # [default: 1]
 bcPfaceZleft  = 2                       # [default: 1]
 
+# Open boundary corrections. Mask order is Xleft Xright Yleft Yright Zleft Zright.
+# Apply the sheath on all five inflow faces. Xright is the open outflow.
+OpenFaceSheath             = 1 0 1 1 1 1  # Sheath on open inflows (bcPface = 2) [default: 0 0 0 0 0 0]
+OpenFaceZeroCurrent        = 0 0 0 0 0 0  # Balance net current across selected open outflows (bcPface = 3) on each rank [default: 0 0 0 0 0 0]
+OpenFaceZeroCurrentCycles  = 50           # Outflow feedback relaxation time in cycles (>= 1) [default: 50]
+OpenFaceReportCycle        = 300          # Log enabled corrections every N cycles (<= 0 disables reports) [default: 300]
+
+OutflowLayerFields = solved             # Keep solved E and B on outflow layers, or use copy for fields from the interior reference plane [default: solved]
 ApplyInflowBcsEImage = 1                # Include inflow E terms [default: 1]
 planetReflectionType = 1                # 0=specular, 1=diffuse [default: 1]
 PlanetReflectMinRadius = 1.05           # A reflected particle is placed at least this many planet radii from the centre (>= 1) [default: 1.05]

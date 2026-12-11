@@ -69,7 +69,6 @@
 #include "injectionKernel.cuh"
 #include "momentKernel.cuh"
 #include "moverKernel.cuh"
-#include "moverPush.cuh"
 #include "particleArrayCUDA.cuh"
 #include "particleControlKernel.cuh"
 #include "particleExchange.cuh"
@@ -134,42 +133,6 @@ constexpr ProbedMoment PROBED_MOMENTS[] = {
 };
 
 using namespace iPic3D;
-
-/**
- * @brief Convert the input-file case string into the internal CaseType enum.
- *
- * This centralizes case parsing so the solver can branch on a stable enum
- * instead of repeatedly comparing strings throughout the runtime path.
- * @param s Case string read from the input configuration.
- * @return Parsed solver case identifier.
- */
-static CaseType parseCaseType(const std::string& s) {
-  if (s == "GEMnoPert")
-    return CaseType::GEMnoPert;
-  if (s == "ForceFree")
-    return CaseType::ForceFree;
-  if (s == "GEM")
-    return CaseType::GEM;
-  if (s == "GEMDoubleHarris")
-    return CaseType::GEMDoubleHarris;
-  if (s == "BATSRUS")
-    return CaseType::BATSRUS;
-  if (s == "Dipole")
-    return CaseType::Dipole;
-  if (s == "Dipole2D")
-    return CaseType::Dipole2D;
-  if (s == "NullPoints")
-    return CaseType::NullPoints;
-  if (s == "TaylorGreen")
-    return CaseType::TaylorGreen;
-  if (s == "HumpPert")
-    return CaseType::HumpPert;
-  if (s == "RandomCase")
-    return CaseType::RandomCase;
-  if (s == "GEMHarris")
-    return CaseType::GEMHarris;
-  return CaseType::Default;
-}
 
 /**
  * @brief Copy the input file into the output folder, so the folder holds the
@@ -513,11 +476,7 @@ int c_Solver::Init(int argc, char** argv) {
   grid = new Grid3DCU(col, vct);        // Create the local grid
   EMf = new EMfields3D(col, grid, vct); // Create Electromagnetic Fields Object
 
-  // Resolve case string once and store as enum + derived flags
-  caseType_ = parseCaseType(col->getCase());
-  doPlanet_ = col->hasPlanet();
-
-  switch (caseType_) {
+  switch (col->getCaseType()) {
   case CaseType::GEMnoPert:
     EMf->initGEMnoPert();
     break;
@@ -531,7 +490,7 @@ int c_Solver::Init(int argc, char** argv) {
     EMf->initGEMDoubleHarris();
     break;
 #ifdef BATSRUS
-  case CaseType::BATSRUS:
+  case CaseType::Batsrus:
     EMf->initBATSRUS();
     break;
 #endif
@@ -580,7 +539,6 @@ int c_Solver::Init(int argc, char** argv) {
   particlesHost = new ParticleSoAHost*[ns];
   for (int i = 0; i < ns; i++) {
     particlesHost[i] = new ParticleSoAHost(i, col, vct, grid);
-    particlesHost[i]->setRelativistic(doPlanet_); // moverSubcyclesKernel
 
     if (col->getRestart_status() != 0) { // restart
       particlesHost[i]->restartLoad();
@@ -591,9 +549,9 @@ int c_Solver::Init(int argc, char** argv) {
   // Initial condition for PARTICLES (skipped when restarting)
   if (restart_status == 0) {
     for (int i = 0; i < ns; i++) {
-      switch (caseType_) {
+      switch (col->getCaseType()) {
 #ifdef BATSRUS
-      case CaseType::BATSRUS:
+      case CaseType::Batsrus:
         eprintf("BATSRUS not supported on ParticleSoAHost");
         break;
 #endif
@@ -972,28 +930,20 @@ int c_Solver::initCUDA() {
   }
 
   // ======= Kernel parameters =======
-  // The grid, and per species the mover and injection parameters.
+  // Geometry is shared by all species on this rank.
   gridCUDA = grid3DCUDA(grid);
   openBCCountsHost_.resize(ns);
   moverCounters_ = DeviceArray<MoverCounters>::zeroed(ns);
+  moverBoundaries_ = MoverBoundaries::build(*col, *grid);
+  moverParams.reserve(ns);
   for (int i = 0; i < ns; i++) {
-    moverParameter& mover = moverParams.emplace_back(
-        particlesHost[i], pclsArrayCUDAPtr[i], departureCounts_[i].devPtr(),
-        moverCounters_.devPtr() + i);
-    mover.reflectTol = kWallTolerance *
-                       std::min({grid->getDX(), grid->getDY(), grid->getDZ()});
-    if (doPlanet_) {
-      const bool sphere2D = caseType_ == CaseType::Dipole2D; // the XZ plane
-      mover.doSphere = sphere2D ? 2 : 1;
-      mover.sphereOrigin[0] = col->getx_center_planet();
-      mover.sphereOrigin[1] = sphere2D ? 0.0 : col->gety_center_planet();
-      mover.sphereOrigin[2] = col->getz_center_planet();
-      mover.sphereRadius = col->getPlanet_radius();
-    }
-
+    moverParams.emplace_back(moverBoundaries_, particlesHost[i],
+                             pclsArrayCUDAPtr[i], departureCounts_[i].devPtr(),
+                             moverCounters_.devPtr() + i);
     injectionParams.push_back(particlesCommInj[i]->makeInjectionParameter());
   }
   initOpenFaceSheath();
+  initOutflowCurrent();
 
   // ======= Allocate device moment buffers =======
   auto gridSize = grid->getNXN() * grid->getNYN() * grid->getNZN();
@@ -1126,7 +1076,7 @@ int c_Solver::initCUDA() {
   {
     planetParticles_.resize(ns);
     planetPclCount.resize(ns);
-    if (doPlanet_) {
+    if (col->hasPlanet()) {
       for (int i = 0; i < ns; ++i) {
         planetParticles_[i].reserveDiscard(
             particleCapacity(ParticleArrayConfig::PLANET_BUFFER_FRACTION *
@@ -1160,7 +1110,7 @@ int c_Solver::initCUDA() {
     // and written every planetDiagCycle cycles by WritePlanetDiagnostics().
 #if IPIC3D_COMPILE_DISK_OUTPUT
     planetDiagCycle =
-        doPlanet_ ? std::max(col->getPlanetDiagnosticsCycle(), 0) : 0;
+        col->hasPlanet() ? std::max(col->getPlanetDiagnosticsCycle(), 0) : 0;
 #else
     planetDiagCycle = 0;
 #endif
@@ -1269,6 +1219,7 @@ int c_Solver::deInitCUDA() {
   departureCountsHost_ = decltype(departureCountsHost_){};
   departureCounts_.clear();
   openBCCountsHost_ = decltype(openBCCountsHost_){};
+  outflowCurrent_ = {};
   moverCounters_.free();
   sheath_ = {};
   sheathHost_ = PinnedVector<double>{};
@@ -1571,20 +1522,21 @@ void c_Solver::refreshFieldForPclsDeviceBuffer(bool synchronize) {
 
 /**
  * Cells of the rank whose centre is outside the planet of the mover
- * (doSphere 1: a sphere, 2: a circle in the x-z plane, 0: no planet). The
- * first mover removes the particles the input file loads in the other cells.
+ * (doSphere 1: a sphere, 2: a circle in the x-z plane, 0: no planet within
+ * reach of the rank). The first mover removes particles loaded in the other
+ * cells.
  */
 static int cellsOutsidePlanet(const Grid3DCU& grid,
-                              const moverParameter& mover) {
+                              const MoverBoundaries& boundaries) {
   const int nxc = grid.getNXC(), nyc = grid.getNYC(), nzc = grid.getNZC();
-  if (mover.doSphere == 0)
+  if (boundaries.doSphere == 0)
     return (nxc - 2) * (nyc - 2) * (nzc - 2);
   int count = 0;
   for (int i = 1; i < nxc - 1; i++)
     for (int j = 1; j < nyc - 1; j++)
       for (int k = 1; k < nzc - 1; k++)
-        count +=
-            !mover.insidePlanet(grid.getXC(i), grid.getYC(j), grid.getZC(k));
+        count += !boundaries.insidePlanet(grid.getXC(i), grid.getYC(j),
+                                          grid.getZC(k));
   return count;
 }
 
@@ -1608,7 +1560,7 @@ void c_Solver::initParticleControl() {
 
   const grid3DCUDA& g = gridCUDA;
   const uint32_t cells = (g.nxc - 2) * (g.nyc - 2) * (g.nzc - 2);
-  const uint32_t keptCells = cellsOutsidePlanet(*grid, moverParams[0]);
+  const uint32_t keptCells = cellsOutsidePlanet(*grid, moverBoundaries_);
   const int domainCells[3] = {col->getNxc(), col->getNyc(), col->getNzc()};
   const cudaParticleType start[3] = {g.xStart, g.yStart, g.zStart};
   const cudaParticleType d[3] = {g.dx, g.dy, g.dz};
@@ -1782,7 +1734,7 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
   mover.departureArray = departures_[species].devPtr();
   mover.wallList = fillers_[species].devPtr();
   mover.wallCapacity = std::min<size_t>(nop, fillers_[species].size());
-  launchMover(mover, fieldForPclCUDAPtr, gridCUDA, nop, doPlanet_,
+  launchMover(mover, fieldForPclCUDAPtr, gridCUDA, nop, col->hasPlanet(),
               streams[species]);
 
   cudaErrChk(cudaEventRecord(moverReady, streams[species]));
@@ -1800,7 +1752,7 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
           pclsArrayCUDAPtr[species], departures_[species].devPtr(),
           &mover.counters->openBCAppendCounters.accepted, gridCUDA,
           momentsCUDAPtr[species]);
-    if (mover.doOpenBC)
+    if (mover.outflowFaces)
       cudaErrChk(
           cudaEventRecord(stayedMomentsDoneEvt[species], streams[species]));
   }
@@ -1818,7 +1770,7 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
   counts.start(profiling::Region::MoverCounts, species);
 
   // Copy OpenBC append accounting to host.
-  if (mover.doOpenBC) {
+  if (mover.outflowFaces) {
     // This D->H read is non-destructive; it only needs mover ordering
     // (moverReady wait above) and may run in parallel with momentKernelStayed.
     cudaErrChk(cudaMemcpyAsync(&openBCCountsHost_[species],
@@ -1834,7 +1786,7 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
   }
 
   cudaErrChk(cudaStreamSynchronize(streams[species + ns]));
-  if (mover.doOpenBC)
+  if (mover.outflowFaces)
     pclsArrayHostPtr[species]->setNOP(nop +
                                       openBCCountsHost_[species].accepted);
   counts.stop();
@@ -2049,14 +2001,13 @@ void c_Solver::processPlanetParticles(int cycle) {
 
   // Diffuse by default (planetReflectionType = 1): Lambert (cosine-law)
   // direction on the outward hemisphere, speed kept; specular with 0.
-  const moverParameter& planet = moverParams[0]; // the same for all species
   PlanetReflection reflection;
-  reflection.originX = planet.sphereOrigin[0];
-  reflection.originY = planet.sphereOrigin[1];
-  reflection.originZ = planet.sphereOrigin[2];
-  reflection.radius = planet.sphereRadius;
+  reflection.originX = moverBoundaries_.sphereOrigin[0];
+  reflection.originY = moverBoundaries_.sphereOrigin[1];
+  reflection.originZ = moverBoundaries_.sphereOrigin[2];
+  reflection.radius = moverBoundaries_.sphereRadius;
   reflection.minRadius = col->getPlanetReflectMinRadius();
-  reflection.doSphere = planet.doSphere;
+  reflection.doSphere = moverBoundaries_.doSphere;
   reflection.diffuse = col->getPlanetReflectionType() == 1;
   for (int k = 0; k < 2; k++) {
     PlanetSetBuffers& set = planetSets_[k];
@@ -2176,13 +2127,14 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
   if (sheath_.arrays.count > 0) {
     sheathUpdateKernel<<<getGridSize(sheath_.arrays.count, DEFAULT_BLOCK_SIZE),
                          DEFAULT_BLOCK_SIZE, 0, streams[0]>>>(
-        sheath_.arrays, sheathPotentialScale_, sheathChargeFloor_, sheathCycles_);
+        sheath_.arrays, sheathPotentialScale_, sheathChargeFloor_,
+        sheathCycles_);
     cudaErrChk(cudaGetLastError());
     ++sheathCycles_;
   }
 
   // ======= Planet processing on the dedicated planet stream =======
-  if (doPlanet_)
+  if (col->hasPlanet())
     processPlanetParticles(cycle);
 
   // ======= Phase 3B: sync, pre-expand SoA, update NOP, prepare sort =======
@@ -2260,8 +2212,11 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
   for (int i = 0; i < ns; i++) {
     profiling::Range mpi(profiling::Region::ParticleMPI, i);
     particlesCommInj[i]->separateAndSendParticles();
-    particlesCommInj[i]->recommunicateParticlesUntilDone(1);
+    openBCCountsHost_[i].lostCharge +=
+        particlesCommInj[i]->recommunicateParticlesUntilDone(1);
   }
+  if (moverBoundaries_.countOutflowFaces)
+    updateOutflowCurrent(openBCCountsHost_.data());
 
   // ======= Exosphere ionization =======
   injectExosphereParticles();
@@ -2500,10 +2455,13 @@ void c_Solver::MomentsAwait(int cycle) {
     scheduleMerging();
 
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  constexpr int SHEATH_REPORT_CYCLES = 500;
-  if (cycle >= 0 && cycle % SHEATH_REPORT_CYCLES == 0 &&
-      col->getOpenFaceSheathSpecies() >= 0)
-    reportOpenFaceSheath(cycle);
+  const int reportCycle = col->getOpenFaceReportCycle();
+  if (cycle >= 0 && reportCycle > 0 && cycle % reportCycle == 0) {
+    if (col->getOpenFaceSheathSpecies() >= 0)
+      reportOpenFaceSheath(cycle);
+    if (col->getZeroCurrentOutflowFaces())
+      reportOutflowCurrent(cycle);
+  }
 #endif
 
   // Phase 1: ghost exchange of the species in batches of HALO_MAX_BATCH / 10
@@ -2517,7 +2475,7 @@ void c_Solver::MomentsAwait(int cycle) {
     EMf->gpuSetZeroDerivedMoments();
     // Enforce constant charge inside planet BEFORE summing over species,
     // so that rhon (and downstream rhoc, rhoh) includes the planet fix.
-    if (doPlanet_)
+    if (col->hasPlanet())
       EMf->gpuConstantChargePlanet();
     // Neutral charge, and the reference plane's current and second moments,
     // on the outflow layers: the field solve sees a neutral layer,
@@ -2541,6 +2499,89 @@ void c_Solver::MomentsAwait(int cycle) {
     cudaErrChk(cudaEventRecord(momentsPipelineDoneEvt, EMf->gpuSolverStream()));
 }
 
+// ======= Zero-current outflows (OpenFaceZeroCurrent) =======
+
+void c_Solver::initOutflowCurrent() {
+  const unsigned faces = moverBoundaries_.countOutflowFaces;
+  if (faces)
+    outflowCurrent_.species.resize(ns);
+  if (restart_status == 0 || !col->getZeroCurrentOutflowFaces())
+    return;
+  int missing = 0;
+  if (faces) {
+    missing = !RestartReader::readOutflowCurrent(
+        vct, col->getRestartReadDirName(), first_cycle, faces, outflowCurrent_);
+    if (!missing)
+      updateOutflowCurrent(nullptr);
+  }
+  int ranks = 0;
+  MPI_Reduce(&missing, &ranks, 1, MPI_INT, MPI_SUM, 0,
+             MPIdata::get_PicGlobalComm());
+  if (myrank == 0 && ranks > 0)
+    std::cout << "WARNING: the checkpoint does not hold the zero-current "
+                 "outflow control of "
+              << ranks << " rank" << (ranks > 1 ? "s" : "")
+              << " (missing record, changed box, bands or species count): "
+                 "their control starts from 0"
+              << std::endl;
+}
+
+void c_Solver::updateOutflowCurrent(const OpenBCAppendCounters* flux) {
+  double charge = 0, negativeSource = 0;
+  for (int i = 0; i < ns; ++i) {
+    auto& species = outflowCurrent_.species[i];
+    if (flux)
+      species.addFlux(flux[i].copiedCharge, flux[i].lostCharge,
+                      moverParams[i].copyChargeFactor);
+    charge += species.netCharge;
+    if (moverParams[i].qom < 0)
+      negativeSource += species.meanCopyCharge;
+  }
+  const double factor = outflowCurrent_.copyFactor(
+      charge, negativeSource, col->getOpenFaceZeroCurrentCycles(),
+      flux != nullptr);
+  for (int i = 0; i < ns; ++i)
+    moverParams[i].copyChargeFactor =
+        moverParams[i].qom < 0 && outflowCurrent_.species[i].meanCopyCharge > 0
+            ? factor
+            : 1.0;
+}
+
+#if IPIC3D_COMPILE_DISK_OUTPUT
+void c_Solver::reportOutflowCurrent(int cycle) const {
+  // Per species the net charge gained, the copy factor and the mean copy
+  // charge in one sum over the ranks, with the ranks that have bands; the
+  // control itself is local to a rank
+  std::vector<double> sums(3 * ns + 1, 0.0);
+  if (moverBoundaries_.countOutflowFaces) {
+    sums.back() = 1.0;
+    for (int i = 0; i < ns; ++i) {
+      const auto& s = outflowCurrent_.species[i];
+      sums[i] = s.netCharge;
+      sums[ns + i] = moverParams[i].copyChargeFactor;
+      sums[2 * ns + i] = s.meanCopyCharge;
+    }
+  }
+  if (nprocs > 1)
+    MPI_Reduce(myrank == 0 ? MPI_IN_PLACE : sums.data(),
+               myrank == 0 ? sums.data() : nullptr, sums.size(), MPI_DOUBLE,
+               MPI_SUM, 0, MPIdata::get_PicGlobalComm());
+  if (myrank != 0)
+    return;
+  cout << "Zero-current outflows at cycle " << cycle
+       << ", net charge gained per species:";
+  for (int i = 0; i < ns; ++i)
+    cout << " " << sums[i];
+  cout << "; copy factors:";
+  for (int i = 0; i < ns; ++i)
+    cout << " " << sums[ns + i] / sums.back();
+  cout << "; copy charge per cycle:";
+  for (int i = 0; i < ns; ++i)
+    cout << " " << sums[2 * ns + i];
+  cout << endl;
+}
+#endif
+
 // ======= Sheath of the open-inflow faces (OpenFaceSheath) =======
 
 void c_Solver::initOpenFaceSheath() {
@@ -2559,8 +2600,7 @@ void c_Solver::initOpenFaceSheath() {
     sheathPotentialScale_ = kSheathPotentialScale * sheathThermalPotential_;
     sheathChargeFloor_ =
         std::fabs(injectionParams[reference].chargePerParticle);
-    for (moverParameter& mover : moverParams)
-      sheath_.bind(mover);
+    sheath_.bind(moverParams.data(), moverParams.size());
     if constexpr (BenchmarkConfig::DISK_OUTPUT_ENABLED)
       sheathHost_.resize(std::max(kSheathCheckpointFields.size(count),
                                   kSheathReportFields.size(count)));
@@ -2786,7 +2826,9 @@ void c_Solver::WriteOutput(int cycle) {
         probes->flush();
     // SoA data is already in host vectors after outputCopyAsync — no conversion
     // needed
-    ioManager->writeRestart(cycle, planetCharge, sheathCheckpoint());
+    ioManager->writeRestart(
+        cycle, planetCharge, sheathCheckpoint(),
+        outflowCurrent_.record(moverBoundaries_.countOutflowFaces));
   }
 
   if (!Parameters::get_doWriteOutput())
@@ -3161,10 +3203,9 @@ void c_Solver::sumParticlesAsync() {
                              outputStream));
   for (int s = 0; s < ns; s++) {
     particleArrayCUDA& pcls = *pclsArrayHostPtr[s];
-    // the relativistic push of the planet cases (moverSubcyclesKernel)
     launchParticleSums(pcls.getU(), pcls.getV(), pcls.getW(), pcls.getQ(),
-                       pcls.getNOP(), col->getQOM(s), col->getC(), doPlanet_,
-                       particleSumsCUDAPtr + s, outputStream);
+                       pcls.getNOP(), col->getQOM(s), col->getC(),
+                       col->hasPlanet(), particleSumsCUDAPtr + s, outputStream);
   }
   cudaErrChk(cudaMemcpyAsync(particleSumsHostPtr, particleSumsCUDAPtr,
                              ns * sizeof(ParticleSums), cudaMemcpyDeviceToHost,
@@ -3273,7 +3314,7 @@ void c_Solver::WriteConserved(int cycle) {
  *  Documentation/boundary-conditions.md. */
 double c_Solver::WritePlanetDiagnostics(int cycle, bool closeInterval) {
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  if (!doPlanet_)
+  if (!col->hasPlanet())
     return 0.0;
   const bool writeRow = planetDiagCycle > 0 &&
                         planetDiagCyclesAccumulated > 0 &&
@@ -3448,7 +3489,9 @@ void c_Solver::Finalize() {
     // Final restart data is written after the last loop iteration has
     // completed, so the resume label is the next loop cycle.
     prepareActiveRestartParticleCellMetadata();
-    ioManager->writeRestart(resumeCycle, planetCharge, sheathCheckpoint());
+    ioManager->writeRestart(
+        resumeCycle, planetCharge, sheathCheckpoint(),
+        outflowCurrent_.record(moverBoundaries_.countOutflowFaces));
   }
 
   if (ioManager) {

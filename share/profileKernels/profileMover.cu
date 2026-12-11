@@ -71,7 +71,7 @@ private:
  *  is deleted. Outflow copies are only appended inside those bounds. */
 int expectedBoundaryDeletes(profileKernels::KernelProfile& profile,
                             const MoverBoundaries& mover) {
-  if (!mover.doInflow && !mover.doOpenBC && !mover.exitDestinations)
+  if (!mover.doInflow && !mover.outflowFaces && !mover.exitDestinations)
     return 0;
 
   auto& host = profile.particlesHost();
@@ -137,31 +137,35 @@ int main(int argc, char** argv) {
       grid.getNYN(), grid.getNZN());
   cudaErrChk(cudaGetLastError());
 
-  // the mover parameters of the species (initCUDA), no planet in the box and
-  // no wall list
+  // The profile uses one species and no wall list.
   DeviceArray<MoverCounters> counters(1);
   DeviceArray<hashedSum> counts(departureArrayElementType::HASHED_SUM_NUM);
   auto& host = profile.particlesHost();
   host.initializeParticleIDDeviceCounter(stream);
-  moverParameter mover(&host, profile.pclsArrayDevice(), counts.devPtr(),
-                       counters.devPtr());
+  auto boundaries = MoverBoundaries::build(profile.collective(), grid);
+  boundaries.doSphere = 0; // Profile the push away from the planet.
+  moverParameter mover(boundaries, &host, profile.pclsArrayDevice(),
+                       counts.devPtr(), counters.devPtr());
   if (mover.doReflect)
     fail("profileMover requires an input without reflecting particle walls");
 
   auto* particles = profile.pclsArrayHost();
-  if (mover.doOpenBC) {
+  if (mover.outflowFaces) {
     particles->expand(n * ParticleArrayConfig::HEADROOM, stream);
     particles->copyToDeviceAsync(profile.pclsArrayDevice(), stream);
   }
   DeviceArray<departureArrayElementType> departures(particles->getCapacity());
   mover.departureArray = departures.devPtr();
   MoverSheath sheath(profile.collective(), grid);
-  sheath.bind(mover);
+  sheath.bind(&mover, 1);
 
   MoverInput input(profile);
   const int subcycles =
       moverSubcycles(profile.collective(), profile.options().species);
   std::string parameter = "subcycles=" + std::to_string(subcycles);
+  if (mover.countOutflowFaces)
+    parameter +=
+        " zero_current_outflow_mask=" + std::to_string(mover.countOutflowFaces);
   if (mover.sheath.faces)
     parameter += " sheath_patches=" + std::to_string(mover.sheath.count());
   profile.time(

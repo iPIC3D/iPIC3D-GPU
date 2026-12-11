@@ -22,7 +22,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <mpi.h>
-#include <string>
 
 // =========================================================================
 //  The spec
@@ -130,14 +129,15 @@ FieldBoundarySpec FieldBoundarySpec::build(const Collective& col,
   s.B0[1] = col.getB0y();
   s.B0[2] = col.getB0z();
 
-  const std::string& simCase = col.getCase();
+  using iPic3D::CaseType;
+  const CaseType simCase = col.getCaseType();
   // the case's B forced on the wall layers only with ForceWallB
-  const bool gem = simCase == "GEM" || simCase == "GEMnoPert" ||
-                   simCase == "GEMDoubleHarris";
-  s.caseWall = !col.getForceWallB()     ? CaseWall::None
-               : gem                    ? CaseWall::Gem
-               : simCase == "ForceFree" ? CaseWall::ForceFree
-                                        : CaseWall::None;
+  const bool gem = simCase == CaseType::GEM || simCase == CaseType::GEMnoPert ||
+                   simCase == CaseType::GEMDoubleHarris;
+  s.caseWall = !col.getForceWallB()             ? CaseWall::None
+               : gem                            ? CaseWall::Gem
+               : simCase == CaseType::ForceFree ? CaseWall::ForceFree
+                                                : CaseWall::None;
   s.yStart = yStart;
   s.dy = dy;
   s.halfLy = col.getLy() / 2.0;

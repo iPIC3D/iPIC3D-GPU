@@ -1,6 +1,6 @@
 /**
  * ParticleSoAHost.cpp — SoA host container implementation: particle
- * initialisation, diagnostics, sorting, BC configuration and AoS append.
+ * initialisation, diagnostics, sorting and AoS append.
  */
 
 #include "ParticleSoAHost.h"
@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -131,26 +130,27 @@ uint64_t ParticleSoAHost::loadingSeed(int i, int j, int k) const {
   return z ^ (z >> 31);
 }
 
-void ParticleSoAHost::requireSubluminalDrift(double maxDrift,
+void ParticleSoAHost::requireSubluminalDrift(double maxDriftSq,
                                              const double* pos) const {
   int rank;
   MPI_Comm_rank(mpiComm_, &rank);
   struct {
-    double speed;
+    double speedSq;
     int rank;
-  } local{maxDrift, rank}, global;
+  } local{maxDriftSq, rank}, global;
   MPI_Allreduce(&local, &global, 1, MPI_DOUBLE_INT, MPI_MAXLOC, mpiComm_);
-  if (subluminal(global.speed * global.speed, speedOfLight_ * speedOfLight_))
+  if (subluminal(global.speedSq, speedOfLight_ * speedOfLight_))
     return;
   if (rank == global.rank) {
+    const double speedOverC = std::sqrt(global.speedSq) / speedOfLight_;
     if (pos)
       printf("ERROR: species %d: the initial state needs a drift speed of "
              "%g c at (%g, %g, %g); a drift must stay below c\n",
-             speciesNumber_, maxDrift / speedOfLight_, pos[0], pos[1], pos[2]);
+             speciesNumber_, speedOverC, pos[0], pos[1], pos[2]);
     else
       printf("ERROR: species %d: the drift (u0, v0, w0) has the speed %g c; "
              "a drift must stay below c\n",
-             speciesNumber_, maxDrift / speedOfLight_);
+             speciesNumber_, speedOverC);
     fflush(stdout);
   }
   MPI_Barrier(mpiComm_);
@@ -200,10 +200,10 @@ void ParticleSoAHost::maxwellian(Field* EMf) {
                 const int idx = idxBase + subIdx;
 
                 double velX, velY, velZ;
-                sample_maxwellian(velX, velY, velZ, thermalVelocityX_,
-                                  thermalVelocityY_, thermalVelocityZ_,
-                                  driftVelocityX_, driftVelocityY_,
-                                  driftVelocityZ_, rng);
+                sample_subluminal_maxwellian(
+                    velX, velY, velZ, thermalVelocityX_, thermalVelocityY_,
+                    thermalVelocityZ_, driftVelocityX_, driftVelocityY_,
+                    driftVelocityZ_, speedOfLight_, rng);
 
                 u[idx] = velX;
                 v[idx] = velY;
@@ -289,11 +289,12 @@ void ParticleSoAHost::maxwellianFromSpeciesCurrents(Field* EMf,
 
   prepareSoAForNOP(nop);
 
-  double maxDrift = 0.0, maxDriftPos[3] = {0.0, 0.0, 0.0};
+  const double cSq = speedOfLight_ * speedOfLight_;
+  double maxDriftSq = 0.0, maxDriftPos[3] = {};
 #pragma omp parallel
   {
     std::mt19937_64 rng; // seeded per cell (loadingSeed)
-    double threadMax = 0.0, threadPos[3] = {0.0, 0.0, 0.0};
+    double threadMaxSq = 0.0, threadPos[3] = {};
 
 #pragma omp for collapse(3) schedule(static)
     for (int i = 1; i < numCellsX_ - 1; i++)
@@ -339,6 +340,30 @@ void ParticleSoAHost::maxwellianFromSpeciesCurrents(Field* EMf,
                 const double driftY = driftOf(trilinear(cJy, fx, fy, fz));
                 const double driftZ = driftOf(trilinear(cJz, fx, fy, fz));
 
+                x[idx] = (ii + .5) * (gridSpacingX_ / numPclPerCellX_) +
+                         grid_->getXN(i, j, k);
+                y[idx] = (jj + .5) * (gridSpacingY_ / numPclPerCellY_) +
+                         grid_->getYN(i, j, k);
+                z[idx] = (kk + .5) * (gridSpacingZ_ / numPclPerCellZ_) +
+                         grid_->getZN(i, j, k);
+                const double driftSq =
+                    driftX * driftX + driftY * driftY + driftZ * driftZ;
+                if (!subluminal(driftSq, cSq)) {
+                  // Skip the draw so every rank reaches the collective error
+                  // report, even when a cold distribution has no valid draw.
+                  const double invalidSq =
+                      std::isnan(driftSq)
+                          ? std::numeric_limits<double>::infinity()
+                          : driftSq;
+                  if (invalidSq > threadMaxSq) {
+                    threadMaxSq = invalidSq;
+                    threadPos[0] = x[idx];
+                    threadPos[1] = y[idx];
+                    threadPos[2] = z[idx];
+                  }
+                  continue;
+                }
+
                 double vthX = thermalVelocityX_, vthY = thermalVelocityY_,
                        vthZ = thermalVelocityZ_;
                 if (varyingThermal && rhoP > 0.0) { // p**sn = rho vth^2
@@ -348,40 +373,26 @@ void ParticleSoAHost::maxwellianFromSpeciesCurrents(Field* EMf,
                 }
 
                 double velX, velY, velZ;
-                sample_maxwellian(velX, velY, velZ, vthX, vthY, vthZ, driftX,
-                                  driftY, driftZ, rng);
+                sample_subluminal_maxwellian(velX, velY, velZ, vthX, vthY, vthZ,
+                                             driftX, driftY, driftZ,
+                                             speedOfLight_, rng);
 
                 u[idx] = velX;
                 v[idx] = velY;
                 w[idx] = velZ;
                 q[idx] = chargePerParticle;
-                x[idx] = (ii + .5) * (gridSpacingX_ / numPclPerCellX_) +
-                         grid_->getXN(i, j, k);
-                y[idx] = (jj + .5) * (gridSpacingY_ / numPclPerCellY_) +
-                         grid_->getYN(i, j, k);
-                z[idx] = (kk + .5) * (gridSpacingZ_ / numPclPerCellZ_) +
-                         grid_->getZN(i, j, k);
                 if (trackParticleID_)
                   id[idx] =
                       particleIDGenerator_.idFromSequence(baseSequence + idx);
-
-                const double drift =
-                    sqrt(driftX * driftX + driftY * driftY + driftZ * driftZ);
-                if (!(drift <= threadMax)) { // a NaN counts as infinite
-                  threadMax = std::isnan(drift) ? INFINITY : drift;
-                  threadPos[0] = x[idx];
-                  threadPos[1] = y[idx];
-                  threadPos[2] = z[idx];
-                }
               }
         }
 #pragma omp critical
-    if (threadMax > maxDrift) {
-      maxDrift = threadMax;
+    if (threadMaxSq > maxDriftSq) {
+      maxDriftSq = threadMaxSq;
       std::copy(threadPos, threadPos + 3, maxDriftPos);
     }
   }
-  requireSubluminalDrift(maxDrift, maxDriftPos);
+  requireSubluminalDrift(maxDriftSq, maxDriftPos);
 }
 
 /**
@@ -441,10 +452,10 @@ void ParticleSoAHost::maxwellianDoubleHarris(Field* EMf) {
                 const double driftZ =
                     posY > domainYUpper ? -driftVelocityZ_ : driftVelocityZ_;
                 double velX, velY, velZ;
-                sample_maxwellian(velX, velY, velZ, thermalVelocityX_,
-                                  thermalVelocityY_, thermalVelocityZ_,
-                                  driftVelocityX_, driftVelocityY_, driftZ,
-                                  rng);
+                sample_subluminal_maxwellian(
+                    velX, velY, velZ, thermalVelocityX_, thermalVelocityY_,
+                    thermalVelocityZ_, driftVelocityX_, driftVelocityY_, driftZ,
+                    speedOfLight_, rng);
 
                 u[idx] = velX;
                 v[idx] = velY;
@@ -514,10 +525,10 @@ void ParticleSoAHost::maxwellianHumpPerturbation(Field* EMf) {
                     grid_->getZN(i, j, k);
 
                 double velX, velY, velZ;
-                sample_maxwellian(velX, velY, velZ, thermalVelocityX_,
-                                  thermalVelocityY_, thermalVelocityZ_,
-                                  driftVelocityX_, driftVelocityY_,
-                                  driftVelocityZ_, rng);
+                sample_subluminal_maxwellian(
+                    velX, velY, velZ, thermalVelocityX_, thermalVelocityY_,
+                    thermalVelocityZ_, driftVelocityX_, driftVelocityY_,
+                    driftVelocityZ_, speedOfLight_, rng);
 
                 u[idx] = velX;
                 v[idx] = velY;
@@ -644,6 +655,40 @@ void ParticleSoAHost::restartLoad() {
 }
 
 // ======= Diagnostics =======
+
+ParticleSoAHost::KineticSums ParticleSoAHost::getLocalKinetic() const {
+  const int numParticles = getNOP();
+  if (numParticles == 0)
+    return {};
+  double ke = 0.0, px = 0.0, py = 0.0, pz = 0.0;
+  const double invC2 = 1.0 / (speedOfLight_ * speedOfLight_);
+  const bool relativistic = col_->hasPlanet();
+#pragma omp parallel for reduction(+ : ke, px, py, pz)
+  for (int idx = 0; idx < numParticles; idx++) {
+    const double velX = u[idx], velY = v[idx], velZ = w[idx];
+    const double mass = q[idx] / chargeOverMass_;
+    const double v2 = velX * velX + velY * velY + velZ * velZ;
+    // (gamma - 1) m c^2 = gamma^2 / (gamma + 1) m v^2, free of the
+    // cancellation of gamma - 1 at small v
+    double gamma = 1.0, keFactor = 0.5;
+    if (relativistic) {
+      if (!(v2 * invC2 < 1.0))
+        continue;
+      gamma = 1.0 / std::sqrt(1.0 - v2 * invC2);
+      keFactor = gamma * gamma / (gamma + 1.0);
+    }
+    ke += keFactor * mass * v2;
+    px += gamma * mass * velX;
+    py += gamma * mass * velY;
+    pz += gamma * mass * velZ;
+  }
+  KineticSums local;
+  local.energy = ke;
+  local.momentum[0] = px;
+  local.momentum[1] = py;
+  local.momentum[2] = pz;
+  return local;
+}
 
 /**
  * @brief Compute the MPI-reduced maximum particle speed for this species.
@@ -876,108 +921,6 @@ void ParticleSoAHost::sort_particles_parallel(int* cellCount, int* cellOffset) {
   z.swap(zSorted);
   if (trackParticleID_)
     id.swap(idSorted);
-}
-
-// ======= Boundary-condition configuration queries =======
-
-int ParticleSoAHost::openLayerCells(int f) const {
-  const int a = faceAxis(f);
-  const int local[] = {numCellsX_ - 2, numCellsY_ - 2, numCellsZ_ - 2};
-  const int global[] = {col_->getNxc(), col_->getNyc(), col_->getNzc()};
-  const int offset[] = {grid_->getCellOffsetX(), grid_->getCellOffsetY(),
-                        grid_->getCellOffsetZ()};
-  const int distance =
-      faceHigh(f) ? global[a] - offset[a] - local[a] : offset[a];
-  return std::clamp(BCparticles::kOpenFaceLayers - distance, 0, local[a]);
-}
-
-MoverBoundaries ParticleSoAHost::moverBoundaries() const {
-  MoverBoundaries b;
-  const double spacing[] = {gridSpacingX_, gridSpacingY_, gridSpacingZ_};
-  const double start[] = {subdomainXstart_, subdomainYstart_, subdomainZstart_};
-  const double end[] = {subdomainXend_, subdomainYend_, subdomainZend_};
-  const auto inf = std::numeric_limits<cudaCommonType>::infinity();
-  const auto unbounded = std::numeric_limits<cudaCommonType>::max();
-  // The faces whose rules the mover applies on this rank, an inflow layer or
-  // an outflow band: their inner plane is openBoundary
-  bool openFace[kFaces] = {};
-  for (int f = 0; f < kFaces; ++f) {
-    const int a = faceAxis(f), code = col_->particleFaceCode(f);
-    const bool high = faceHigh(f),
-               physical = vct_->neighbourP(f) == MPI_PROC_NULL;
-    const bool mirror = physical && code == BCparticles::PERFECT_MIRROR;
-    const double length = domainLength(a);
-    const double width = BCparticles::kOpenFaceLayers * spacing[a];
-    b.openBoundary[f] = high ? length - width : width;
-    // A particle exactly on a rank seam may belong to either rank.
-    b.outflow[f] =
-        code == BCparticles::OPEN_OUTFLOW &&
-        (high ? end[a] >= b.openBoundary[f] : start[a] <= b.openBoundary[f]);
-    b.doOpenBC |= b.outflow[f];
-    b.deleteBoundary[f] = vct_->particlePeriodic(a)
-                              ? (high ? unbounded : -unbounded)
-                              : (high ? length : 0.);
-    // The inflow layer is global, so that a push that crosses a rank
-    // boundary into it is removed in the same cycle; it is tested on the
-    // ranks a push can reach it from (a particle moves at most c dt).
-    const double reach = speedOfLight_ * timeStep_;
-    const bool inflow = code == BCparticles::OPEN_INFLOW &&
-                        (high ? end[a] + reach >= b.openBoundary[f]
-                              : start[a] - reach <= b.openBoundary[f]);
-    b.doInflow |= inflow;
-    b.repopulateBoundary[f] =
-        inflow ? b.openBoundary[f] : (high ? unbounded : -unbounded);
-    openFace[f] = inflow || b.outflow[f];
-    if (physical && code == BCparticles::EXIT)
-      b.exitDestinations |= 1u << (f + 1);
-    b.doReflect |= mirror;
-    if (high)
-      b.reflectHi[a] = mirror ? end[a] : inf;
-    else
-      b.reflectLo[a] = mirror ? start[a] : -inf;
-  }
-  // The ranges of the mover's integer tests: per axis, between the planes of
-  // the open faces (the inner edge of an inflow layer or of an outflow
-  // band), and those and the rank's box
-  const auto highWord = [](double x) {
-    std::int64_t bits;
-    std::memcpy(&bits, &x, sizeof bits);
-    return std::int64_t(bits >> 32);
-  };
-  // the high words strictly between those of low and high (which a range
-  // without a plane on that side replaces by the least or largest word)
-  const auto wordRange = [&](bool hasLow, double low, bool hasHigh, double high,
-                             int& first, unsigned& span) {
-    const std::int64_t least = std::numeric_limits<int>::min(),
-                       largest = std::numeric_limits<int>::max();
-    const std::int64_t from = hasLow ? highWord(low) + 1 : least;
-    const std::int64_t to = hasHigh ? highWord(high) - 1 : largest;
-    const bool ordered = (!hasLow || low >= 0) && (!hasHigh || high >= 0);
-    first = int(from);
-    span = ordered && to >= from
-               ? unsigned(std::min<std::int64_t>(
-                     to - from + 1, std::numeric_limits<unsigned>::max()))
-               : 0u;
-  };
-  for (int a = 0; a < 3; ++a) {
-    const int lowFace = 2 * a, highFace = 2 * a + 1;
-    const bool hasLow = openFace[lowFace], hasHigh = openFace[highFace];
-    const double low = b.openBoundary[lowFace], high = b.openBoundary[highFace];
-    wordRange(hasLow, low, hasHigh, high, b.openClearFirst[a],
-              b.openClearSpan[a]);
-    wordRange(true, hasLow ? std::max(low, start[a]) : start[a], true,
-              hasHigh ? std::min(high, end[a]) : end[a], b.interiorFirst[a],
-              b.interiorSpan[a]);
-  }
-  // Both faces of an axis wrap only on the one rank along it: its own
-  // periodic neighbour.
-  for (int a = 0; a < 3; ++a)
-    if (vct_->wrapsParticles(2 * a) && vct_->wrapsParticles(2 * a + 1)) {
-      b.wrapAxes |= 1u << a;
-      b.wrapLength[a] = domainLength(a);
-      b.wrapInverse[a] = 1. / domainLength(a);
-    }
-  return b;
 }
 
 // ======= AoS append path =======

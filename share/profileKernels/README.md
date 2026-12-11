@@ -69,7 +69,9 @@ With an open-boundary input, `profileMover` binds the same sheath patches as
 the solver and prints their count in the timing result. Each launch starts
 with the fresh-run potential of zero and clears the charge counters before
 timing. The profile measures one mover push. The solver advances the sheath
-potential after all species have moved.
+potential after all species have moved. For `OpenFaceZeroCurrent`, the result
+includes the local outflow face mask. Each timed push uses the initial copy
+factor of one and counts signed losses and accepted copies.
 
 ## Build
 

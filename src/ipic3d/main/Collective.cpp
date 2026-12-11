@@ -78,6 +78,36 @@ static const char* enumNames[] = {
 
 namespace {
 
+using iPic3D::CaseType;
+
+CaseType parseCaseType(const std::string& s) {
+  if (s == "GEMnoPert")
+    return CaseType::GEMnoPert;
+  if (s == "ForceFree")
+    return CaseType::ForceFree;
+  if (s == "GEM")
+    return CaseType::GEM;
+  if (s == "GEMDoubleHarris")
+    return CaseType::GEMDoubleHarris;
+  if (s == "BATSRUS")
+    return CaseType::Batsrus;
+  if (s == "Dipole")
+    return CaseType::Dipole;
+  if (s == "Dipole2D")
+    return CaseType::Dipole2D;
+  if (s == "NullPoints")
+    return CaseType::NullPoints;
+  if (s == "TaylorGreen")
+    return CaseType::TaylorGreen;
+  if (s == "HumpPert")
+    return CaseType::HumpPert;
+  if (s == "RandomCase")
+    return CaseType::RandomCase;
+  if (s == "GEMHarris")
+    return CaseType::GEMHarris;
+  return CaseType::Default;
+}
+
 bool parseTrackParticleIDToken(const std::string& token) {
   std::string lower;
   lower.reserve(token.size());
@@ -237,9 +267,11 @@ void Collective::ReadInput(const ConfigFile& config) {
     values = std::make_unique<T[]>(count);
     std::copy(read.begin(), read.end(), values.get());
   };
-  const auto readFiniteReal = [&](const char* key, const char* fallback) {
+  const auto readFiniteReal = [&](const char* key, double fallback) {
+    if (!config.keyExists(key))
+      return fallback;
     std::vector<double> values;
-    const auto text = config.read<string>(key, fallback);
+    const auto text = config.read<string>(key);
     requireInput(readList(text, values) && values.size() == 1,
                  "%s needs one finite number, got '%s'", key, text.c_str());
     return values.front();
@@ -320,16 +352,18 @@ void Collective::ReadInput(const ConfigFile& config) {
     spatiallyVaryingThermal = config.read<int>("spatiallyVaryingThermal", 0);
 
     Case = config.read<string>("Case");
+    caseType_ = parseCaseType(Case);
     // the Harris pressure law on the perturbed flux function needs the Harris
     // sheet, a periodic flux function (no uniform B_y) and the Ampere loader
     requireInput(!spatiallyVaryingThermal ||
-                     (Case == "GEMHarris" && currentFromAmpere && B0x != 0.0 &&
-                      B0y == 0.0),
+                     (caseType_ == CaseType::GEMHarris && currentFromAmpere &&
+                      B0x != 0.0 && B0y == 0.0),
                  "spatiallyVaryingThermal = 1 needs Case = GEMHarris, "
                  "currentFromAmpere = 1, B0x != 0 and B0y = 0");
     // the GEM perturbation current fills the box, where the sheet electrons
     // that carry the perturbation currents have no density
-    requireInput(Case != "GEMHarris" || !currentFromAmpere || pertGEM == 0.0,
+    requireInput(caseType_ != CaseType::GEMHarris || !currentFromAmpere ||
+                     pertGEM == 0.0,
                  "pertGEM needs currentFromAmpere = 0: its current fills the "
                  "box, where the sheet electrons that would carry it have no "
                  "density");
@@ -363,7 +397,10 @@ void Collective::ReadInput(const ConfigFile& config) {
     PoissonCorrection = config.read<string>("PoissonCorrection", "no");
     PoissonCorrectionCycle = config.read<int>("PoissonCorrectionCycle", 10);
     PoissonCorrectionPlanetCells =
-        readFiniteReal("PoissonCorrectionPlanetCells", "-1");
+        readFiniteReal("PoissonCorrectionPlanetCells", -1);
+    poissonCorrectionExcludeOpenLayers = false;
+    readSwitch(config, "PoissonCorrectionExcludeOpenLayers",
+               poissonCorrectionExcludeOpenLayers);
     divBCorrection = config.read<string>("divBCorrection", "no");
     divBCorrectionCycle = config.read<int>("divBCorrectionCycle", 10);
     // the field solver takes cycle % <name>Cycle
@@ -595,7 +632,7 @@ void Collective::ReadInput(const ConfigFile& config) {
                "planetReflectionType must be 0 (specular) or 1 (diffuse), "
                "not %d",
                planetReflectionType);
-  PlanetReflectMinRadius = readFiniteReal("PlanetReflectMinRadius", "1.05");
+  PlanetReflectMinRadius = readFiniteReal("PlanetReflectMinRadius", 1.05);
   requireInput(PlanetReflectMinRadius >= 1.0,
                "PlanetReflectMinRadius must be at least 1, not %g",
                PlanetReflectMinRadius);
@@ -741,7 +778,14 @@ void Collective::ReadInput(const ConfigFile& config) {
           "open inflow cannot sample a velocity below c for species %d", is);
     }
   }
-  readOpenFaceSheath(config);
+  readOpenFaceControls(config);
+  openFaceZeroCurrentCycles = readFiniteReal(
+      "OpenFaceZeroCurrentCycles", BoundaryDefaults::OpenFaceZeroCurrentCycles);
+  requireInput(openFaceZeroCurrentCycles >= 1.0,
+               "OpenFaceZeroCurrentCycles must be at least 1, not %g",
+               openFaceZeroCurrentCycles);
+  openFaceReportCycle =
+      boundaryInt("OpenFaceReportCycle", BoundaryDefaults::OpenFaceReportCycle);
 
   // EM field absorbing boundary condition parameters (SAL on by default; it
   // acts only on open faces, bcEMface = 2)
@@ -789,31 +833,97 @@ void Collective::ReadInput(const ConfigFile& config) {
   }
 }
 
-void Collective::readOpenFaceSheath(const ConfigFile& config) {
-  const string text = config.read<string>("OpenFaceSheath", "0 0 0 0 0 0");
+int Collective::localOpenLayerCells(int f, const Grid& grid) const {
+  if (!isOpenParticleFace(f))
+    return 0;
+  const int a = faceAxis(f);
+  const int local[] = {grid.get_nxc_r(), grid.get_nyc_r(), grid.get_nzc_r()};
+  const int global[] = {nxc, nyc, nzc};
+  const int offset[] = {grid.getCellOffsetX(), grid.getCellOffsetY(),
+                        grid.getCellOffsetZ()};
+  const int distance =
+      faceHigh(f) ? global[a] - offset[a] - local[a] : offset[a];
+  return std::clamp(BCparticles::kOpenFaceLayers - distance, 0, local[a]);
+}
+
+unsigned Collective::readFaceMask(const ConfigFile& config,
+                                  const char* key) const {
+  if (!config.keyExists(key))
+    return 0;
+  const string text = config.read<string>(key);
   std::vector<int> values;
-  requireInput(readList(text, values) && values.size() == kFaces,
-               "OpenFaceSheath needs 6 values (Xleft Xright Yleft Yright "
-               "Zleft Zright), got '%s'",
-               text.c_str());
-  bool any = false;
+  requireInput(
+      readList(text, values) && values.size() == kFaces,
+      "%s needs 6 values (Xleft Xright Yleft Yright Zleft Zright), got '%s'",
+      key, text.c_str());
+  unsigned mask = 0;
   for (int f = 0; f < kFaces; ++f) {
     requireInput(values[f] == 0 || values[f] == 1,
-                 "OpenFaceSheath takes 0 or 1 per face, got %d", values[f]);
-    openFaceSheath[f] = values[f] == 1;
-    requireInput(!openFaceSheath[f] || isOpenInflowFace(f),
+                 "%s takes 0 or 1 per face, got %d", key, values[f]);
+    mask |= unsigned(values[f]) << f;
+  }
+  return mask;
+}
+
+void Collective::readOpenFaceControls(const ConfigFile& config) {
+  openFaceSheath = readFaceMask(config, "OpenFaceSheath");
+  zeroCurrentOutflowFaces = readFaceMask(config, "OpenFaceZeroCurrent");
+  openFaceSheathSpecies = -1;
+  const int cells[] = {nxc, nyc, nzc}, ranks[] = {XLEN, YLEN, ZLEN};
+  const double length[] = {Lx, Ly, Lz};
+  for (int f = 0; f < kFaces; ++f) {
+    const bool sheath = getOpenFaceSheath(f);
+    const bool outflow = zeroCurrentOutflowFaces & (1u << f);
+    if (!sheath && !outflow)
+      continue;
+    requireInput(!sheath || isOpenInflowFace(f),
                  "OpenFaceSheath: the %s face is not an open-inflow face "
                  "(bcPface%s = %d, on an axis not periodic for the particles)",
                  kFaceNames[f], kFaceNames[f], BCparticles::OPEN_INFLOW);
-    any |= openFaceSheath[f];
+    requireInput(!outflow || particleFaceCode(f) == BCparticles::OPEN_OUTFLOW,
+                 "OpenFaceZeroCurrent: %s must be an open particle outflow",
+                 kFaceNames[f]);
+    const int a = faceAxis(f);
+    if (ranks[a] == 1)
+      continue;
+    const RankSplit split{cells[a], ranks[a]};
+    const int own = split.cellsOf(faceHigh(f) ? ranks[a] - 1 : 0);
+    if (outflow)
+      requireInput(
+          own > BCparticles::kOpenFaceLayers,
+          "OpenFaceZeroCurrent: the ranks on the %s face have %d cells "
+          "along %c; they need more than the %d cells of its band",
+          kFaceNames[f], own, "xyz"[a], BCparticles::kOpenFaceLayers);
+    // A transverse sheath must see the selected band at its hit point.
+    // An ordinary transverse inflow can delete a particle before MPI sees
+    // it, so it only needs the physical outflow plane on its owning rank.
+    int ownerLayers = sheath ? openInflowLayerCells(f) : -1;
+    if (outflow)
+      for (int other = 0; other < kFaces; ++other) {
+        if (faceAxis(other) == a || !isOpenInflowFace(other))
+          continue;
+        ownerLayers = std::max(ownerLayers, getOpenFaceSheath(other)
+                                                ? BCparticles::kOpenFaceLayers
+                                                : 0);
+      }
+    if (ownerLayers >= 0) {
+      const double beyond = (own - ownerLayers) * length[a] / cells[a];
+      // A sheath hit exactly on the inner edge belongs to the band. An
+      // ordinary outflow loss requires going strictly beyond the face.
+      requireInput(ownerLayers ? beyond > pushReach() : beyond >= pushReach(),
+                   "%s: the ranks on the %s face have %d cells along %c; "
+                   "with the transverse or local inflow they need the %d "
+                   "cells of the layer and %s c dt = %g beyond it: use "
+                   "fewer ranks along %c",
+                   sheath ? "OpenFaceSheath" : "OpenFaceZeroCurrent",
+                   kFaceNames[f], own, "xyz"[a], ownerLayers,
+                   ownerLayers ? "more than" : "at least", pushReach(),
+                   "xyz"[a]);
+    }
   }
-  openFaceSheathSpecies = -1;
-  if (!any)
+  if (!openFaceSheath)
     return;
 
-  const int cells[] = {nxc, nyc, nzc};
-  const int ranks[] = {XLEN, YLEN, ZLEN};
-  const double length[] = {Lx, Ly, Lz};
   // The patches cover the cells of the box between the layers of the
   // open-inflow faces, along every axis
   for (int a = 0; a < 3; ++a) {
@@ -824,24 +934,6 @@ void Collective::readOpenFaceSheath(const ConfigFile& config) {
                  "open-inflow faces along %c, which has %d cells, %d of them "
                  "in the layers",
                  "xyz"[a], cells[a], layers);
-  }
-  // With more ranks along its normal, the rank on a face with a sheath holds
-  // the layer and more than c dt beyond it, so that no particle of another
-  // rank, which has no sheath of that face, reaches the layer in a push
-  for (int f = 0; f < kFaces; ++f) {
-    const int a = faceAxis(f);
-    if (!openFaceSheath[f] || ranks[a] == 1)
-      continue;
-    const RankSplit split{cells[a], ranks[a]};
-    const int own = split.cellsOf(faceHigh(f) ? ranks[a] - 1 : 0);
-    const double beyond =
-        (own - openInflowLayerCells(f)) * length[a] / cells[a];
-    requireInput(beyond > c * dt,
-                 "OpenFaceSheath: the ranks on the %s face have %d cells "
-                 "along %c; they need the %d cells of the layer and more "
-                 "than c dt = %g beyond it: use fewer ranks along %c",
-                 kFaceNames[f], own, "xyz"[a], openInflowLayerCells(f), c * dt,
-                 "xyz"[a]);
   }
   // The reference species: refilled (with qom != 0 and particles per cell,
   // checked above) and with a thermal spread, q < 0 first
@@ -1621,26 +1713,39 @@ void Collective::Print() {
          << " (" << kParticleCodeNames[bcPface[f]] << ")" << endl;
   const int domainCells[] = {nxc, nyc, nzc};
   constexpr int twoOpenLayers = 2 * BCparticles::kOpenFaceLayers;
-  const auto openParticles = [&](int f) {
-    const int code = particleFaceCode(f);
-    return code == BCparticles::OPEN_INFLOW ||
-           code == BCparticles::OPEN_OUTFLOW;
-  };
+  bool hasOpenParticleFace = false;
   for (int a = 0; a < 3; ++a) {
-    if (domainCells[a] <= twoOpenLayers &&
-        (openParticles(2 * a) || openParticles(2 * a + 1)))
+    if (!isOpenParticleFace(2 * a) && !isOpenParticleFace(2 * a + 1))
+      continue;
+    hasOpenParticleFace = true;
+    if (domainCells[a] <= twoOpenLayers)
       cout << "WARNING: open particle boundary along " << "xyz"[a]
            << " with only " << domainCells[a] << " global cells ("
            << twoOpenLayers << " or fewer). Each open face uses "
            << BCparticles::kOpenFaceLayers << " cell layers." << endl;
   }
+  if (zeroCurrentOutflowFaces) {
+    cout << "Zero-current particle outflows :";
+    for (int f = 0; f < kFaces; ++f)
+      if (zeroCurrentOutflowFaces & (1u << f))
+        cout << " " << kFaceNames[f];
+    cout << " (relaxation time " << openFaceZeroCurrentCycles << " cycles)"
+         << endl;
+  }
   if (openFaceSheathSpecies >= 0) {
     cout << "Open-inflow faces with a sheath :";
     for (int f = 0; f < kFaces; f++)
-      if (openFaceSheath[f])
+      if (getOpenFaceSheath(f))
         cout << " " << kFaceNames[f];
     cout << " (potential scale from species " << openFaceSheathSpecies << ")"
          << endl;
+  }
+  if (zeroCurrentOutflowFaces || openFaceSheathSpecies >= 0) {
+    cout << "Open-face report : ";
+    if (openFaceReportCycle > 0)
+      cout << "every " << openFaceReportCycle << " cycles" << endl;
+    else
+      cout << "disabled" << endl;
   }
   cout << "E inflow BCs in Maxwell image : "
        << (applyInflowBcsEImage ? "yes" : "no")
@@ -1671,6 +1776,11 @@ void Collective::Print() {
       hasPlanet())
     cout << "  source left out          : the planet and "
          << PoissonCorrectionPlanetCells << " cells beyond its surface" << endl;
+  if (PoissonCorrection == "yes" && poissonCorrectionExcludeOpenLayers &&
+      hasOpenParticleFace)
+    cout << "  source left out          : the outer "
+         << BCparticles::kOpenFaceLayers
+         << " cells on each open particle inflow or outflow" << endl;
   cout << "div(B) cleaning            : " << divBCorrection;
   if (divBCorrection == "yes")
     cout << ", every " << divBCorrectionCycle << " cycles (in gpuCalculateB)";

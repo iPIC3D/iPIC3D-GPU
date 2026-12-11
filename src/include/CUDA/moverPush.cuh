@@ -264,11 +264,7 @@ relativisticPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
   const cudaParticleType gamma0 = rsqrt(1.0 - vorig_sq);
   cudaParticleType invGamma1; // 1 / gamma~
 
-  int innter = 0;
-  bool notConverged = true;
-
-  // calculate the average velocity iteratively - predictor corrector
-  while (notConverged && innter < niter) {
+  for (int iteration = 0; iteration < niter; ++iteration) {
     // E and B at the current average position
     cudaParticleType f[6];
     fields(xavg, yavg, zavg, f);
@@ -294,64 +290,56 @@ relativisticPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
     uavg = (ut + (vt * Omz - wt * Omy + udotOm * Omx)) * denom;
     vavg = (vt + (wt * Omx - ut * Omz + udotOm * Omy)) * denom;
     wavg = (wt + (ut * Omy - vt * Omx + udotOm * Omz)) * denom;
+    if (!pcNotConverged(uavg, vavg, wavg, uavg_old, vavg_old, wavg_old))
+      break;
     // update average position
     xavg = xorig + uavg * cdto2;
     yavg = yorig + vavg * cdto2;
     zavg = zorig + wavg * cdto2;
-
-    notConverged =
-        pcNotConverged(uavg, vavg, wavg, uavg_old, vavg_old, wavg_old);
     // capture the new velocity for the next iteration
     uavg_old = uavg;
     vavg_old = vavg;
     wavg_old = wavg;
-
-    innter++;
   }
 
-  // relativistic velocity update
-  const cudaParticleType ut = uorig * gamma0;
-  const cudaParticleType vt = vorig * gamma0;
-  const cudaParticleType wt = worig * gamma0;
-
-  const cudaParticleType velt_sq = ut * ut + vt * vt + wt * wt;
-  const cudaParticleType velavg_sq = uavg * uavg + vavg * vavg + wavg * wavg;
-  const cudaParticleType velt_velavg = ut * uavg + vt * vavg + wt * wavg;
-
-  const cudaParticleType cfa = 1.0 - velavg_sq;
-  const cudaParticleType cfb = -2.0 * (-velt_velavg + gamma0 * velavg_sq);
-  const cudaParticleType cfc =
-      -1.0 - gamma0 * gamma0 * velavg_sq + 2.0 * gamma0 * velt_velavg - velt_sq;
-
-  const cudaParticleType delta_rel = cfb * cfb - 4.0 * cfa * cfc;
+  // p_new = gamma_new * beta_avg + d, with d = gamma0 * (beta_avg -
+  // beta_old). The mass shell gamma_new² = 1 + |p_new|² then gives
+  // a gamma_new² - 2 b gamma_new - c0 = 0. Forming d first also avoids
+  // subtracting terms of order gamma0² for a nearly unaccelerated particle.
+  const cudaParticleType du = gamma0 * (uavg - uorig);
+  const cudaParticleType dv = gamma0 * (vavg - vorig);
+  const cudaParticleType dw = gamma0 * (wavg - worig);
+  const cudaParticleType a = 1.0 - (uavg * uavg + vavg * vavg + wavg * wavg);
+  const cudaParticleType b = uavg * du + vavg * dv + wavg * dw;
+  const cudaParticleType c0 = 1.0 + (du * du + dv * dv + dw * dw);
+  const cudaParticleType discriminant = b * b + a * c0;
 
   e.x[0] = xorig + uavg * cdt;
   e.x[1] = yorig + vavg * cdt;
   e.x[2] = zorig + wavg * cdt;
-  if (delta_rel < 0.0) {
-    // Unreachable in exact arithmetic (cfa > 0 because |beta_bar| < 1, and
-    // cfc < 0); only round-off with |beta_bar| -> 1 lands here.  Estimate
+  if (discriminant < 0.0) {
+    // Unreachable in exact arithmetic (a > 0 because |beta_bar| < 1, and
+    // c0 > 0); only round-off with |beta_bar| -> 1 lands here.  Estimate
     // the momentum u(m+1) = 2 gamma~ beta_bar - u(m) and store it as a
     // velocity, beta = u / sqrt(1 + u^2), which keeps |beta| < 1.
     const cudaParticleType twoGamma1 = 2.0 / invGamma1;
-    const cudaParticleType un = twoGamma1 * uavg - ut;
-    const cudaParticleType vn = twoGamma1 * vavg - vt;
-    const cudaParticleType wn = twoGamma1 * wavg - wt;
+    const cudaParticleType un = twoGamma1 * uavg - gamma0 * uorig;
+    const cudaParticleType vn = twoGamma1 * vavg - gamma0 * vorig;
+    const cudaParticleType wn = twoGamma1 * wavg - gamma0 * worig;
     const cudaParticleType invGammaNew =
         rsqrt(1.0 + un * un + vn * vn + wn * wn);
     e.v[0] = un * invGammaNew;
     e.v[1] = vn * invGammaNew;
     e.v[2] = wn * invGammaNew;
   } else {
-    // 1 / gamma(m+1), gamma(m+1) = (-cfb + sqrt(delta_rel)) / (2 cfa) the
-    // positive root of cfa g^2 + cfb g + cfc = 0.  Then beta(m+1) =
-    // u(m+1) / gamma(m+1) with u(m+1) = (gamma(m) + gamma(m+1)) beta_bar -
-    // u(m).
-    const cudaParticleType invGammaNew = (2.0 * cfa) / (sqrt(delta_rel) - cfb);
-    const cudaParticleType coef = 1.0 + gamma0 * invGammaNew;
-    e.v[0] = coef * uavg - ut * invGammaNew;
-    e.v[1] = coef * vavg - vt * invGammaNew;
-    e.v[2] = coef * wavg - wt * invGammaNew;
+    // 1 / gamma_new, the positive root of c0 y² + 2 b y - a = 0.  One form
+    // for both signs of b: c0 >= 1, so the division is always defined, and
+    // the subtraction loses no more digits than gamma0 and a already have
+    // (their 1 - beta² loses a factor gamma²).
+    const cudaParticleType invGammaNew = (sqrt(discriminant) - b) / c0;
+    e.v[0] = uavg + invGammaNew * du;
+    e.v[1] = vavg + invGammaNew * dv;
+    e.v[2] = wavg + invGammaNew * dw;
   }
 }
 

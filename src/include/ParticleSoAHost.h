@@ -11,7 +11,6 @@
  *  - Diagnostics (getLocalKinetic, getMaxVelocity,
  * getVelocityDistribution)
  *  - Cell-sorted reorder (serial + parallel)
- *  - BC configuration queries (for GPU kernel setup)
  *  - Accessor interface for IO backends (PSKOutput, ParallelIO, ADIOS2IO)
  *  - Direct target for cudaMemcpyAsync D→H / H→D (pinned memory)
  *
@@ -23,57 +22,17 @@
 #define PARTICLE_SOA_HOST_H
 
 #include <cassert>
-#include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <mpi.h>
 #include <vector>
 
-#include "Alloc.h"         // array3_int
-#include "BoundaryFaces.h" // kFaces
+#include "Alloc.h" // array3_int
 #include "ParticleIDGenerator.cuh"
 #include "aligned_vector.h" // vector_cudaParticleType_registered (pinned Larray)
 #include "cudaTypeDef.cuh"  // cudaParticleType, cudaCommonType
 #include "ipicdefs.h"       // DVECWIDTH
 #include "ipicfwd.h"        // Grid, Field, CollectiveIO, VirtualTopology3D
 #include "ipicmath.h"       // roundup_to_multiple, sample_maxwellian
-
-// Rank-local mover parameters. Inactive thresholds are outside the domain.
-// The flags are uniform over a launch: doOpenBC (or the sheath of the
-// open-inflow faces, moverParameter::sheath) selects the kernel
-// (launchMover), doInflow, doReflect and wrapAxes guard their tests in it.
-// Those guards are run-time branches on purpose: every thread of a launch
-// takes the same way (uniform branches, BRA.U in the SASS), so no warp
-// diverges.  The branch-free forms measured 5 % slower, and template
-// parameters for the guards would multiply the mover kernels.
-struct MoverBoundaries {
-  bool doOpenBC = false, doInflow = false, doReflect = false; // any face
-  bool outflow[kFaces] = {};
-  unsigned exitDestinations = 0; // bit (face + 1), bit 0 is STAY
-  cudaCommonType deleteBoundary[kFaces] = {}, openBoundary[kFaces] = {};
-  cudaCommonType repopulateBoundary[kFaces] = {};
-  cudaCommonType reflectLo[3] = {}, reflectHi[3] = {};
-  // The periodic axes on which this rank is its own neighbour (bit a): the
-  // mover wraps a particle across them (modulo by wrapLength, wrapInverse =
-  // 1 / wrapLength) instead of sending it through the host exchange.
-  unsigned wrapAxes = 0;
-  cudaCommonType wrapLength[3] = {}, wrapInverse[3] = {};
-  // Two ranges per axis for the mover, as high words of the coordinates
-  // (nonnegative doubles order as their high words do): x is in a range if
-  // unsigned(highWord(x) - first[a]) < span[a], an integer test (a span of
-  // 0: an empty range).  A coordinate a high word short of a plane fails
-  // the test, and the mover applies the exact rules to its particle.
-  //  - the interior of the rank, where no rule of its faces applies:
-  //    strictly inside the rank's box, the layers of its open-inflow faces
-  //    and the bands of its open outflow faces;
-  //  - clear of the open faces: strictly inside those layers and bands
-  //    only (everywhere along an axis without them), where the rules of the
-  //    open faces do not apply.
-  int interiorFirst[3] = {};
-  unsigned interiorSpan[3] = {};
-  int openClearFirst[3] = {};
-  unsigned openClearSpan[3] = {};
-};
 
 // Forward declarations
 class moverParameter;
@@ -393,49 +352,15 @@ public:
   };
 
   /** Kinetic energy and momentum of this species on this rank.  With the
-   *  relativistic push (setRelativistic) they are (gamma - 1) m c^2 and
-   *  gamma m v, gamma = 1 / sqrt(1 - v^2 / c^2); otherwise 1/2 m v^2 and
-   *  m v.  m = q / (q/m) is the particle mass.  In the relativistic case a
-   *  particle with |v| >= c (possible only in loaded data) is left out: the
-   *  mover deletes it before the push.
+   *  relativistic push (Collective::hasPlanet) they are
+   *  (gamma - 1) m c^2 and gamma m v, gamma = 1 / sqrt(1 - v^2 / c^2);
+   *  otherwise 1/2 m v^2 and m v.  m = q / (q/m) is the particle mass.  In
+   *  the relativistic case a particle with |v| >= c is left out:
+   *  the mover deletes it before the push.
    *  Not used: the energy diagnostics sum the particles on the GPU
    *  (particleSums.cuh), and no output requests the k_energy tag of the
    *  serial-HDF5 writer, which calls it. */
-  KineticSums getLocalKinetic() const {
-    double ke = 0.0, px = 0.0, py = 0.0, pz = 0.0;
-    const int numParticles = getNOP();
-    const double invC2 = 1.0 / (speedOfLight_ * speedOfLight_);
-    const bool rel = relativistic_;
-#pragma omp parallel for reduction(+ : ke, px, py, pz)
-    for (int idx = 0; idx < numParticles; idx++) {
-      const double velX = u[idx], velY = v[idx], velZ = w[idx];
-      const double mass = q[idx] / chargeOverMass_;
-      const double v2 = velX * velX + velY * velY + velZ * velZ;
-      // (gamma - 1) m c^2 = gamma^2 / (gamma + 1) m v^2, free of the
-      // cancellation of gamma - 1 at small v
-      double gamma = 1.0, keFactor = 0.5;
-      if (rel) {
-        if (!(v2 * invC2 < 1.0))
-          continue;
-        gamma = 1.0 / std::sqrt(1.0 - v2 * invC2);
-        keFactor = gamma * gamma / (gamma + 1.0);
-      }
-      ke += keFactor * mass * v2;
-      px += gamma * mass * velX;
-      py += gamma * mass * velY;
-      pz += gamma * mass * velZ;
-    }
-    KineticSums local;
-    local.energy = ke;
-    local.momentum[0] = px;
-    local.momentum[1] = py;
-    local.momentum[2] = pz;
-    return local;
-  }
-
-  /** Whether the mover pushes this species relativistically
-   *  (moverSubcyclesKernel): the energy and momentum of getLocalKinetic. */
-  void setRelativistic(bool relativistic) { relativistic_ = relativistic; }
+  KineticSums getLocalKinetic() const;
 
   /** Maximum velocity magnitude (MPI-reduced across all ranks). */
   double getMaxVelocity() const;
@@ -489,9 +414,6 @@ public:
   LarrayRegistered<cudaPclType_ID> id;
 
 private:
-  MoverBoundaries moverBoundaries() const;
-  // Number of local cells in the global particle band on this face.
-  int openLayerCells(int f) const;
   double domainLength(int a) const {
     return a == 0 ? domainLengthX_ : a == 1 ? domainLengthY_ : domainLengthZ_;
   }
@@ -501,7 +423,6 @@ private:
   double chargeOverMass_ = 0.0; // qom
   bool isTestParticle_ = false;
   bool trackParticleID_ = false;
-  bool relativistic_ = false; // pushed by the relativistic mover
 
   // ===== Borrowed references (NOT owned, NOT freed) =====
   const CollectiveIO* col_ = nullptr;
@@ -515,15 +436,16 @@ private:
    *  of OpenMP threads. */
   uint64_t loadingSeed(int i, int j, int k) const;
 
-  /** Stops the run on every rank when the largest drift speed loaded on any
-   *  rank reaches c: maxDrift is this rank's, at pos (nullptr: a uniform
-   *  drift). */
-  void requireSubluminalDrift(double maxDrift,
+  /** Stops all ranks if a drift reaches c. Pass the largest invalid squared
+   *  drift speed on this rank (zero if none) and its position, or the squared
+   *  uniform drift speed with no position. */
+  void requireSubluminalDrift(double maxDriftSq,
                               const double* pos = nullptr) const;
   /** requireSubluminalDrift for the uniform drift (u0, v0, w0). */
   void requireSubluminalDrift() const {
-    requireSubluminalDrift(
-        std::hypot(driftVelocityX_, driftVelocityY_, driftVelocityZ_));
+    requireSubluminalDrift(driftVelocityX_ * driftVelocityX_ +
+                           driftVelocityY_ * driftVelocityY_ +
+                           driftVelocityZ_ * driftVelocityZ_);
   }
 
   // ===== Species parameters (extracted from Collective in constructor) =====

@@ -546,7 +546,8 @@ void IOManager::writeTestParticles(int cycle) {
 // ======= Restart output =======
 
 void IOManager::writeRestart(int cycle, double planetCarriedCharge,
-                             SheathCheckpoint sheath) {
+                             SheathCheckpoint sheath,
+                             std::vector<double> outflowCurrent) {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
     return;
   profiling::Range range(profiling::Region::WriteRestart);
@@ -572,9 +573,10 @@ void IOManager::writeRestart(int cycle, double planetCarriedCharge,
   case RestartBackend::ADIOS2:
 #ifdef USE_ADIOS2
     write = [this, cycle, dir = target.dataDir, planetCarriedCharge,
-             sheath = std::move(sheath)] {
-      adiosManager_->writeRestartOutput(cycle, dir, planetCarriedCharge,
-                                        sheath);
+             sheath = std::move(sheath),
+             outflowCurrent = std::move(outflowCurrent)] {
+      adiosManager_->writeRestartOutput(cycle, dir, planetCarriedCharge, sheath,
+                                        outflowCurrent);
     };
 #endif
     break;
@@ -583,9 +585,10 @@ void IOManager::writeRestart(int cycle, double planetCarriedCharge,
 #ifndef NO_HDF5
     if (outputWrapperFPP_)
       write = [this, cycle, dir = target.dataDir, planetCarriedCharge,
-               sheath = std::move(sheath)] {
+               sheath = std::move(sheath),
+               outflowCurrent = std::move(outflowCurrent)] {
         outputWrapperFPP_->append_restart(cycle, dir, planetCarriedCharge,
-                                          sheath);
+                                          sheath, outflowCurrent);
       };
 #endif
     break;

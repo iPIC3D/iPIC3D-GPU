@@ -38,6 +38,7 @@ using std::string;
 #include "BenchmarkMode.h"
 #include "ExosphereIonization.h"
 #include "HeatFluxComponents.h"
+#include "OutflowCurrent.h"
 #include "OutputTagConfig.h" // ParticleOutputArrays
 #include "ParticleCommInjection.h"
 #include "ParticleSoAHost.h"
@@ -68,30 +69,6 @@ class IOManager;     // modular I/O manager (see IOManager.h)
 class Probes;        // samples at points of the domain (see Probes.h)
 struct ParticleSums; // energy-diagnostics sums (particleSums.cuh)
 struct FieldOutputArrays;
-
-namespace iPic3D {
-class c_Solver;
-
-/**
- * @brief Simulation case identifiers resolved once during solver
- * initialization.
- */
-enum class CaseType {
-  GEMnoPert,
-  ForceFree,
-  GEM,
-  GEMDoubleHarris,
-  BATSRUS,
-  Dipole,
-  Dipole2D,
-  NullPoints,
-  TaylorGreen,
-  HumpPert,
-  RandomCase,
-  GEMHarris,
-  Default // unknown string → default initialisation
-};
-} // namespace iPic3D
 
 namespace dataAnalysis {
 class dataAnalysisPipelineImpl;
@@ -286,6 +263,14 @@ public:
   int LastCycle();
 
 private:
+  // All ranks participate in restart and reporting. Only face owners update
+  // the ledger and the per-species factors consumed by the next mover.
+  void initOutflowCurrent();
+  void updateOutflowCurrent(const OpenBCAppendCounters* flux);
+#if IPIC3D_COMPILE_DISK_OUTPUT
+  void reportOutflowCurrent(int cycle) const;
+#endif
+
   void copyOutputFields(const FieldOutputArrays& fields);
   void pad_particle_capacities();
   void reserveParticleCapacity(int species, uint32_t needed);
@@ -415,8 +400,10 @@ private:
   std::vector<DeviceArray<SpeciesParticle>> exchangeRecords_;
   std::vector<DeviceArray<int>> fillers_;
   PinnedVector<OpenBCAppendCounters> openBCCountsHost_;
+  OutflowCurrent outflowCurrent_;
 
   // ======= Kernel parameters, which the kernels take by value =======
+  MoverBoundaries moverBoundaries_;
   grid3DCUDA gridCUDA{};                           // all species
   std::vector<moverParameter> moverParams;         // [ns]
   std::vector<injectionParameter> injectionParams; // [ns] (GPU injection)
@@ -425,9 +412,6 @@ private:
 
   int sortingCycle_;   // cached from col->getSortingCycle() (0=disabled)
   bool sortThisCycle_; // true when this cycle uses the sorted pipeline
-
-  CaseType caseType_; // resolved once in Init() from col->getCase()
-  bool doPlanet_;     // the case has a planet (Collective::hasPlanet)
 
   // ======= Device-side metadata objects =======
   ParticleSoADevice** pclsArrayCUDAPtr; // array of pointers to device-resident

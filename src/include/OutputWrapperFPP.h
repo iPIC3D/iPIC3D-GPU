@@ -73,10 +73,12 @@ public:
   // `cycle` is the restart label: the loop cycle to execute first after
   // restart. The rank's carried planet charge (0 without a planet) goes into
   // the dataset /planet_carried_charge, its sheath of the open-inflow faces
-  // (none if empty) into /sheath_layout and /sheath_state.
+  // (none if empty) into /sheath_layout and /sheath_state, the record of its
+  // zero-current outflow control (none if empty) into /outflow_current.
   void append_restart(int cycle, const string& restartDir,
                       double planetCarriedCharge,
-                      const SheathCheckpoint& sheath);
+                      const SheathCheckpoint& sheath,
+                      const std::vector<double>& outflowCurrent);
 };
 
 #endif // OUTPUT_WRAPPER_FPP_H

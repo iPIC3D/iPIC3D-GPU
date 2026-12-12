@@ -36,12 +36,13 @@
 #include "BoundaryFaces.h"
 #include "DataAnalysisInput.h"
 #include "Grid3DCU.h"
+#include "OutputBackend.h"
 #include "OutputTagConfig.h"
 #include "ProbePlan.h"
 #include "ProbesInput.h"
+#include "RestartReader.h"
 #include "SolverConfig.h"
 #include "VCtopology3D.h"
-#include "aligned_vector.h"
 #include <array>
 #include <memory>
 #include <string>
@@ -93,7 +94,6 @@ private:
   /** Reads the on/off option key into value, which holds its default: 0 or
    *  1 (read<bool> takes any other word for true). */
   void readSwitch(const ConfigFile& config, const char* key, bool& value) const;
-  std::array<int, 3> largestRankCells() const;
   /** Reads and checks the data-analysis options (after ns, qom, the cells
    *  and XLEN, YLEN, ZLEN). */
   void readDataAnalysisInput(const ConfigFile& config);
@@ -132,19 +132,6 @@ public:
   /*! read input file */
   void ReadInput(string inputfile);
   void ReadInput(const ConfigFile& config);
-  void read_field_restart(const VCtopology3D* vct, const Grid* grid,
-                          arr3_double Bxn, arr3_double Byn, arr3_double Bzn,
-                          arr3_double Ex, arr3_double Ey, arr3_double Ez,
-                          arr4_double* rhons_, int ns) const;
-
-  void read_particles_restart(const VCtopology3D* vct, int species_number,
-                              vector_double& u, vector_double& v,
-                              vector_double& w, vector_double& q,
-                              vector_double& x, vector_double& y,
-                              vector_double& z,
-                              vector_cudaPclType_ID& id) const;
-
-  void init_derived_parameters();
   /*! Print physical parameters */
   void Print();
   /*! save settings in SaveDirName/SimulationData.txt, after header (the
@@ -360,12 +347,10 @@ public:
   int getCurrentFromAmpere() const { return currentFromAmpere; }
   int getSpatiallyVaryingThermal() const { return spatiallyVaryingThermal; }
   // bool getVerbose()const{ return (verbose); }
-  int getRestart_status() const { return (restart_status); }
+  int getRestart_status() const { return restart_ != nullptr; }
+  RestartReader* restartReader() const { return restart_.get(); }
   string getSaveDirName() const { return (SaveDirName); }
   string getRestartDirName() const { return (RestartDirName); }
-  string getRestartReadDirName() const { return (RestartReadDirName); }
-  /** Slot the restart reads ("A" or "B"); "" for a fresh run. */
-  string getRestartReadSlot() const { return (RestartReadSlot); }
   /** On rank 0: slots passed over during the selection and why, or "". */
   string getRestartSelectionReport() const { return (RestartSelectionReport); }
   string getinputfile() const { return (inputfile); }
@@ -385,20 +370,25 @@ public:
   double pushReach() const { return c * dt; }
   string getSimName() const { return (SimName); }
   /** FieldWriteMethod: the field output backend. */
-  string getFieldWriteMethod() const { return fieldWriteMethod; }
-  string getFieldOutputTag() const { return FieldOutputTag; }
-  string getMomentsOutputTag() const { return MomentsOutputTag; }
+  // Only an active writer may prepare (or truncate) output files.
+  FieldBackend getFieldBackend() const { return fieldBackend_; }
   const OutputTagConfig& getOutputConfig() const { return outputConfig_; }
-  string getPclOutputTag() const { return ParticlesOutputTag; }
+  const OutputTagConfig& getCheckpointConfig() const {
+    return checkpointConfig_;
+  }
+  /** Every rank uses this chunk size even when its last block is smaller. */
+  std::array<int, 3> largestRankCells() const;
   /** The arrays that ParticlesOutputTag names. */
   const ParticleOutputArrays& getParticlesOutputArrays() const {
     return ParticlesOutputArrays;
   }
-  /** ParticlesWriteMethod, RestartWriteMethod: the backend of the particle
-   *  output and of the checkpoints, adios2 or shdf5, "" for the first of
-   *  them in the build (IOManager). */
-  string getParticlesWriteMethod() const { return ParticlesWriteMethod; }
-  string getRestartWriteMethod() const { return RestartWriteMethod; }
+  /** A null request selects the first backend available in this build. */
+  const FileBackendInfo* getParticlesWriteMethod() const {
+    return particlesMethod_;
+  }
+  const FileBackendInfo* getRestartWriteMethod() const {
+    return restartMethod_;
+  }
   /** AsyncOutput: the particle outputs, the checkpoints and the serial-HDF5
    *  field outputs are written on writer threads while the run goes on
    *  (AsyncOutput.h). */
@@ -456,7 +446,9 @@ public:
   }
   string getdivBCorrection() const { return (divBCorrection); }
   int getdivBCorrectionCycle() const { return (divBCorrectionCycle); }
-  int getLast_cycle() const { return (last_cycle); }
+  int getLast_cycle() const {
+    return restart_ ? restart_->checkpoint.cycle : -1;
+  }
   double getVinj() const { return (Vinj); }
   double getCGtol() const { return (CGtol); }
   double getGMREStol() const { return solver_.maxwell.tolerance; }
@@ -476,9 +468,17 @@ public:
     return solver_.poissonChebRescaleEigMax;
   }
   double getPoissonChebEigRatio() const { return solver_.poissonChebEigRatio; }
-  int getFieldOutputCycle() const { return (FieldOutputCycle); }
+  bool fieldOutputRequested() const {
+    return fieldBackend_ != FieldBackend::NONE;
+  }
+  bool fieldOutputDue(int cycle, int firstCycle) const {
+    return fieldOutputRequested() &&
+           (cycle == firstCycle || cycle % FieldOutputCycle == 0);
+  }
+  bool heatFluxRequested() const {
+    return fieldOutputRequested() && outputConfig_.needsAnyHeatFlux();
+  }
   int getParticlesOutputCycle() const { return (ParticlesOutputCycle); }
-  int getTestParticlesOutputCycle() const { return (TestParticlesOutputCycle); }
   int getRestartOutputCycle() const { return (RestartOutputCycle); }
   int getDiagnosticsOutputCycle() const { return (DiagnosticsOutputCycle); }
   int getPlanetDiagnosticsCycle() const { return (PlanetDiagnosticsCycle); }
@@ -492,14 +492,21 @@ public:
     return (ParticleMergingThreshold);
   }
   bool getCallFinalize() const { return (CallFinalize); }
-  bool particle_output_is_off() const;
   /** Whether the particles are written: an output cycle and an array. */
-  bool particle_output_requested() const;
+  bool particle_output_requested() const {
+    return ParticlesOutputCycle > 0 && ParticlesOutputArrays.any();
+  }
+  bool restartOutputRequested() const { return RestartOutputCycle > 0; }
   /** Whether the conserved-quantity diagnostics run at a cycle
    *  (DiagnosticsOutputCycle). */
   bool diagnostics_due(int cycle) const;
-  bool testparticle_output_is_off() const;
-  bool field_output_is_off() const;
+  bool testParticleOutputRequested() const {
+    return nstestpart > 0 && TestParticlesOutputCycle > 0;
+  }
+  bool testParticleOutputDue(int cycle) const {
+    return testParticleOutputRequested() &&
+           cycle % TestParticlesOutputCycle == 0;
+  }
 
   string getParaviewScriptPath() const { return ParaviewScriptPath; }
 
@@ -652,7 +659,7 @@ private:
   string Case;
   iPic3D::CaseType caseType_ = iPic3D::CaseType::Default;
   /*! Field output backend */
-  string fieldWriteMethod;
+  FieldBackend fieldBackend_ = FieldBackend::NONE;
   /*! Simulation name */
   string SimName;
   /*! Poisson correction flag */
@@ -678,18 +685,11 @@ private:
   string SaveDirName;
   /*! RestartDirName */
   string RestartDirName;
-  /*! directory containing the rank-local files selected for restart input */
-  string RestartReadDirName;
+  std::unique_ptr<RestartReader> restart_;
   /*! restart slot requested on the command line ("A", "B"; "" = latest) */
   string RestartSlotRequest;
-  /*! restart slot actually read ("A" or "B"; "" for a fresh run) */
-  string RestartReadSlot;
   /*! rank 0: why slots were passed over while selecting the restart */
   string RestartSelectionReport;
-  /*! restart_status 0 --> no restart; 1 --> restart */
-  int restart_status;
-  /*! last cycle */
-  int last_cycle;
 
   // The boundary codes of the faces, in Face order (BoundaryFaces.h): field
   // (BCfields), particle (BCparticles) and electrostatic potential (unused,
@@ -770,14 +770,11 @@ private:
 
   /*! Output for field */
   int FieldOutputCycle;
-  string FieldOutputTag;
-  string MomentsOutputTag;
-  OutputTagConfig outputConfig_;
+  OutputTagConfig outputConfig_, checkpointConfig_;
   /*! Output for particles */
   int ParticlesOutputCycle;
-  string ParticlesOutputTag;
   ParticleOutputArrays ParticlesOutputArrays;
-  string ParticlesWriteMethod;
+  const FileBackendInfo* particlesMethod_ = nullptr;
   std::vector<int> ParticlesOutputSpecies;
   /*! ParticlesOutputMaxPerCell, per species */
   std::vector<int> ParticlesOutputMaxPerCell;
@@ -791,7 +788,7 @@ private:
   /*! restart cycle */
   int RestartOutputCycle;
   /*! Checkpoint backend */
-  string RestartWriteMethod;
+  const FileBackendInfo* restartMethod_ = nullptr;
   /*! Deferred writing of the outputs (AsyncOutput) */
   bool asyncOutput = true;
   /*! Output for diagnostics */

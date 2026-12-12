@@ -53,7 +53,7 @@ int comparable(int value) { return value < 0 ? -1 : value; }
 
 /** An integer dataset and the values it must hold. */
 struct ExpectedInts {
-  const char* name;
+  std::string name;
   std::vector<int> values;
 };
 
@@ -73,10 +73,12 @@ std::optional<bool> holdsInts(const std::string& path,
     std::size_t bytes = 0;
     std::vector<int> stored(n);
     // the rank first: the size of a dataset of another rank would overrun
-    if (H5LTget_dataset_ndims(file.id, dataset.name, &rank) < 0 || rank != 1 ||
-        H5LTget_dataset_info(file.id, dataset.name, &size, &type, &bytes) < 0 ||
+    if (H5LTget_dataset_ndims(file.id, dataset.name.c_str(), &rank) < 0 ||
+        rank != 1 ||
+        H5LTget_dataset_info(file.id, dataset.name.c_str(), &size, &type,
+                             &bytes) < 0 ||
         size != n || type != H5T_INTEGER ||
-        H5LTread_dataset_int(file.id, dataset.name, stored.data()) < 0)
+        H5LTread_dataset_int(file.id, dataset.name.c_str(), stored.data()) < 0)
       return false;
     for (hsize_t k = 0; k < n; k++)
       if (comparable(stored[k]) != comparable(dataset.values[k]))
@@ -119,16 +121,15 @@ rankOutputFiles(const std::string& folder) {
 
 std::optional<bool> writtenAt(const std::string& path,
                               const RankTopology& topology) {
-  const std::array<int, 6>& n = topology.neighbours;
-  return holdsInts(
-      path, {{"/topology/cartesian_coord",
-              {topology.coordinates.begin(), topology.coordinates.end()}},
-             {"/topology/Xleft_neighbor", {n[0]}},
-             {"/topology/Xright_neighbor", {n[1]}},
-             {"/topology/Yleft_neighbor", {n[2]}},
-             {"/topology/Yright_neighbor", {n[3]}},
-             {"/topology/Zleft_neighbor", {n[4]}},
-             {"/topology/Zright_neighbor", {n[5]}}});
+  std::vector<ExpectedInts> expected;
+  expected.reserve(1 + topology.neighbours.size());
+  expected.push_back(
+      {RankTopology::hdf5Path(RankTopology::coordinatesName),
+       {topology.coordinates.begin(), topology.coordinates.end()}});
+  topology.forEachNeighbour([&](const char* name, int value) {
+    expected.push_back({RankTopology::hdf5Path(name), {value}});
+  });
+  return holdsInts(path, expected);
 }
 
 std::optional<bool> sameDecomposition(const std::string& path, int xlen,

@@ -112,10 +112,8 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
       //
       tempXN(nxn, nyn, nzn), tempYN(nxn, nyn, nzn), tempZN(nxn, nyn, nzn),
       //
-      // external and total magnetic field
-      //
-      Bx_ext(nxn, nyn, nzn), By_ext(nxn, nyn, nzn), Bz_ext(nxn, nyn, nzn),
-      Bx_tot(nxn, nyn, nzn), By_tot(nxn, nyn, nzn), Bz_tot(nxn, nyn, nzn) {
+      // external magnetic field
+      Bx_ext(nxn, nyn, nzn), By_ext(nxn, nyn, nzn), Bz_ext(nxn, nyn, nzn) {
   auto checkedKrylovLength = [&](const char* name, int components, int nx,
                                  int ny, int nz) {
     const int extents[3] = {nx - 2, ny - 2, nz - 2};
@@ -141,9 +139,6 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
   Bx_ext.setall(0.);
   By_ext.setall(0.);
   Bz_ext.setall(0.);
-  Bx_tot.setall(0.);
-  By_tot.setall(0.);
-  Bz_tot.setall(0.);
   //
   PoissonCorrection = false;
   if (col->getPoissonCorrection() == "yes") {
@@ -277,54 +272,6 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
   MPI_Type_indexed(4, blocklengthN, displacementsN, MPI_DOUBLE, &cornertypeN);
   MPI_Type_commit(&cornertypeN);
 
-  if (col->getFieldWriteMethod() == "pvtk" ||
-      col->getFieldWriteMethod() == "nbcvtk") {
-    // test Endian
-    int TestEndian = 1;
-    lEndFlag = *(char*)&TestEndian;
-
-    // create process file view
-    int size[3], subsize[3], start[3];
-
-    // 3D subarray - reverse X, Z
-    //  Each process writes its interior nodes; upper-boundary processes
-    //  also write the last physical boundary node (+1 in that direction).
-    subsize[0] = (nzc - 2) + (vct->isZupper() ? 1 : 0);
-    subsize[1] = (nyc - 2) + (vct->isYupper() ? 1 : 0);
-    subsize[2] = (nxc - 2) + (vct->isXupper() ? 1 : 0);
-    // Global node count = global cell count + 1
-    size[0] = col->getNzc() + 1;
-    size[1] = col->getNyc() + 1;
-    size[2] = col->getNxc() + 1;
-    // Start offset: the first global cell of the rank
-    start[0] = grid->getCellOffsetZ();
-    start[1] = grid->getCellOffsetY();
-    start[2] = grid->getCellOffsetX();
-
-    MPI_Type_contiguous(3, MPI_FLOAT, &xyzcomp);
-    MPI_Type_commit(&xyzcomp);
-
-    MPI_Type_create_subarray(3, size, subsize, start, MPI_ORDER_C, xyzcomp,
-                             &procviewXYZ);
-    MPI_Type_commit(&procviewXYZ);
-
-    MPI_Type_create_subarray(3, size, subsize, start, MPI_ORDER_C, MPI_FLOAT,
-                             &procview);
-    MPI_Type_commit(&procview);
-
-    subsize[0] = nxc - 2;
-    subsize[1] = nyc - 2;
-    subsize[2] = nzc - 2;
-    size[0] = nxc;
-    size[1] = nyc;
-    size[2] = nzc;
-    start[0] = 1;
-    start[1] = 1;
-    start[2] = 1;
-    MPI_Type_create_subarray(3, size, subsize, start, MPI_ORDER_C, MPI_FLOAT,
-                             &ghosttype);
-    MPI_Type_commit(&ghosttype);
-  }
 }
 void EMfields3D::freeDataType() {
   MPI_Type_free(&yzFacetypeC);
@@ -348,14 +295,6 @@ void EMfields3D::freeDataType() {
   MPI_Type_free(&yEdgetypeN2);
   MPI_Type_free(&zEdgetypeN2);
   MPI_Type_free(&cornertypeN);
-
-  if (_col.getFieldWriteMethod() == "pvtk" ||
-      _col.getFieldWriteMethod() == "nbcvtk") {
-    MPI_Type_free(&procview);
-    MPI_Type_free(&xyzcomp);
-    MPI_Type_free(&procviewXYZ);
-    MPI_Type_free(&ghosttype);
-  }
 
   gpuSolverFree();
 }
@@ -754,7 +693,8 @@ void EMfields3D::init() {
     grid->interpN2C(Byc, Byn);
     grid->interpN2C(Bzc, Bzn);
   } else { // READING FROM RESTART
-    col->read_field_restart(vct, grid, Bxn, Byn, Bzn, Ex, Ey, Ez, &rhons, ns);
+    col->restartReader()->readFields(vct, grid, Bxn, Byn, Bzn, Ex, Ey, Ez,
+                                     &rhons);
 
     // communicate species densities to ghost nodes
     for (int is = 0; is < ns; is++) {

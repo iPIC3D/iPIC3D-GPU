@@ -275,7 +275,7 @@ public:
     return arr3_double(rhons.fetch_arr4()[is], nxn, nyn, nzn);
   }
 
-  // B_ext accessors (used by the unit tests only)
+  // Imposed magnetic field. Output adds it to the evolved field while packing.
   double getBx_ext(int X, int Y, int Z) const { return Bx_ext.get(X, Y, Z); }
   double getBy_ext(int X, int Y, int Z) const { return By_ext.get(X, Y, Z); }
   double getBz_ext(int X, int Y, int Z) const { return Bz_ext.get(X, Y, Z); }
@@ -283,30 +283,6 @@ public:
   arr3_double getBx_ext() { return Bx_ext; }
   arr3_double getBy_ext() { return By_ext; }
   arr3_double getBz_ext() { return Bz_ext; }
-
-  // B_tot = B + B_ext
-  arr3_double getBxTot() {
-    addscale(1.0, Bxn, Bx_ext, Bx_tot, nxn, nyn, nzn);
-    return Bx_tot;
-  }
-  arr3_double getByTot() {
-    addscale(1.0, Byn, By_ext, By_tot, nxn, nyn, nzn);
-    return By_tot;
-  }
-  arr3_double getBzTot() {
-    addscale(1.0, Bzn, Bz_ext, Bz_tot, nxn, nyn, nzn);
-    return Bz_tot;
-  }
-  double getBxTot(int X, int Y, int Z) const {
-    return Bxn.get(X, Y, Z) + Bx_ext.get(X, Y, Z);
-    ;
-  }
-  double getByTot(int X, int Y, int Z) const {
-    return Byn.get(X, Y, Z) + By_ext.get(X, Y, Z);
-  }
-  double getBzTot(int X, int Y, int Z) const {
-    return Bzn.get(X, Y, Z) + Bz_ext.get(X, Y, Z);
-  }
 
   arr4_double getpXXsn() { return pXXsn; }
   double getpXXsn(int X, int Y, int Z, int is) const {
@@ -342,14 +318,6 @@ public:
    *  writes it (the accessors below are for that case only). */
   void allocateHeatFlux();
   arr4_double getHeatFlux() { return *heatFlux; }
-  arr3_double getHeatFluxComponent(int is, int component) {
-    return arr3_double(
-        heatFlux->fetch_arr4()[HeatFlux::componentIndex(is, component)], nxn,
-        nyn, nzn);
-  }
-  double getHeatFlux(int X, int Y, int Z, int is, int component) const {
-    return heatFlux->get(HeatFlux::componentIndex(is, component), X, Y, Z);
-  }
   double* getHeatFluxSpeciesPtr(int is) {
     return heatFlux->fetch_arr() +
            HeatFlux::componentIndex(is, 0) * nxn * nyn * nzn;
@@ -359,17 +327,8 @@ public:
   arr3_double getpXXsn(int is) {
     return arr3_double(pXXsn.fetch_arr4()[is], nxn, nyn, nzn);
   }
-  arr3_double getpXYsn(int is) {
-    return arr3_double(pXYsn.fetch_arr4()[is], nxn, nyn, nzn);
-  }
-  arr3_double getpXZsn(int is) {
-    return arr3_double(pXZsn.fetch_arr4()[is], nxn, nyn, nzn);
-  }
   arr3_double getpYYsn(int is) {
     return arr3_double(pYYsn.fetch_arr4()[is], nxn, nyn, nzn);
-  }
-  arr3_double getpYZsn(int is) {
-    return arr3_double(pYZsn.fetch_arr4()[is], nxn, nyn, nzn);
   }
   arr3_double getpZZsn(int is) {
     return arr3_double(pZZsn.fetch_arr4()[is], nxn, nyn, nzn);
@@ -465,13 +424,7 @@ public:
     return isCenterFlag ? cornertypeC : cornertypeN;
   }
 
-  MPI_Datatype getProcview() { return procview; }
-  MPI_Datatype getXYZeType() { return xyzcomp; }
-  MPI_Datatype getProcviewXYZ() { return procviewXYZ; }
-  MPI_Datatype getGhostType() { return ghosttype; } // not used
-
   void freeDataType();
-  bool isLittleEndian() { return lEndFlag; };
 
   // ---- GPU Solver: lifecycle ----
   /** Allocate all GPU-resident field arrays (called once after construction).
@@ -1134,10 +1087,6 @@ private:
   pinned_array3_double By_ext;
   pinned_array3_double Bz_ext;
 
-  array3_double Bx_tot;
-  array3_double By_tot;
-  array3_double Bz_tot;
-
   // pressure tensor components, defined on nodes
   pinned_array4_double pXXsn;
   pinned_array4_double pXYsn;
@@ -1198,10 +1147,6 @@ private:
   MPI_Datatype yEdgetypeN2;
   MPI_Datatype zEdgetypeN2;
   MPI_Datatype cornertypeN;
-
-  // for VTK output
-  MPI_Datatype procviewXYZ, xyzcomp, procview, ghosttype;
-  bool lEndFlag;
 
   // =========================================================================
   //  Device field arrays of the field solver

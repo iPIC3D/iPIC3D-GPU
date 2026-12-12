@@ -2,19 +2,19 @@
 
 #include "ADIOS2IO.hpp"
 #include "BuildInfo.h"
+#include "CheckpointOutput.h"
 #include "Collective.h"
 #include "EMfields3D.h"
 #include "Grid3DCU.h"
-#include "OutflowCurrent.h"
+#include "OutputBackend.h"
 #include "OutputTagConfig.h"
-#include "ParticleSoAHost.h"
 #include "RestartSlotManager.h"
 #include "VCtopology3D.h"
+#include "restartOutputFiles.h"
 
 #include "adios2.h"
 
-#include <algorithm>
-#include <chrono>
+#include <stdexcept>
 #include <type_traits>
 
 namespace ADIOS2IO {
@@ -24,191 +24,153 @@ using namespace std;
 namespace {
 
 /** Build identity (BuildInfo.h) as attributes of every file written by io. */
-void defineBuildAttributes(adios2::IO& io) {
+adios2::IO createOutput(adios2::ADIOS& adios, const string& name) {
+  auto io = adios.DeclareIO(name);
+  io.SetEngine(kAdiosEngine);
   io.DefineAttribute<string>("ipic3d_version", iPic3D::build::version());
   io.DefineAttribute<string>("ipic3d_build", iPic3D::build::signature());
+  return io;
 }
 
-/** The writers of the tokens of a tag, each token once, split as Collective
- *  splits ParticlesOutputTag (splitTags); a token without a writer throws
- *  (what: the output of the tag). */
-vector<optionFuncType>
-tagOptions(const string& tag,
-           const unordered_map<string, optionFuncType>& writers,
-           const char* what) {
-  vector<optionFuncType> options;
-  const vector<string> tokens = splitTags(tag);
-  for (auto token = tokens.begin(); token != tokens.end(); ++token) {
-    if (find(tokens.begin(), token, *token) != token)
-      continue; // given twice
-    const auto writer = writers.find(*token);
-    if (writer == writers.end())
-      throw runtime_error(string(what) +
-                          " output tag is not supported: " + *token);
-    options.push_back(writer->second);
+// Every BP5 object here belongs to one rank. A variable spans its whole
+// array, so its shape determines both the origin and count. The particle
+// stream reuses its definitions across steps, including zero-length samples.
+template <class T>
+adios2::Variable<T> variableFor(adios2::IO& io, const string& name,
+                                const adios2::Dims& shape = {}) {
+  auto var = io.InquireVariable<T>(name);
+  if (!var) {
+    var = shape.empty()
+              ? io.DefineVariable<T>(name)
+              : io.DefineVariable<T>(name, shape, adios2::Dims(shape.size(), 0),
+                                     shape);
+    if (!var)
+      throw std::runtime_error("Failed to define variable: " + name);
+  } else if (!shape.empty() && var.Shape() != shape) {
+    var.SetShape(shape);
+    var.SetSelection({adios2::Dims(shape.size(), 0), shape});
   }
-  return options;
+  return var;
+}
+
+void beginStep(adios2::IO& io, adios2::Engine& engine, int cycle) {
+  engine.BeginStep();
+  auto label = variableFor<int>(io, RestartCheckpoint::adiosCycleName);
+  engine.Put(label, cycle, adios2::Mode::Sync);
+}
+
+void putTopology(adios2::IO& io, adios2::Engine& engine,
+                 const VCtopology3D& vct) {
+  const auto topology = RankTopology::from(vct);
+  auto coord = variableFor<int>(io, RankTopology::coordinatesName, {3});
+  engine.Put<int>(coord, topology.coordinates.data(), adios2::Mode::Sync);
+  auto scalar = [&](const char* name, int value) {
+    auto variable = variableFor<int>(io, name);
+    engine.Put<int>(variable, value, adios2::Mode::Sync);
+  };
+  scalar(RankTopology::rankName, vct.getCartesian_rank());
+  topology.forEachNeighbour(scalar);
+}
+
+// RestartReader reads these variables of a checkpoint as cudaCommonType
+static_assert(std::is_same_v<cudaPclType_X, cudaCommonType> &&
+                  std::is_same_v<cudaPclType_Y, cudaCommonType> &&
+                  std::is_same_v<cudaPclType_Z, cudaCommonType> &&
+                  std::is_same_v<cudaPclType_U, cudaCommonType> &&
+                  std::is_same_v<cudaPclType_V, cudaCommonType> &&
+                  std::is_same_v<cudaPclType_W, cudaCommonType> &&
+                  std::is_same_v<cudaPclType_Q, cudaCommonType>,
+              "the particle variables have the type the restart reads");
+
+void putParticles(adios2::IO& io, adios2::Engine& engine,
+                  const ParticleOutputArrays& arrays,
+                  const std::vector<int>& species,
+                  const std::vector<ParticleView>& views) {
+  for (const int s : species) {
+    const auto& p = views[s];
+    const adios2::Dims n = {p.nop};
+    const auto names = ParticleDatasets::adios(s);
+    arrays.forEach(
+        p, p.hasID, [&](const char*, const char* name, const auto* data) {
+          using T = std::remove_cv_t<std::remove_pointer_t<decltype(data)>>;
+          auto var = variableFor<T>(io, names.path(name), n);
+          engine.Put(var, nonNull(data, p.nop), adios2::Mode::Deferred);
+        });
+  }
 }
 
 } // namespace
 
-void ADIOS2Manager::initOutputFiles(string fieldTag, string particleTag,
-                                    Collective* col_in, VCtopology3D* vct_in,
-                                    Grid3DCU* grid_in, EMfields3D* EMf_in,
-                                    ParticleSoAHost** outputPart_in, int ns_in,
-                                    ParticleSoAHost** testpart_in,
-                                    int nstestpart_in) {
-
-  if (open) {
-    closeOutputFiles();
-  }
-
-  fieldOptions.clear();
-  particleOptions.clear();
-  restartOptions.clear();
-
-  this->cartisianRank = vct_in->getCartesian_rank();
-  this->saveDirName = col_in->getSaveDirName();
-  this->restartDirName = col_in->getRestartDirName();
-  if (col_in->getRestartOutputCycle()) {
-    // ID: of the species with IDs (_particleID)
-    this->restartTag = "proc_topology+E+B+rhos+Js+pressure+position+velocity+"
-                       "q+ID+particle_cell_metadata"s;
-  } else {
-    this->restartTag = ""s;
-  }
-
-  this->fieldTag = fieldTag;
-  this->particleTag = particleTag;
-
-  this->col = col_in;
-  this->vct = vct_in;
-  this->grid = grid_in;
-  this->EMf = EMf_in;
-
-  this->part = outputPart_in;
-  this->ns = ns_in;
-  this->testpart = testpart_in;
-  this->nstestpart = nstestpart_in;
-
-  // ADIOS2
-  // a serial instance: its engines write one file per rank and make no MPI
-  // call, so the writer threads may use them (AsyncOutput.h)
-  this->adios = adios2::ADIOS();
-
-  // open files
-  if (!fieldTag.empty()) {
-    throw runtime_error("Field output is not supported yet");
-    this->ioField = adios.DeclareIO("FieldOutput");
-    this->ioField.SetEngine("BP5");
-    auto filePath = saveDirName + "/field_" + to_string(cartisianRank) + ".bp";
-    engineField = ioField.Open(filePath, adios2::Mode::Write);
-  }
-
-  if (!particleTag.empty()) {
-    this->ioParticle = adios.DeclareIO("ParticleOutput");
-    this->ioParticle.SetEngine("BP5");
-    defineBuildAttributes(ioParticle);
-    auto filePath =
-        saveDirName + "/particle_" + to_string(cartisianRank) + ".bp";
-    engineParticle = ioParticle.Open(filePath, col->getRestart_status() == 0
-                                                   ? adios2::Mode::Write
-                                                   : adios2::Mode::Append);
-    particleOptions = tagOptions(particleTag, outputTagOptions, "Particle");
-  }
-
-  restartOptions = tagOptions(restartTag, outputTagOptions, "Restart");
-
-  open = true;
-}
-
-void ADIOS2Manager::appendFieldOutput(int cycle) {
-  throw runtime_error("Field output is not supported yet");
+void ADIOS2Manager::initOutputFiles(bool writeParticles, Collective* col_in,
+                                    VCtopology3D* vct_in, Grid3DCU* grid_in,
+                                    EMfields3D* EMf_in) {
+  col = col_in;
+  vct = vct_in;
+  grid = grid_in;
+  EMf = EMf_in;
+  if (!writeParticles)
+    return;
+  ioParticle = createOutput(adios, "ParticleOutput");
+  const auto path = col->getSaveDirName() + "/particle_" +
+                    to_string(vct->getCartesian_rank()) + ".bp";
+  engineParticle = ioParticle.Open(path, col->getRestart_status() == 0
+                                             ? adios2::Mode::Write
+                                             : adios2::Mode::Append);
+  particleOpen = true;
 }
 
 void ADIOS2Manager::appendParticleOutput(
     int cycle, const std::vector<ParticleView>& views) {
-  if (particleOptions.empty())
-    return;
-
-  engineParticle.BeginStep();
-
-  auto cycleVar = _variableHelper<int>(ioParticle, "cycle");
-  engineParticle.Put<int>(cycleVar, cycle);
-
-  // auto timeVar = _variableHelper<int>(ioParticle, "IOTimeMS");
-  // auto start = chrono::high_resolution_clock::now();
-
-  for (const auto& option : particleOptions) {
-    option(ioParticle, engineParticle, col->getParticlesOutputSpecies(), views);
-  }
-
-  // engineParticle.PerformPuts(); // do the heavy job here
-
-  // auto stop = chrono::high_resolution_clock::now();
-  // auto duration = chrono::duration_cast<chrono::milliseconds>(stop - start);
-  // engineParticle.Put<int>(timeVar, duration.count());
-
+  beginStep(ioParticle, engineParticle, cycle);
+  putParticles(ioParticle, engineParticle, col->getParticlesOutputArrays(),
+               col->getParticlesOutputSpecies(), views);
   engineParticle.EndStep();
 }
 
-void ADIOS2Manager::writeRestartOutput(
-    int cycle, const string& restartDir, double planetCarriedCharge,
-    const SheathCheckpoint& sheath, const std::vector<double>& outflowCurrent) {
-  if (restartOptions.empty())
-    return;
+void ADIOS2Manager::writeRestartOutput(const string& filePath,
+                                       const CheckpointOutput& data) {
+  const string ioName = "RestartOutput";
+  auto ioRestart = createOutput(adios, ioName);
 
-  const string ioName = "RestartOutput_" + to_string(cartisianRank) + "_" +
-                        to_string(restartWriteCount++);
-  adios2::IO ioRestart = adios.DeclareIO(ioName);
-  ioRestart.SetEngine("BP5");
-  defineBuildAttributes(ioRestart);
-
-  const string filePath =
-      restartDir + "/restart_" + to_string(cartisianRank) + ".bp";
   adios2::Engine engineRestart = ioRestart.Open(filePath, adios2::Mode::Write);
-  engineRestart.BeginStep();
+  beginStep(ioRestart, engineRestart, data.cycle);
+  putTopology(ioRestart, engineRestart, *vct);
+  const auto extent = fieldOutput::activeNodes(*grid);
+  const adios2::Dims shape(extent.begin(), extent.end());
+  const int ns = col->getNs();
+  packed_.forEach(
+      col->getCheckpointConfig(), *EMf, ns, extent,
+      [&](OutputVariable var, int axis, const double* component) {
+        auto field = variableFor<double>(ioRestart, var.adiosName(axis), shape);
+        // Consume this component before the next one reuses the buffer.
+        engineRestart.Put(field, component, adios2::Mode::Sync);
+      },
+      fieldOutput::checkpointValues);
 
-  auto cycleVar = _variableHelper<int>(ioRestart, "cycle");
-  engineRestart.Put<int>(cycleVar, cycle);
-  // every particle of every species
-  const std::vector<ParticleView> views = viewsOf(part, ns);
-  for (const auto& option : restartOptions) {
-    option(ioRestart, engineRestart, col->getAllSpecies(), views);
-  }
+  putParticles(ioRestart, engineRestart, ParticleOutputArrays::all(),
+               col->getAllSpecies(), data.particles);
   engineRestart.Put<double>(
-      _variableHelper<double>(ioRestart, RestartCheckpoint::planetChargeName),
-      planetCarriedCharge);
-  const auto putArray = [&](const char* name, const auto& array) {
-    if (array.empty())
-      return;
-    using T = typename std::decay_t<decltype(array)>::value_type;
-    const size_t n = array.size();
-    auto variable = _variableHelper<T>(ioRestart, name, {n}, {0}, {n});
-    engineRestart.Put(variable, array.data(), adios2::Mode::Sync);
-  };
-  putArray(kSheathLayoutName, sheath.layout);
-  putArray(kSheathStateName, sheath.state);
-  putArray(kOutflowCurrentName, outflowCurrent);
+      variableFor<double>(ioRestart, RestartCheckpoint::planetChargeName),
+      data.planetCharge);
+  // All array storage belongs to the checkpoint until EndStep returns.
+  data.forEachArray(
+      FileBackend::ADIOS2, [&](const string& name, const auto& array) {
+        using T = typename std::decay_t<decltype(array)>::value_type;
+        const size_t n = array.size();
+        auto variable = variableFor<T>(ioRestart, name, {n});
+        engineRestart.Put(variable, array.data(), adios2::Mode::Deferred);
+      });
 
   engineRestart.EndStep();
   engineRestart.Close();
+  adios.RemoveIO(ioName);
 }
 
 void ADIOS2Manager::closeOutputFiles() {
-
-  if (!open)
-    return;
-
-  if (!fieldTag.empty()) {
-    engineField.Close();
-  }
-
-  if (!particleTag.empty()) {
+  if (particleOpen) {
     engineParticle.Close();
+    particleOpen = false;
   }
-
-  open = false;
 }
 
 } // end namespace ADIOS2IO

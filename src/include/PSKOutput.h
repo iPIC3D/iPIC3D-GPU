@@ -33,7 +33,6 @@ developers: D. Burgess, June/July 2006
 #include <limits>
 #include <list>
 #include <memory>
-#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -41,15 +40,17 @@ developers: D. Burgess, June/July 2006
 
 #include "Collective.h"
 #include "Field.h"
+#include "FieldOutput.h"
 #include "MPIdata.h"
 #include "OutputTagConfig.h"
 #include "PSKException.h"
 #include "ParticleSample.h"
 #include "ParticleSoAHost.h"
-#include "RestartParticleCellMetadata.h"
+#include "RestartSlotManager.h"
 #include "VCtopology3D.h"
 #include "errors.h"
 #include "ipicdefs.h"
+#include "restartOutputFiles.h"
 
 using std::cout;
 using std::endl;
@@ -206,10 +207,10 @@ public:
     output_adaptor.write(objname, value);
   }
   /** A one-dimensional array as the dataset objname of the open file. */
-  template <class T>
-  void write(const std::string& objname, const std::vector<T>& values) {
+  template <class Array>
+  void write(const std::string& objname, const Array& values) {
     output_adaptor.write(objname, Dimens(static_cast<int>(values.size())),
-                         values);
+                         values.data());
   }
   // grid
   Grid* mygrid;
@@ -305,7 +306,7 @@ template <class Toa> class myOutputAgent : public PSK::OutputAgent<Toa> {
   VCtopology3D* _vct;
   Collective* _col;
   std::vector<Particles*> _part;
-  const RestartParticleCellMetadata* restartParticleCellMetadata_ = nullptr;
+  fieldOutput::PackedFields packed_;
 
 public:
   void set_simulation_pointers(Field* field, Grid* grid, VCtopology3D* vct,
@@ -317,11 +318,6 @@ public:
   }
 
   void set_simulation_pointers_part(Particles* part) { _part.push_back(part); }
-
-  void set_restart_particle_cell_metadata(
-      const RestartParticleCellMetadata* metadata) {
-    restartParticleCellMetadata_ = metadata;
-  }
 
   /** method to write on disk. Acceptable tags are:
 
@@ -343,10 +339,8 @@ public:
     B_energy -> magnetic field energy of this rank
     E_energy -> electric field energy of this rank
 
-    The solver requests collective, total_topology, proc_topology,
-    particle_cell_metadata, last_cycle and the restart tag
-    "Eall + Ball + rhos + Jsall + pressure"; the other tags are not requested
-    currently.
+    The solver uses these tags for metadata. Checkpoint fields share their
+    typed selection with ADIOS2.
 */
 
   void output(const string& tag, int cycle) {
@@ -355,7 +349,7 @@ public:
     auto has = [&](const char* name) { return hasTag(tags, name); };
     const int ns = _col->getNs();
     if (has("last_cycle"))
-      this->output_adaptor.write("/last_cycle", cycle);
+      this->output_adaptor.write(RestartCheckpoint::hdf5CycleName, cycle);
     if (has("collective")) {
 
       this->output_adaptor.write("/collective/Lx", _col->getLx());
@@ -462,65 +456,46 @@ public:
     }
 
     if (has("proc_topology")) {
-      const int coord[] = {_vct->getCoordinates(0), _vct->getCoordinates(1),
-                           _vct->getCoordinates(2)};
-      this->output_adaptor.write("/topology/cartesian_coord", PSK::Dimens(3),
-                                 coord);
-      this->output_adaptor.write("/topology/cartesian_rank",
-                                 _vct->getCartesian_rank());
-      this->output_adaptor.write("/topology/Xleft_neighbor",
-                                 _vct->getXleft_neighbor());
-      this->output_adaptor.write("/topology/Xright_neighbor",
-                                 _vct->getXright_neighbor());
-      this->output_adaptor.write("/topology/Yleft_neighbor",
-                                 _vct->getYleft_neighbor());
-      this->output_adaptor.write("/topology/Yright_neighbor",
-                                 _vct->getYright_neighbor());
-      this->output_adaptor.write("/topology/Zleft_neighbor",
-                                 _vct->getZleft_neighbor());
-      this->output_adaptor.write("/topology/Zright_neighbor",
-                                 _vct->getZright_neighbor());
-    }
-
-    if (has("particle_cell_metadata")) {
-      if (!restartParticleCellMetadata_ ||
-          !restartParticleCellMetadata_->valid) {
-        eprintf("Restart particle cell metadata was not prepared before HDF5 "
-                "restart write");
-        return;
-      }
-
-      const int activeCells = restartParticleCellMetadata_->activeCellCount();
+      const auto topology = RankTopology::from(*_vct);
       this->output_adaptor.write(
-          "/particles/active_cell_dims", PSK::Dimens(3),
-          restartParticleCellMetadata_->activeCellDims.data());
-
-      for (int i = 0; i < ns; ++i) {
-        const auto species = std::to_string(i);
-        const auto& speciesMetadata = restartParticleCellMetadata_->species[i];
-        this->output_adaptor.write(
-            "/particles/species_" + species + "/cell_offsets" + suffix,
-            PSK::Dimens(activeCells), speciesMetadata.cellOffsets.data());
-        this->output_adaptor.write(
-            "/particles/species_" + species + "/cell_counts" + suffix,
-            PSK::Dimens(activeCells), speciesMetadata.cellCounts.data());
-      }
+          RankTopology::hdf5Path(RankTopology::coordinatesName), PSK::Dimens(3),
+          topology.coordinates.data());
+      auto scalar = [&](const char* name, int value) {
+        this->output_adaptor.write(RankTopology::hdf5Path(name), value);
+      };
+      scalar(RankTopology::rankName, _vct->getCartesian_rank());
+      topology.forEachNeighbour(scalar);
     }
 
-    // Full vectors, densities and tensors share their writer with regular
-    // output. The checkpoint stores evolved B and unscaled species density.
+    // Translate direct component requests once. Normal field output and
+    // checkpoint writes already have a typed selection.
+    auto axes = [&](const char* all, const char* x, const char* y,
+                    const char* z) {
+      return has(all) ? 7u
+                      : unsigned(has(x)) | (unsigned(has(y)) << 1) |
+                            (unsigned(has(z)) << 2);
+    };
+    const fieldOutput::Packing packing{has("Ball"),
+                                       true,
+                                       axes("Ball", "Bx", "By", "Bz"),
+                                       axes("Eall", "Ex", "Ey", "Ez"),
+                                       axes("Jall", "Jx", "Jy", "Jz"),
+                                       axes("Jsall", "Jxs", "Jys", "Jzs")};
     OutputTagConfig cfg;
-    cfg.writeB = has("Ball") || has("Bx") || has("By") || has("Bz");
-    cfg.writeE = has("Eall") || has("Ex") || has("Ey") || has("Ez");
-    cfg.writeJTot = has("Jall") || has("Jx") || has("Jy") || has("Jz");
-    if (has("Jsall") || has("Jxs") || has("Jys") || has("Jzs"))
-      addAllSpecies(cfg.JSpecies, ns);
+    cfg.writeB = packing.magnetic;
+    cfg.writeE = packing.electric;
+    cfg.current.total = packing.current;
+    if (packing.speciesCurrent)
+      cfg.current.selectAll(ns);
     if (has("rhos"))
-      addAllSpecies(cfg.rhoSpecies, ns);
+      cfg.rho.selectAll(ns);
     if (has("pressure"))
-      addAllPressureSpecies(cfg, ns);
-    if (cfg.needsAnyField() || cfg.needsAnyMoments())
-      outputFieldsMoments(cfg, cycle, tags);
+      for (auto& component : cfg.pressure)
+        component.selectAll(ns);
+    if (cfg.current.total)
+      _field->sumOverSpeciesJ();
+    if (cfg.any())
+      outputFieldsMoments(cfg, cycle, packing);
 
     if (has("phi"))
       this->output_adaptor.write("/potentials/phi" + suffix,
@@ -559,146 +534,20 @@ public:
    * output(tag) also uses.
    */
   void outputFieldsMoments(const OutputTagConfig& cfg, int cycle,
-                           const std::vector<string>& legacyTags = {}) {
-    const auto suffix = "/cycle_" + std::to_string(cycle);
-    const int ns = _col->getNs();
-    // Exclude the two guard nodes. Adjacent ranks share a boundary node.
-    const PSK::Dimens dims(_grid->getNXN() - 2, _grid->getNYN() - 2,
-                           _grid->getNZN() - 2);
-    auto selected = [&](const char* all, const char* component) {
-      return legacyTags.empty() || hasTag(legacyTags, all) ||
-             hasTag(legacyTags, component);
-    };
-    const bool evolvedB = hasTag(legacyTags, "Ball");
+                           fieldOutput::Packing options = {}) {
+    const auto shape = fieldOutput::activeNodes(*_grid);
+    const PSK::Dimens dims(shape[0], shape[1], shape[2]);
+    packed_.forEach(
+        cfg, *_field, _col->getNs(), shape,
+        [&](OutputVariable var, int axis, const double* data) {
+          this->output_adaptor.write(var.serialPath(axis, cycle), dims, data);
+        },
+        options);
+  }
 
-    // --- B field ---
-    if (cfg.writeB) {
-      if (selected("Ball", "Bx"))
-        this->output_adaptor.write("/fields/Bx" + suffix, dims,
-                                   evolvedB ? _field->getBx()
-                                            : _field->getBxTot());
-      if (selected("Ball", "By"))
-        this->output_adaptor.write("/fields/By" + suffix, dims,
-                                   evolvedB ? _field->getBy()
-                                            : _field->getByTot());
-      if (selected("Ball", "Bz"))
-        this->output_adaptor.write("/fields/Bz" + suffix, dims,
-                                   evolvedB ? _field->getBz()
-                                            : _field->getBzTot());
-    }
-
-    // --- E field ---
-    if (cfg.writeE) {
-      if (selected("Eall", "Ex"))
-        this->output_adaptor.write("/fields/Ex" + suffix, dims,
-                                   _field->getEx());
-      if (selected("Eall", "Ey"))
-        this->output_adaptor.write("/fields/Ey" + suffix, dims,
-                                   _field->getEy());
-      if (selected("Eall", "Ez"))
-        this->output_adaptor.write("/fields/Ez" + suffix, dims,
-                                   _field->getEz());
-    }
-
-    // --- Per-species rho ---
-    for (int si : cfg.rhoSpecies) {
-      this->output_adaptor.write(
-          "/moments/species_" + std::to_string(si) + "/rho" + suffix, dims, si,
-          _field->getRHOns(), legacyTags.empty() ? kOutputDensityScale : 1.0);
-    }
-
-    // --- Total rho ---
-    if (cfg.writeRhoTot) {
-      this->output_adaptor.write("/moments/rho" + suffix, dims,
-                                 _field->getRHOn(), kOutputDensityScale);
-    }
-
-    // --- Per-species J ---
-    for (int si : cfg.JSpecies) {
-      string s = std::to_string(si);
-      if (selected("Jsall", "Jxs"))
-        this->output_adaptor.write("/moments/species_" + s + "/Jx" + suffix,
-                                   dims, si, _field->getJxs());
-      if (selected("Jsall", "Jys"))
-        this->output_adaptor.write("/moments/species_" + s + "/Jy" + suffix,
-                                   dims, si, _field->getJys());
-      if (selected("Jsall", "Jzs"))
-        this->output_adaptor.write("/moments/species_" + s + "/Jz" + suffix,
-                                   dims, si, _field->getJzs());
-    }
-
-    // --- Total J ---
-    if (cfg.writeJTot) {
-      // The configured output receives the total from the GPU. Direct tag
-      // requests can also be used with host-only species moments.
-      if (!legacyTags.empty())
-        _field->sumOverSpeciesJ();
-      if (selected("Jall", "Jx"))
-        this->output_adaptor.write("/moments/Jx" + suffix, dims,
-                                   _field->getJx());
-      if (selected("Jall", "Jy"))
-        this->output_adaptor.write("/moments/Jy" + suffix, dims,
-                                   _field->getJy());
-      if (selected("Jall", "Jz"))
-        this->output_adaptor.write("/moments/Jz" + suffix, dims,
-                                   _field->getJz());
-    }
-
-    // Pressure and heat flux use the same per-species field layout. The
-    // leading index selects a species or a species and heat-flux component.
-    std::unique_ptr<double[]> total;
-    // Finish the per-species writes before allocating the total. Both paths
-    // pack a physical field, and their field-sized buffers need not coexist.
-    for (bool totals : {false, true}) {
-      auto writeMoment = [&](const char* name, const std::set<int>& species,
-                             bool writeTotal, const_arr4_double field,
-                             auto index) {
-        if (!totals) {
-          for (int s : species)
-            this->output_adaptor.write("/moments/species_" + std::to_string(s) +
-                                           "/" + name + suffix,
-                                       dims, index(s), field);
-          return;
-        }
-        if (!writeTotal)
-          return;
-        if (!total)
-          total.reset(new double[dims.nels()]);
-        const int nx = dims[0], ny = dims[1], nz = dims[2];
-#pragma omp parallel for collapse(2) schedule(static)
-        for (int i = 0; i < nx; ++i)
-          for (int j = 0; j < ny; ++j) {
-            double* dst = total.get() + (size_t(i) * ny + j) * nz;
-            std::fill_n(dst, nz, 0.0);
-            for (int s = 0; s < ns; ++s) {
-              const double* src = &field.get(index(s), i + 1, j + 1, 1);
-              for (int k = 0; k < nz; ++k)
-                dst[k] += src[k];
-            }
-          }
-        this->output_adaptor.write("/moments/" + std::string(name) + "_tot" +
-                                       suffix,
-                                   dims, total.get());
-      };
-      const auto speciesIndex = [](int s) { return s; };
-      writeMoment("pXX", cfg.PXXSpecies, cfg.writePXXTot, _field->getpXXsn(),
-                  speciesIndex);
-      writeMoment("pXY", cfg.PXYSpecies, cfg.writePXYTot, _field->getpXYsn(),
-                  speciesIndex);
-      writeMoment("pXZ", cfg.PXZSpecies, cfg.writePXZTot, _field->getpXZsn(),
-                  speciesIndex);
-      writeMoment("pYY", cfg.PYYSpecies, cfg.writePYYTot, _field->getpYYsn(),
-                  speciesIndex);
-      writeMoment("pYZ", cfg.PYZSpecies, cfg.writePYZTot, _field->getpYZsn(),
-                  speciesIndex);
-      writeMoment("pZZ", cfg.PZZSpecies, cfg.writePZZTot, _field->getpZZsn(),
-                  speciesIndex);
-      for (int c = 0; c < HeatFlux::ComponentCount; ++c)
-        if (!cfg.heatFluxSpecies[c].empty() || cfg.writeHeatFluxTot[c])
-          writeMoment(HeatFlux::ComponentNames[c], cfg.heatFluxSpecies[c],
-                      cfg.writeHeatFluxTot[c], _field->getHeatFlux(),
-                      [c](int s) { return HeatFlux::componentIndex(s, c); });
-    }
+  void writeCheckpointFields(int cycle) {
+    outputFieldsMoments(_col->getCheckpointConfig(), cycle,
+                        fieldOutput::checkpointValues);
   }
 
   /** Write the requested arrays for each selected species, including ID
@@ -708,8 +557,7 @@ public:
                       const std::vector<int>& species,
                       const std::vector<ParticleView>& views) {
     for (const int s : species)
-      writeArrays("/particles/species_" + std::to_string(s) + "/", cycle,
-                  views[s], arrays);
+      writeArrays(ParticleDatasets::hdf5(s, cycle), views[s], arrays);
   }
 
   /** The same arrays of every particle of every test-particle species:
@@ -718,17 +566,17 @@ public:
     const int ns = _col->getNs();
     for (int i = 0; i < _col->getNsTestPart(); ++i) {
       const ParticleSoAHost& p = *_part[i + ns];
-      writeArrays("/testparticles/species_" +
-                      std::to_string(p.get_species_num()) + "/",
-                  cycle, viewOf(p), arrays);
+      writeArrays(ParticleDatasets::hdf5(p.get_species_num(), cycle, true),
+                  viewOf(p), arrays);
     }
   }
 
   /** Every array of every particle of every species and test-particle
    *  species: a checkpoint. */
-  void writeAllParticles(int cycle) {
+  void writeAllParticles(int cycle,
+                         const std::vector<ParticleView>& particles) {
     writeParticles(ParticleOutputArrays::all(), cycle, _col->getAllSpecies(),
-                   viewsOf(_part.data(), _col->getNs()));
+                   particles);
     writeTestParticles(ParticleOutputArrays::all(), cycle);
   }
 
@@ -737,29 +585,13 @@ private:
     return std::find(tags.begin(), tags.end(), name) != tags.end();
   }
 
-  /** The arrays of p that arrays names: <group><name>/cycle_<cycle>. */
-  void writeArrays(const string& group, int cycle, const ParticleView& p,
+  void writeArrays(const ParticleDatasets& names, const ParticleView& p,
                    const ParticleOutputArrays& arrays) {
-    const string suffix = "/cycle_" + std::to_string(cycle);
     const PSK::Dimens n((int)p.nop);
-    auto write = [&](const char* name, const auto* data) {
-      this->output_adaptor.write(group + name + suffix, n,
-                                 nonNull(data, p.nop));
-    };
-    if (arrays.position) {
-      write("x", p.x);
-      write("y", p.y);
-      write("z", p.z);
-    }
-    if (arrays.velocity) {
-      write("u", p.u);
-      write("v", p.v);
-      write("w", p.w);
-    }
-    if (arrays.charge)
-      write("q", p.q);
-    if (arrays.id && p.hasID)
-      write("ID", p.id);
+    arrays.forEach(
+        p, p.hasID, [&](const char* name, const char*, const auto* data) {
+          this->output_adaptor.write(names.path(name), n, nonNull(data, p.nop));
+        });
   }
 };
 

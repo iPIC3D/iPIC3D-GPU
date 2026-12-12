@@ -48,18 +48,6 @@
 #include <type_traits>
 #include <vector>
 
-// The HDF5 field backends of this build (FieldWriteMethod): shdf5 needs
-// HDF5, phdf5 parallel HDF5.
-#ifdef NO_HDF5
-constexpr bool kBuildHasHDF5 = false;
-#else
-constexpr bool kBuildHasHDF5 = true;
-#endif
-#ifdef PHDF5
-constexpr bool kBuildHasParallelHDF5 = true;
-#else
-constexpr bool kBuildHasParallelHDF5 = false;
-#endif
 // The points round the orbit of a probe at which Print looks whether it
 // leaves the domain.
 constexpr int kOrbitPrintPoints = 360;
@@ -238,8 +226,7 @@ void Collective::readSwitch(const ConfigFile& config, const char* key,
   value = text == "1";
 }
 
-/*! Read the input file; on a restart also select the checkpoint to load (the
- * fields and particles are loaded later) */
+/*! Read the input before deriving grid spacing and selecting a checkpoint. */
 void Collective::ReadInput(string inputfile) {
   ConfigFile config(inputfile);
   ReadInput(config);
@@ -311,7 +298,6 @@ void Collective::ReadInput(const ConfigFile& config) {
 
     SaveDirName = config.read<string>("SaveDirName", "data");
     RestartDirName = config.read<string>("RestartDirName", "data");
-    RestartReadDirName = RestartDirName;
     ns = config.read<int>("ns");
     nstestpart = config.read<int>("nsTestPart", 0);
     requireInput(ns >= 1 && nstestpart >= 0 && nstestpart <= INT_MAX - ns,
@@ -390,21 +376,21 @@ void Collective::ReadInput(const ConfigFile& config) {
                  "or nbcvtk; required), ParticlesWriteMethod (particles: "
                  "adios2 or shdf5) and RestartWriteMethod (checkpoints: adios2 "
                  "or shdf5)");
-    fieldWriteMethod = config.read<string>("FieldWriteMethod");
+    const auto fieldWriteMethod = config.read<string>("FieldWriteMethod");
+    const auto fields = parseFieldBackend(fieldWriteMethod);
     // one of this build, also with the field output off (the key is
     // required): an output would otherwise stop the run at its first cycle
-    const bool hdf5Fields =
-        fieldWriteMethod == "shdf5" || fieldWriteMethod == "phdf5";
-    requireInput(hdf5Fields || fieldWriteMethod == "pvtk" ||
-                     fieldWriteMethod == "nbcvtk",
+    requireInput(fields != FieldBackend::NONE,
                  "FieldWriteMethod must be shdf5, phdf5, pvtk or nbcvtk, not "
                  "%s",
                  fieldWriteMethod.c_str());
-    requireInput(!hdf5Fields || kBuildHasHDF5,
+    requireInput((fields != FieldBackend::SHDF5 &&
+                  fields != FieldBackend::PARALLEL_HDF5) ||
+                     kBuildHasHDF5,
                  "FieldWriteMethod = %s needs a build with HDF5 "
                  "(USE_HDF5=ON); pvtk and nbcvtk write VTK files",
                  fieldWriteMethod.c_str());
-    requireInput(fieldWriteMethod != "phdf5" || kBuildHasParallelHDF5,
+    requireInput(fields != FieldBackend::PARALLEL_HDF5 || kBuildHasParallelHDF5,
                  "FieldWriteMethod = phdf5 needs a build with parallel HDF5 "
                  "(USE_PHDF5=ON); shdf5 writes the fields with serial HDF5, "
                  "one file per rank");
@@ -488,27 +474,36 @@ void Collective::ReadInput(const ConfigFile& config) {
     // take the output cycles
     FieldOutputCycle = config.read<int>("FieldOutputCycle", 100);
     ParticlesOutputCycle = config.read<int>("ParticlesOutputCycle", 0);
-    FieldOutputTag = config.read<string>("FieldOutputTag", "");
-    ParticlesOutputTag = config.read<string>("ParticlesOutputTag", "");
+    outputConfig_ =
+        parseOutputTags(config.read<string>("FieldOutputTag", ""),
+                        config.read<string>("MomentsOutputTag", ""), ns);
+    // Resolve the effective backend once for scheduling and file setup.
+    fieldBackend_ = FieldOutputCycle > 0 && outputConfig_.any()
+                        ? fields
+                        : FieldBackend::NONE;
     // an unknown token: refused here, as the HDF5 writer would ignore it.
     // Parsed before the call that prints the token: the arguments of a call
     // are evaluated in no set order.
     string unknownToken;
-    const bool particleTagValid = parseParticleTag(
-        ParticlesOutputTag, ParticlesOutputArrays, unknownToken);
+    const bool particleTagValid =
+        parseParticleTag(config.read<string>("ParticlesOutputTag", ""),
+                         ParticlesOutputArrays, unknownToken);
     requireInput(particleTagValid,
                  "ParticlesOutputTag: %s is not position, velocity, q or ID",
                  unknownToken.c_str());
     // the backends of the particle output and of the checkpoints; another
     // one of the build if it lacks the one asked for (IOManager)
-    auto readFileBackend = [&](const char* key) {
-      const string method = config.read<string>(key, "");
-      requireInput(method.empty() || method == "adios2" || method == "shdf5",
-                   "%s must be adios2 or shdf5, not %s", key, method.c_str());
-      return method;
+    auto readFileBackend = [&](const char* key) -> const FileBackendInfo* {
+      const auto method = config.read<string>(key, "");
+      for (const auto& entry : kFileBackends)
+        if (method == entry.input)
+          return &entry;
+      requireInput(method.empty(), "%s must be adios2 or shdf5, not %s", key,
+                   method.c_str());
+      return nullptr;
     };
-    ParticlesWriteMethod = readFileBackend("ParticlesWriteMethod");
-    RestartWriteMethod = readFileBackend("RestartWriteMethod");
+    particlesMethod_ = readFileBackend("ParticlesWriteMethod");
+    restartMethod_ = readFileBackend("RestartWriteMethod");
     // outputs written on writer threads while the run goes on
     // (AsyncOutput.h), or at their cycle on the main thread
     readSwitch(config, "AsyncOutput", asyncOutput);
@@ -553,11 +548,11 @@ void Collective::ReadInput(const ConfigFile& config) {
                  "ParticlesOutputTrackedFraction needs one number, or one per "
                  "species (%d), each -1 (off) or from 0 to 1",
                  ns);
-    MomentsOutputTag = config.read<string>("MomentsOutputTag", "");
-    outputConfig_ = parseOutputTags(FieldOutputTag, MomentsOutputTag, ns);
     TestParticlesOutputCycle = config.read<int>("TestPartOutputCycle", 0);
     testPartFlushCycle = config.read<int>("TestParticlesOutputCycle", 10);
     RestartOutputCycle = config.read<int>("RestartOutputCycle", 5000);
+    if (restartOutputRequested())
+      checkpointConfig_ = OutputTagConfig::checkpoint(ns);
     DiagnosticsOutputCycle =
         config.read<int>("DiagnosticsOutputCycle", FieldOutputCycle);
     PlanetDiagnosticsCycle =
@@ -573,10 +568,6 @@ void Collective::ReadInput(const ConfigFile& config) {
     CallFinalize = config.read<bool>("CallFinalize", true);
   }
 
-  // read everything from input file, if restart is true, overwrite the setting
-
-  restart_status = 0;
-  last_cycle = -1;
   c = readFiniteReal("c", 1.0);
   // the Gaussian equations divide by c
   requireInput(c > 0.0, "the speed of light c must be positive, not %g", c);
@@ -610,7 +601,7 @@ void Collective::ReadInput(const ConfigFile& config) {
                  "%s and %s must be positive, not %d and %d", cellKey, rankKey,
                  cells, ranks);
     const RankSplit split{cells, ranks};
-    requireInput(1LL * (ranks - 1) * split.regularCells() < cells,
+    requireInput(split.valid(),
                  "%s = %d over %s = %d ranks of %d cells each leaves the last "
                  "rank no cells; choose values that leave it at least one, "
                  "for example with %s dividing %s",
@@ -867,18 +858,28 @@ void Collective::ReadInput(const ConfigFile& config) {
   readDataAnalysisInput(config);
   readProbesInput(config);
 
-  if (RESTART1) { // you are restarting
-    RestartDirName = config.read<string>("RestartDirName", "data");
-    RestartReadDirName = RestartDirName;
-    restart_status = 1;
+  /*! dx = space step - X direction */
+  dx = Lx / (double)nxc;
+  /*! dy = space step - Y direction */
+  dy = Ly / (double)nyc;
+  /*! dz = space step - Z direction */
+  dz = Lz / (double)nzc;
 
-    // Resolve the A/B restart checkpoint: the requested slot, or the latest,
-    // falling back to the other slot when it is not usable.
-    RestartCheckpoint checkpoint = RestartReader::resolveCheckpoint(
-        RestartDirName, RestartSlotRequest, RestartSelectionReport);
-    RestartReadDirName = checkpoint.dataDir;
-    RestartReadSlot = checkpoint.slot;
-    last_cycle = checkpoint.cycle;
+  if (RESTART1) {
+    restart_ = std::make_unique<RestartReader>(
+        RestartDirName, RestartSlotRequest, RestartSelectionReport,
+        RestartMeshMetadata::from(*this));
+    requireInput(ncycles <= INT_MAX - restart_->checkpoint.cycle,
+                 "Restart cycle plus ncycles exceeds the supported range");
+  }
+
+  if (MPIdata::get_rank() == 0) {
+    if (nxc % XLEN)
+      warning_printf("XLEN=%d does not divide nxc=%d\n", XLEN, nxc);
+    if (nyc % YLEN)
+      warning_printf("YLEN=%d does not divide nyc=%d\n", YLEN, nyc);
+    if (nzc % ZLEN)
+      warning_printf("ZLEN=%d does not divide nzc=%d\n", ZLEN, nzc);
   }
 }
 
@@ -1142,14 +1143,6 @@ void Collective::readDataAnalysisInput(const ConfigFile& config) {
                   in.velocitySpectra, in.spectraSpecies);
 }
 
-bool Collective::field_output_is_off() const { return (FieldOutputCycle <= 0); }
-
-bool Collective::particle_output_is_off() const {
-  return getParticlesOutputCycle() <= 0;
-}
-bool Collective::particle_output_requested() const {
-  return !particle_output_is_off() && ParticlesOutputArrays.any();
-}
 void Collective::readProbesInput(const ConfigFile& config) {
   // the numbers of an optional list
   const auto readNumbers = [&](const string& key, const char* absent,
@@ -1341,31 +1334,6 @@ std::vector<ProbeOrbit> Collective::readProbeOrbits(const ConfigFile& config,
 bool Collective::diagnostics_due(int cycle) const {
   return DiagnosticsOutputCycle > 0 && cycle % DiagnosticsOutputCycle == 0;
 }
-bool Collective::testparticle_output_is_off() const {
-  return getTestParticlesOutputCycle() <= 0;
-}
-
-void Collective::read_field_restart(const VCtopology3D* vct, const Grid* grid,
-                                    arr3_double Bxn, arr3_double Byn,
-                                    arr3_double Bzn, arr3_double Ex,
-                                    arr3_double Ey, arr3_double Ez,
-                                    arr4_double* rhons_, int ns) const {
-  // Delegate to RestartReader (implementation in inputoutput/RestartReader.cpp)
-  RestartReader::readFields(vct, grid, Bxn, Byn, Bzn, Ex, Ey, Ez, rhons_, ns,
-                            getRestartReadDirName(), last_cycle);
-}
-
-void Collective::read_particles_restart(const VCtopology3D* vct,
-                                        int species_number, vector_double& u,
-                                        vector_double& v, vector_double& w,
-                                        vector_double& q, vector_double& x,
-                                        vector_double& y, vector_double& z,
-                                        vector_cudaPclType_ID& id) const {
-  // Delegate to RestartReader (implementation in inputoutput/RestartReader.cpp)
-  RestartReader::readParticles(vct, species_number, u, v, w, q, x, y, z, id,
-                               getTrackParticleID(species_number),
-                               getRestartReadDirName(), last_cycle);
-}
 
 /*! constructor: parse the command line, then read the input file.
  *
@@ -1422,7 +1390,6 @@ Collective::Collective(int argc, char** argv) {
   if (RESTART1 && MPIdata::get_rank() == 0)
     std::cout << "Restarting..." << endl;
   ReadInput(inputfile);
-  init_derived_parameters();
 }
 
 Collective::Collective(const ConfigFile& config, const std::string& input_name,
@@ -1430,25 +1397,6 @@ Collective::Collective(const ConfigFile& config, const std::string& input_name,
   inputfile = input_name;
   RESTART1 = restart;
   ReadInput(config);
-  init_derived_parameters();
-}
-
-void Collective::init_derived_parameters() {
-  /*! dx = space step - X direction */
-  dx = Lx / (double)nxc;
-  /*! dy = space step - Y direction */
-  dy = Ly / (double)nyc;
-  /*! dz = space step - Z direction */
-  dz = Lz / (double)nzc;
-
-  if (MPIdata::get_rank() == 0) {
-    if (nxc % XLEN)
-      warning_printf("XLEN=%d does not divide nxc=%d\n", XLEN, nxc);
-    if (nyc % YLEN)
-      warning_printf("YLEN=%d does not divide nyc=%d\n", YLEN, nyc);
-    if (nzc % ZLEN)
-      warning_printf("ZLEN=%d does not divide nzc=%d\n", ZLEN, nzc);
-  }
 }
 
 std::array<int, 3> Collective::largestRankCells() const {
@@ -2003,14 +1951,13 @@ void Collective::Print() {
 
   // Heat flux is computed only when field output writes it (as in
   // c_Solver::initCUDA)
-  const bool heatFlux =
-      !field_output_is_off() && outputConfig_.needsAnyHeatFlux();
+  const bool heatFlux = heatFluxRequested();
 
   // --- HOST ---
-  // EMfields3D (its constructor): 19 node arrays (E, B, rhon, J, the 3
-  // initialization temporaries, B_ext, B_tot) and 4 cell arrays (PHI, Bc);
+  // EMfields3D (its constructor): 16 node arrays (E, B, rhon, J, the 3
+  // initialization temporaries, B_ext) and 4 cell arrays (PHI, Bc);
   // plus the 10 node moments per species.
-  double hostEMf = ((19.0 + 10.0 * ns) * gridN + 4.0 * gridC) * 8;
+  double hostEMf = ((16.0 + 10.0 * ns) * gridN + 4.0 * gridC) * 8;
   // The HeatFlux::ComponentCount node heat-flux arrays of each species are
   // allocated only when the output writes the heat flux
   const double hostHeatFlux =
@@ -2018,7 +1965,7 @@ void Collective::Print() {
   // Restart cell metadata when checkpoints are written: offsets and counts
   // (int) of the guarded and of the active cells, per species
   const double hostRestart =
-      RestartOutputCycle > 0 ? ns * 2.0 * (gridC + intC) * 4 : 0.0;
+      restartOutputRequested() ? ns * 2.0 * (gridC + intC) * 4 : 0.0;
   double hostPcl = 0, hostComm = 0;
   double devPcl = 0, devBuf = 0, devSort = 0, devPlanet = 0;
 

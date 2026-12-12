@@ -10,7 +10,7 @@ Physical units and the scaling of written quantities are in [Units](units.md). C
 |---|---|---|---|
 | Fields and moments | `FieldOutputCycle` | `FieldOutputTag`, `MomentsOutputTag` | `FieldWriteMethod` (required) |
 | Particles | `ParticlesOutputCycle` | `ParticlesOutputTag`, species of `ParticlesOutputSpecies` | `ParticlesWriteMethod` |
-| Checkpoints | `RestartOutputCycle`, and at the end with `CallFinalize` | Fields and all particles (test particles only with `shdf5`) | `RestartWriteMethod` |
+| Checkpoints | `RestartOutputCycle > 0`, also at the end with `CallFinalize` | Fields and all particles (test particles only with `shdf5`) | `RestartWriteMethod` |
 | Energy diagnostics | `DiagnosticsOutputCycle` | Energies, momentum, charge | Text |
 | [Probes](#probes) | `StationaryProbeOutputCycle`, `MovingProbeOutputCycle` | E, B and the moments of each species at fixed points and along trajectories | Binary records |
 
@@ -84,7 +84,7 @@ Two settings without effect only warn, for a written species: a fraction other t
 | `adios2` | ADIOS2 BP5, serial, one `.bp` directory per rank | `USE_ADIOS2=ON` |
 | `shdf5` | Serial HDF5, one file per rank | `USE_HDF5=ON` |
 
-The three methods are independent. A particle or checkpoint backend the build lacks is replaced by the other, and rank 0 warns once if such data are to be written. A build with neither writes no particles or checkpoints, warns, and runs on.
+[The backend table](../src/include/OutputBackend.h) defines input names, build capabilities, fallback order and restart filenames. The three methods are independent. A particle or checkpoint backend the build lacks is replaced by the other, and rank 0 warns once if such data are to be written. A build with neither writes no particles or checkpoints, warns, and runs on.
 
 ## Field and moment tags
 
@@ -106,6 +106,38 @@ The three methods are independent. A particle or checkpoint backend the build la
 | `PXX`, `PXY`, `PXZ`, `PYY`, `PYZ`, `PZZ` | `PXX<s>`, `PXX_tot`, ... | One pressure component |
 | `Q` | `Q<s>`, `Q_tot` | All 10 heat-flux components |
 | `Qxxx`, `Qxxy`, `Qxxz`, `Qxyy`, `Qxyz`, `Qxzz`, `Qyyy`, `Qyyz`, `Qyzz`, `Qzzz` | `Qxyz<s>`, `Qxxx_tot`, ... | One heat-flux component |
+
+Overlapping selections write each quantity once. For example, `Je` in the field tags and `J0` in the moment tags select the same current. A tensor total always includes every species, even if the request selects just one individual species. Unknown tokens and species indices outside the configured range produce a warning and are ignored.
+
+### How the field writers share selections
+
+[`OutputTagConfig::forEach`](../src/include/OutputTagConfig.h#L132) visits B, E, currents, densities, pressure and heat flux in that order. Each component visits selected species in ascending order, then its total. All ranks use this order for collective writes. [FieldOutput.h](../src/include/FieldOutput.h) resolves array views once per quantity.
+
+```text
+                   OutputTagConfig
+                          │
+                  forEach(variable)
+                 ┌────────┴────────┐
+           Vectors B, E, J    Scalars rho, P, Q
+                 └────────┬────────┘
+                          │
+            ┌─────────────┴──────────────┐
+      writeVTK<1 or 3>          PackedFields::forEach
+      fillNodesXFastest         packRows or sum into slab
+      Header and file view      Dataset name and extent
+        ├─ pvtk    write, close   ├─ shdf5  per-rank dataset
+        └─ nbcvtk  begin, end     └─ phdf5  collective hyperslab
+```
+
+**VTK.** [The writer](../src/ipic3d/inputoutput/ParallelIO.cpp#L122) builds its file list, headers and buffer offsets at initialisation. It stores big-endian float32 values with X fastest. A vector uses three adjacent floats per node and a single MPI vector element. Blocking writes reuse one buffer sized for the widest selected quantity. Split collectives use disjoint regions of one allocation. The nonblocking writer prepares all headers and file views before [launching the writes](../src/ipic3d/inputoutput/ParallelIO.cpp#L282). This keeps later file opens from waiting on pending writes. Each dataset retains its exact buffer pointer and file handle. [Completion](../src/ipic3d/inputoutput/ParallelIO.cpp#L224) ends and closes the outstanding files before the next write and at finalisation. An MPI write or completion failure stops the run before the buffer can be reused.
+
+**HDF5.** [Both backends](../src/include/FieldOutput.h#L80) split vectors into components and reuse a double buffer across components and cycles. Z is contiguous. A tensor total accumulates in species order directly into this buffer. Serial HDF5 includes shared boundary nodes in each rank file. Parallel HDF5 writes each node once, with upper ranks owning the last global node. For example, pressure component `PXY2` becomes `/moments/species_2/pXY/cycle_0` in serial HDF5 at cycle 0 and `/Fields/pXY_2` in parallel HDF5.
+
+**Grid ownership.** VTK and parallel HDF5 both take their [node extents and offsets](../src/ipic3d/inputoutput/ParallelIO.cpp#L35) from the grid. If an axis has 31 cells on two ranks, the ranks write nodes 0–15 and 16–31. Both use the same HDF5 chunk width of 16 cells even though the second rank owns only 15 cells.
+
+**Checkpoints.** [The checkpoint selection](../src/include/OutputTagConfig.h#L107) includes E, evolved B, unscaled species densities, species currents and pressure. Serial HDF5 and ADIOS2 checkpoints use the same packed components. Both writers take the cell layout, sheath state and outflow current from [one checkpoint record](../src/include/CheckpointOutput.h). The sampled particle output has separate views so the checkpoint always gets the full population. The solver regenerates the imposed magnetic field at restart. Ordinary field output adds it while packing. The particle writers and restart readers share the [species paths, cell dimensions, offsets and counts](../src/include/OutputTagConfig.h#L272) and the [column names and selection](../src/include/OutputTagConfig.h#L316), including the optional ID.
+
+**Host transfers.** A cycle copies the union of the arrays needed by its outputs and diagnostics. Heat flux uses a separate transfer. A checkpoint alone skips the cell-centred magnetic field, total charge, total current and potential.
 
 ## Particle tags
 
@@ -164,7 +196,7 @@ Fields are written on the global node grid `(nxc+1) × (nyc+1) × (nzc+1)`, exce
 
 A species outside `ParticlesOutputSpecies` has no particle variables or datasets, and `ID` exists only for species with `TrackParticleID`.
 
-For regular serial HDF5 and VTK output, `J_tot` sums the nodal current on the GPU when the host output needs it. Requesting only `J_tot` copies three current components to the host. A simultaneous species-current request, energy diagnostic, or checkpoint can also require the species arrays.
+All four field writers use the same GPU sum for `J_tot`. Requesting only `J_tot` copies three current components to the host. A simultaneous species-current request, energy diagnostic, or checkpoint can also require the species arrays.
 
 Names of the field datasets:
 
@@ -188,7 +220,7 @@ A restart appends to the files of the run it continues. It runs again from its c
 - **VTK and parallel-HDF5 files**, one per cycle, are overwritten.
 - **`particle_<rank>.bp`:** the repeated cycles are appended as further steps. The last step of a cycle is the one of the restart. This also holds on another decomposition, so a rank's file then holds steps of two subdomains.
 - **`SimulationData.txt`** is rewritten with the restart's record; `ConservedQuantities.txt` and `particleNum<rank>.csv` are appended to, see [Energy diagnostics](#energy-diagnostics).
-- **`proc<rank>.hdf`**, with `FieldWriteMethod = shdf5` or when the restart writes serial-HDF5 particles or test particles:
+- **`proc<rank>.hdf`** is only opened when the resumed run writes serial HDF5 fields, particles or test particles. A disabled field schedule or an empty field and moment selection leaves existing rank files untouched if no other writer uses them. Serial HDF5 checkpoints can still write `settings.hdf` in `RestartDirName`. When the resumed run uses the rank files, the following rules apply.
   - Before the first cycle, each rank removes its datasets `cycle_<N>` with `N` at or after the restart cycle, including those of outputs no longer written, so each file holds one history. To keep the earlier outputs, restart into another `SaveDirName`. HDF5 may keep the freed space (`h5repack` reclaims it).
   - On another decomposition or periodicity, the files of the earlier run, `settings.hdf` included, are kept as `*_before_cycle<N>.hdf` (`_2`, `_3`, ... if such a file exists), new files start and rank 0 warns.
   - A rank file the run would continue but cannot open or rewrite stops the run before the first cycle.

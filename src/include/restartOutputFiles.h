@@ -22,6 +22,29 @@
 struct RankTopology {
   std::array<int, 3> coordinates;
   std::array<int, 6> neighbours;
+
+  static constexpr const char* coordinatesName = "cartesian_coord";
+  static constexpr const char* rankName = "cartesian_rank";
+  static constexpr std::array<const char*, 6> neighbourNames{
+      "Xleft_neighbor",  "Xright_neighbor", "Yleft_neighbor",
+      "Yright_neighbor", "Zleft_neighbor",  "Zright_neighbor"};
+
+  template <class Topology> static RankTopology from(const Topology& vct) {
+    return {
+        {vct.getCoordinates(0), vct.getCoordinates(1), vct.getCoordinates(2)},
+        {vct.getXleft_neighbor(), vct.getXright_neighbor(),
+         vct.getYleft_neighbor(), vct.getYright_neighbor(),
+         vct.getZleft_neighbor(), vct.getZright_neighbor()}};
+  }
+
+  static std::string hdf5Path(const char* name) {
+    return std::string("/topology/") + name;
+  }
+
+  template <class Visit> void forEachNeighbour(Visit visit) const {
+    for (std::size_t i = 0; i < neighbours.size(); ++i)
+      visit(neighbourNames[i], neighbours[i]);
+  }
 };
 
 /** The output files proc<rank>.hdf in folder, by rank. */

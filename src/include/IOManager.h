@@ -10,6 +10,7 @@
 #define IO_MANAGER_H
 
 #include "OpenFaceSheath.h"
+#include "OutputBackend.h"
 #include "OutputTagConfig.h"
 #include "ParticleSample.h"
 #include "RestartSlotManager.h"
@@ -18,6 +19,8 @@
 #include <vector>
 
 class AsyncOutput;
+class VTKWriter;
+class ParallelHdf5Writer;
 struct RestartParticleCellMetadata;
 
 #ifndef NO_MPI
@@ -37,11 +40,6 @@ class ADIOS2Manager;
 
 class IOManager {
 public:
-  // ======= Backend enums =======
-  enum class FieldBackend { NONE, SHDF5, PVTK, NBCVTK, PARALLEL_HDF5, ADIOS2 };
-  enum class ParticleBackend { NONE, SHDF5, ADIOS2 };
-  enum class RestartBackend { NONE, SHDF5, ADIOS2 };
-
   IOManager();
   ~IOManager();
 
@@ -62,15 +60,13 @@ public:
    * @param grid Local grid descriptor.
    * @param EMf Electromagnetic-field container.
    * @param outputPart Array of per-species host particle containers.
-   * @param ns Number of particle species.
    * @param testpart Array of host test-particle containers.
-   * @param nstestpart Number of test-particle species.
    * @param first_cycle First simulation cycle: for output scheduling, and
    * on a restart the cycle from which the serial-HDF5 rank files are cut.
    */
   void init(Collective* col, VCtopology3D* vct, Grid3DCU* grid, EMfields3D* EMf,
-            ParticleSoAHost** outputPart, int ns, ParticleSoAHost** testpart,
-            int nstestpart, int first_cycle);
+            ParticleSoAHost** outputPart, ParticleSoAHost** testpart,
+            int first_cycle);
 
   // ======= Write methods =======
 
@@ -103,6 +99,7 @@ public:
    * @param planetCarriedCharge This rank's carried planet charge at the
    *              start of the cycle, stored in the rank's checkpoint file;
    *              0 without a planet.
+   * @param cells Active cell offsets and counts for all species.
    * @param sheath This rank's sheath of the open-inflow faces, stored in
    *              the rank's checkpoint file; empty without one.
    * @param outflowCurrent The record of this rank's zero-current outflow
@@ -110,6 +107,7 @@ public:
    *              checkpoint file; empty without one.
    */
   void writeRestart(int cycle, double planetCarriedCharge,
+                    const RestartParticleCellMetadata& cells,
                     SheathCheckpoint sheath,
                     std::vector<double> outflowCurrent);
 
@@ -140,44 +138,20 @@ public:
 
   // ======= GPU-host copy scheduling queries =======
 
-  /**
-   * @brief Will the given cycle require particle data on the host?
-   *
-   * Used by `c_Solver::outputCopyAsync()` to decide whether to schedule
-   * a GPU-to-host memcpy for the next cycle.
-   *
-   * @param cycle Simulation cycle to query.
-   */
-  bool needsParticleSync(int cycle) const;
-
-  /** The arrays of each species that the host outputs of a cycle read from
-   *  the host copy of all the particles (needsParticleSync), which
-   *  outputCopyAsync copies: every array for a checkpoint, else the arrays of
-   *  ParticlesOutputTag of the species of ParticlesOutputSpecies that write
-   *  all their particles (Collective::particleOutputSelected) for the
-   *  particle output, no ID for a species without IDs. The energy
-   *  diagnostics read none: they sum the particles on the GPU
-   *  (particleSums.cuh). */
-  std::vector<ParticleOutputArrays> hostParticles(int cycle) const;
-
-  /** The arrays of each species that the particle output of a cycle writes
-   *  from the particles ParticlesOutputTrackedFraction or
-   *  ParticlesOutputMaxPerCell selects, which outputCopyAsync selects on the
-   *  GPU into particleSample: the arrays of ParticlesOutputTag of the
-   *  species of ParticlesOutputSpecies that write some of their particles
-   *  only (Collective::particleOutputSelected), no ID for a species without
-   *  IDs, at a particle output cycle. */
-  std::vector<ParticleOutputArrays> sampledParticles(int cycle) const;
+  // Immutable selections, built once. A checkpoint also needs the full
+  // arrays of sampled species when the two outputs coincide.
+  const std::vector<ParticleOutputArrays>&
+  hostParticles(bool checkpoint) const {
+    return checkpoint ? checkpointArrays_ : hostArrays_;
+  }
+  const std::vector<ParticleOutputArrays>& sampledParticles() const {
+    return sampleArrays_;
+  }
 
   /** The particles of species that the particle output writes
    *  (sampledParticles), which outputCopyAsync fills after
    *  beforeParticleCopy. */
   ParticleSample& particleSample(int species) { return samples_[species]; }
-
-  /** The field arrays that the outputs of a cycle read on the host
-   *  (gpuSolverSyncD2H): every array for a checkpoint, else those of the
-   *  tags of the field output (fieldOutputArraysOf). */
-  FieldOutputArrays hostFields(int cycle) const;
 
   /** @brief Will this cycle write at least one configured field or moment
    * quantity through an available backend? */
@@ -194,31 +168,15 @@ public:
    * Used by the solver to decide whether particle data must be GPU-sorted
    * before the host mirror is populated for restart output.
    */
-  bool needsRestartParticleSync(int cycle) const;
-
-  /**
-   * @brief Register solver-owned active-cell particle metadata for restart I/O.
-   */
-  void
-  setRestartParticleCellMetadata(const RestartParticleCellMetadata* metadata);
-
-  // ======= Accessor helpers =======
-  FieldBackend getFieldBackend() const { return fieldBackend_; }
-  ParticleBackend getParticleBackend() const { return particleBackend_; }
-  RestartBackend getRestartBackend() const { return restartBackend_; }
+  bool needsRestartOutput(int cycle) const;
+  bool needsFinalCheckpoint() const;
 
 private:
-  /** The arrays of ParticlesOutputTag of each species of
-   *  ParticlesOutputSpecies at a particle output cycle (no ID for a species
-   *  without IDs): of those that write all their particles, or (selected)
-   *  of those that write some only (Collective::particleOutputSelected). */
-  std::vector<ParticleOutputArrays> particleOutputArrays(int cycle,
-                                                         bool selected) const;
+  std::vector<ParticleOutputArrays> hostArrays_, sampleArrays_,
+      checkpointArrays_;
 
   // ======= Backend selection =======
-  FieldBackend fieldBackend_ = FieldBackend::NONE;
-  ParticleBackend particleBackend_ = ParticleBackend::NONE;
-  RestartBackend restartBackend_ = RestartBackend::NONE;
+  FileBackend particleBackend_ = FileBackend::NONE;
   RestartSlotManager restartSlots_;
 
   // ======= Deferred output =======
@@ -236,52 +194,18 @@ private:
   ADIOS2IO::ADIOS2Manager* adiosManager_ = nullptr;
 #endif
 
-  // ======= Owned VTK write buffers =======
-  float**** fieldwritebuffer_ = nullptr;
-  float*** momentwritebuffer_ = nullptr;
-
-  // Local write sizes (interior nodes + boundary node for upper processes)
-  int localWriteNx_ = 0;
-  int localWriteNy_ = 0;
-  int localWriteNz_ = 0;
-
-  // Allocated first-dimension sizes for VTK write buffers (for deallocation)
-  int fieldBufDim0_ = 0;
-  int momentBufDim0_ = 0;
-
-  // NBCVTK non-blocking state (dynamically sized based on OutputTagConfig)
-  std::vector<MPI_Request> fieldreqArr_;
-  std::vector<MPI_File> fieldfhArr_;
-  std::vector<MPI_Status> fieldstsArr_;
-  int fieldreqcounter_ = 0;
-
-  std::vector<MPI_Request> momentreqArr_;
-  std::vector<MPI_File> momentfhArr_;
-  std::vector<MPI_Status> momentstsArr_;
-  int momentreqcounter_ = 0;
-
-  /**
-   * @brief Complete any in-flight NBCVTK split-collective writes and close
-   * their files.
-   *
-   * Safe to call when the field backend is not NBCVTK (no-op)
-   * (resets the per-buffer counters after draining).
-   */
-  void drainNBCVTKPending();
+  std::unique_ptr<VTKWriter> vtk_;
+#ifdef PHDF5
+  std::unique_ptr<ParallelHdf5Writer> parallelHdf5_;
+#endif
 
   // ======= Registered non-owning pointers =======
   Collective* col_ = nullptr;
-  VCtopology3D* vct_ = nullptr;
-  Grid3DCU* grid_ = nullptr;
-  EMfields3D* EMf_ = nullptr;
   ParticleSoAHost** outputPart_ = nullptr;
-  ParticleSoAHost** testpart_ = nullptr;
   // the particles selected for the particle output, per species
   std::vector<ParticleSample> samples_;
-  int ns_ = 0;
-  int nstestpart_ = 0;
+  std::vector<ParticleView> particleViews_, checkpointViews_;
   int first_cycle_ = 0;
-  int restart_cycle_ = 0;
 };
 
 #endif // IO_MANAGER_H

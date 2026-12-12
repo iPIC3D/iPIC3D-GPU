@@ -20,439 +20,107 @@
  */
 
 #include "phdf5.h"
-#include "Alloc.h"
-#include "MPIdata.h"
-#include "debug.h"
-#include "errors.h"
-#include "ipicdefs.h"
-#include <mpi.h>
 
 #ifdef PHDF5
 #include "BuildInfoHDF5.h"
+#include "Collective.h"
+#include "VCtopology3D.h"
+#include "errors.h"
+#include "ipichdf5.h"
+#include <iomanip>
+#include <sstream>
 
-PHDF5fileClass::PHDF5fileClass(string filestr, int nd, const int* coord,
-                               MPI_Comm mpicomm) {
-
-  SetDefaultGroups();
-
-  filename = filestr;
-  ndim = nd;
-  comm = mpicomm;
-  for (int i = 0; i < ndim; i++)
-    mpicoord[i] = coord[i];
+namespace {
+std::array<hsize_t, 3> h5shape(const std::array<int, 3>& shape) {
+  return {hsize_t(shape[0]), hsize_t(shape[1]), hsize_t(shape[2])};
 }
+} // namespace
 
-PHDF5fileClass::PHDF5fileClass(string filestr) {
+void ParallelHdf5Writer::write(int cycle) {
+  std::ostringstream path;
+  path << col_.getSaveDirName() << "/" << col_.getSimName() << "_"
+       << std::setfill('0') << std::setw(5) << cycle << ".h5";
+  const auto filename = path.str();
+  auto check = [&](auto result, const char* operation) {
+    if (result < 0)
+      eprintf("Parallel HDF5 failed for %s in %s", operation, filename.c_str());
+    return result;
+  };
 
-  SetDefaultGroups();
-
-  filename = filestr;
-}
-
-void PHDF5fileClass::SetDefaultGroups(void) {
-  grpnames[0] = "Fields";
-  grpnames[1] = "Particles";
-  grpnames[2] = "Parameters";
-}
-
-void PHDF5fileClass::OpenPHDF5file() {
-
-  file_id = H5Fopen(filename.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-
-  ReadPHDF5param();
-}
-
-void PHDF5fileClass::CreatePHDF5file(double* L, int* dglob, int* dlocl,
-                                     bool bp) {
-
-  hid_t acc_t;
-  hid_t Ldataspace;
-  hid_t Ldataset;
-  hid_t ndataspace;
-  hid_t ndataset;
-  herr_t status;
-  hsize_t d[1];
-
-  /* ---------------------------------------------- */
-  /* 0- Initialize the some of the class parameters */
-  /* ---------------------------------------------- */
-
-  bparticles = bp;
-  for (int i = 0; i < ndim; i++) {
-    LxLyLz[i] = L[i];
-    dim[i] = (hsize_t)dglob[i];
-    chdim[i] = (hsize_t)dlocl[i];
-  }
-
-  /* ----------------------------------------------------- */
-  /* 1- Set the access template for the parallel HDF5 file */
-  /* ----------------------------------------------------- */
-
-  acc_t = H5Pcreate(H5P_FILE_ACCESS);
-
-  /* --------------------------------------- */
-  /* 2- Tell HDF5 that we want to use MPI-IO */
-  /* --------------------------------------- */
-
-#ifdef USING_PARALLEL_HDF5
+  const hid_t access = check(H5Pcreate(H5P_FILE_ACCESS), "file access");
   MPI_Info info;
-  MPI_Info_create(&info);
-  const int stripe_size = 1024 * 256;
-  const int cb_buffer_size = stripe_size * 8;
-  const int stripe_count = 16;
-  // hint values must be ascii strings,
-  // so convert using sprintf
-  const int max_chars = 32;
-  char str_cb_buffer_size[max_chars];
-  char str_stripe_size[max_chars];
-  char str_stripe_count[max_chars];
-  snprintf(str_cb_buffer_size, max_chars, "%d", cb_buffer_size);
-  snprintf(str_stripe_size, max_chars, "%d", stripe_size);
-  snprintf(str_stripe_count, max_chars, "%d", stripe_count);
-  // char* CB_BUFFER_SIZE="1048576"; // 1MB
-  // char* STRIPE_SIZE="131072"; // 128k
-  // char* STRIPE_COUNT="16"; /* must be an ascii string */
-  // char* CB_NODES="8"; /* number of aggregators */
-  if (!MPIdata::get_rank())
-    dprint(str_stripe_count);
-  if (!MPIdata::get_rank())
-    dprint(str_stripe_size);
-  if (!MPIdata::get_rank())
-    dprint(str_cb_buffer_size);
-  MPI_Info_set(info, (char*)"striping_factor", str_stripe_count);
-  MPI_Info_set(info, (char*)"striping_unit", str_stripe_size);
-  MPI_Info_set(info, (char*)"cb_buffer_size", str_cb_buffer_size);
-  MPI_Info_set(info, (char*)"romio_cb_write", (char*)"enable");
-  // MPI_Info_set(info, "cb_nodes", CB_NODES);
-  H5Pset_fapl_mpio(acc_t, comm, info);
-  // H5Pset_fapl_mpio(acc_t, comm, MPI_INFO_NULL);
+  checkOutputMPI(MPI_Info_create(&info), "MPI_Info_create", filename);
+  auto hint = [&](const char* key, const char* value) {
+    checkOutputMPI(MPI_Info_set(info, key, value), key, filename);
+  };
+  hint("striping_factor", "16");
+  hint("striping_unit", "262144");
+  hint("cb_buffer_size", "2097152");
+  hint("romio_cb_write", "enable");
+  check(H5Pset_fapl_mpio(access, topology_.getFieldComm(), info),
+        "MPI file access");
+  checkOutputMPI(MPI_Info_free(&info), "MPI_Info_free", filename);
+  const hid_t file =
+      check(H5Fcreate(filename.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, access),
+            "create file");
+  check(H5Pclose(access), "close access properties");
+  iPic3D::build::writeHDF5Attributes(file);
 
-#else
-  eprintf("FieldWriteMethod = phdf5 in the input file "
-          "requires setting USING_PARALLEL_HDF5 in ipicdefs.h");
-#endif
-
-  /* ------------------------------------------------------- */
-  /* 3- Load file identifier and release the access template */
-  /* ------------------------------------------------------- */
-
-  file_id = H5Fcreate(filename.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, acc_t);
-  H5Pclose(acc_t);
-  iPic3D::build::writeHDF5Attributes(file_id);
-
-  /* -------------------- */
-  /* 4- Set up the groups */
-  /* -------------------- */
-
-  for (int i = 0; i < ngrp; i++) {
-    if (!(grpnames[i] == "Particles" && !bparticles)) {
-      hid_t grp;
-      grp = H5Gcreate2(file_id, grpnames[i].c_str(), H5P_DEFAULT, H5P_DEFAULT,
-                       H5P_DEFAULT);
-      H5Gclose(grp);
-    }
+  for (const char* name : {"Fields", "Particles", "Parameters"}) {
+    if (std::string_view(name) == "Particles" &&
+        col_.getParticlesOutputCycle() <= 0)
+      continue;
+    const hid_t group = check(
+        H5Gcreate2(file, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT), name);
+    check(H5Gclose(group), name);
   }
+  const hsize_t axes = 3;
+  const double lengths[] = {col_.getLx(), col_.getLy(), col_.getLz()};
+  const int cells[] = {col_.getNxc(), col_.getNyc(), col_.getNzc()};
+  check(H5LTmake_dataset_double(file, "/Parameters/LxLyLz", 1, &axes, lengths),
+        "LxLyLz");
+  check(H5LTmake_dataset_int(file, "/Parameters/ncell", 1, &axes, cells),
+        "ncell");
 
-  /* -------------------------------------- */
-  /* Create and fill the Parameters dataset */
-  /* -------------------------------------- */
+  // Chunk dimensions are collective metadata. Only the hyperslab extent and
+  // offset vary by rank, including when the last rank has fewer cells.
+  const auto global = h5shape(nodes_.global);
+  const auto local = h5shape(nodes_.local);
+  const auto offset = h5shape(nodes_.offset);
+  const auto chunk = h5shape(col_.largestRankCells());
+  const hid_t space =
+      check(H5Screate_simple(3, global.data(), nullptr), "file space");
+  const hid_t memory =
+      check(H5Screate_simple(3, local.data(), nullptr), "memory space");
+  check(H5Sselect_hyperslab(space, H5S_SELECT_SET, offset.data(), nullptr,
+                            local.data(), nullptr),
+        "node selection");
+  const hid_t creation =
+      check(H5Pcreate(H5P_DATASET_CREATE), "dataset properties");
+  check(H5Pset_chunk(creation, 3, chunk.data()), "chunk shape");
+  const hid_t transfer =
+      check(H5Pcreate(H5P_DATASET_XFER), "transfer properties");
+  check(H5Pset_dxpl_mpio(transfer, H5FD_MPIO_COLLECTIVE),
+        "collective transfer");
 
-  d[0] = 3;
+  packed_.forEach(
+      col_.getOutputConfig(), fields_, col_.getNs(), nodes_.local,
+      [&](OutputVariable var, int axis, const double* data) {
+        const auto key = "/Fields/" + var.componentName(axis) + var.suffix("_");
+        const hid_t dataset =
+            check(H5Dcreate2(file, key.c_str(), H5T_NATIVE_DOUBLE, space,
+                             H5P_DEFAULT, creation, H5P_DEFAULT),
+                  key.c_str());
+        check(
+            H5Dwrite(dataset, H5T_NATIVE_DOUBLE, memory, space, transfer, data),
+            key.c_str());
+        check(H5Dclose(dataset), key.c_str());
+      });
 
-  status = H5LTmake_dataset(file_id, "/Parameters/LxLyLz", 1, d,
-                            H5T_NATIVE_DOUBLE, LxLyLz);
-  status = H5LTmake_dataset(file_id, "/Parameters/ncell", 1, d, H5T_NATIVE_INT,
-                            dglob);
+  check(H5Pclose(transfer), "close transfer properties");
+  check(H5Pclose(creation), "close dataset properties");
+  check(H5Sclose(memory), "close memory space");
+  check(H5Sclose(space), "close file space");
+  check(H5Fclose(file), "close file");
 }
-
-void PHDF5fileClass::ClosePHDF5file() { H5Fclose(file_id); }
-
-int PHDF5fileClass::WritePHDF5dataset(string grpname, string datasetname,
-                                      const_arr3_double data, int nx, int ny,
-                                      int nz, double scale) {
-
-  /* -------------------------- */
-  /* Local variables and arrays */
-  /* -------------------------- */
-
-  string dname;
-  double* buffer;
-
-  hid_t const h5type = H5T_NATIVE_DOUBLE;
-
-  hid_t glob_dspace;
-  hid_t locl_dspace;
-  hid_t dataset_prop;
-  hid_t dataset;
-  hid_t dataspace;
-  hid_t dataset_xfer;
-
-  /* --------------------------------- */
-  /* Check that dimensions are correct */
-  /* --------------------------------- */
-
-  if (!bparticles && grpname == "Particles") {
-    warning_printf("Particle data is not going to be written,"
-                   " because the 'bparticles' flag is currently turn to FALSE");
-    return (2);
-  }
-
-  for (int i = 0; i < ndim; i++) {
-    if (dim[i] % chdim[i] != 0) {
-      eprintf(
-          "Grid size is not a multiple of the chunk size in the %d dimension,"
-          "\tGlob: %d %d %d\n"
-          "\tLocl: %d %d %d\n",
-          i, dim[0], dim[1], dim[2], chdim[0], chdim[1], chdim[2]);
-      return 1;
-    }
-  }
-
-  /* ----------------------- */
-  /* Copy raw data to buffer */
-  /* ----------------------- */
-
-  if (nx != chdim[0] || ny != chdim[1] || nz != chdim[2]) {
-    eprintf("data size is not equal to HDF5 chunk size ");
-    return 1;
-  }
-
-  buffer = new double[nx * ny * nz];
-#pragma omp parallel for collapse(2) schedule(static)
-  for (int i = 0; i < nx; i++)
-    for (int j = 0; j < ny; j++)
-      for (int k = 0; k < nz; k++)
-        buffer[((size_t)i * ny + j) * nz + k] = data[i][j][k] * scale;
-
-  /* -------------------------------------------------------- */
-  /* 5- Set the stride, count and block values for each chunk */
-  /*    And set the offset for each chunk                     */
-  /* -------------------------------------------------------- */
-
-  hsize_t* stride = new hsize_t[ndim];
-  hsize_t* count = new hsize_t[ndim];
-  hsize_t* block = new hsize_t[ndim];
-  hsize_t* offset = new hsize_t[ndim];
-
-  for (int i = 0; i < ndim; i++) {
-    stride[i] = 1;
-    count[i] = 1;
-    block[i] = chdim[i];
-    offset[i] = mpicoord[i] * chdim[i];
-  }
-
-  /* ---------------------------------- */
-  /* 6- Create data spaces for our data */
-  /* ---------------------------------- */
-
-  glob_dspace = H5Screate_simple(ndim, dim, NULL);
-  locl_dspace = H5Screate_simple(ndim, chdim, NULL);
-
-  /* --------------------------------------- */
-  /* 7- Create the dataset for the HDF5 file */
-  /* --------------------------------------- */
-
-  dataset_prop = H5Pcreate(H5P_DATASET_CREATE);
-
-  H5Pset_chunk(dataset_prop, ndim, chdim);
-
-  dname = "/" + grpname + "/" + datasetname;
-  dataset = H5Dcreate2(file_id, dname.c_str(), h5type, glob_dspace, H5P_DEFAULT,
-                       dataset_prop, H5P_DEFAULT);
-
-  H5Pclose(dataset_prop);
-
-  dataspace = H5Dget_space(dataset);
-  H5Sselect_hyperslab(dataspace, H5S_SELECT_SET, offset, stride, count, block);
-
-  /* --------------------------------- */
-  /* 8- Set the parallel transfer mode */
-  /* --------------------------------- */
-
-  dataset_xfer = H5Pcreate(H5P_DATASET_XFER);
-#ifdef USING_PARALLEL_HDF5
-  H5Pset_dxpl_mpio(dataset_xfer, H5FD_MPIO_COLLECTIVE);
-#else
-  eprintf("FieldWriteMethod = phdf5 in the input file "
-          "requires setting USING_PARALLEL_HDF5 in ipicdefs.h");
-#endif
-
-  /* ---------------------------- */
-  /* 9- Write data to the dataset */
-  /* ---------------------------- */
-
-  H5Dwrite(dataset, h5type, locl_dspace, dataspace, dataset_xfer, buffer);
-  //
-  if (!MPIdata::get_rank()) {
-    // show the output mode that is actually being used
-    H5D_mpio_actual_io_mode_t actual_io_mode;
-    H5Pget_mpio_actual_io_mode(dataset_xfer, &actual_io_mode);
-    if (actual_io_mode == H5D_MPIO_NO_COLLECTIVE)
-      dprintf("H5D_MPIO_NO_COLLECTIVE");
-    else if (actual_io_mode == H5D_MPIO_CHUNK_INDEPENDENT)
-      dprintf("H5D_MPIO_CHUNK_INDEPENDENT");
-    else if (actual_io_mode == H5D_MPIO_CHUNK_COLLECTIVE)
-      dprintf("H5D_MPIO_CHUNK_COLLECTIVE");
-    else if (actual_io_mode == H5D_MPIO_CONTIGUOUS_COLLECTIVE)
-      dprintf("H5D_MPIO_CONTIGUOUS_COLLECTIVE");
-    else
-      dprintf("unrecognized output method");
-
-    // show the chunking that is actually used
-    H5D_mpio_actual_chunk_opt_mode_t actual_chunk_opt_mode;
-    H5Pget_mpio_actual_chunk_opt_mode(dataset_xfer, &actual_chunk_opt_mode);
-    if (actual_chunk_opt_mode == H5D_MPIO_NO_CHUNK_OPTIMIZATION)
-      dprintf("H5D_MPIO_NO_CHUNK_OPTIMIZATION");
-    else if (actual_chunk_opt_mode == H5D_MPIO_MULTI_CHUNK)
-      dprintf("H5D_MPIO_MULTI_CHUNK");
-    // else if(actual_chunk_opt_mode == H5D_MPIO_MULTI_CHUNK_NO_OPT)
-    //   dprintf("H5D_MPIO_MULTI_CHUNK_NO_OPT");
-    else if (actual_chunk_opt_mode == H5D_MPIO_LINK_CHUNK)
-      dprintf("H5D_MPIO_LINK_CHUNK");
-    else
-      dprintf("unrecognized chunking method");
-  }
-
-  delete[] buffer;
-
-  /* ------------------------------------------------------ */
-  /* Close dataset related variables created with H5*create */
-  /* ------------------------------------------------------ */
-
-  H5Pclose(dataset_xfer);
-  H5Dclose(dataset);
-  H5Sclose(locl_dspace);
-
-  /* ---------------------------------------------------- */
-  /* Close the remaining variables created with H5*create */
-  /* ---------------------------------------------------- */
-
-  delete[] stride;
-  delete[] count;
-  delete[] block;
-  delete[] offset;
-
-  return 0;
-}
-
-int PHDF5fileClass::WritePHDF5dataset(string grpname, string datasetname,
-                                      const_arr3_double data, int i0, int j0,
-                                      int k0, const hsize_t* gdim,
-                                      const hsize_t* ldim, const hsize_t* foff,
-                                      double scale) {
-  hid_t const h5type = H5T_NATIVE_DOUBLE;
-
-  const int nx = (int)ldim[0];
-  const int ny = (int)ldim[1];
-  const int nz = (int)ldim[2];
-
-  /* Copy data to buffer, starting from (i0, j0, k0) */
-
-  double* buffer = new double[nx * ny * nz];
-#pragma omp parallel for collapse(2) schedule(static)
-  for (int i = 0; i < nx; i++)
-    for (int j = 0; j < ny; j++)
-      for (int k = 0; k < nz; k++)
-        buffer[((size_t)i * ny + j) * nz + k] =
-            data[i + i0][j + j0][k + k0] * scale;
-
-  /* Set up hyperslab selection */
-
-  hsize_t stride[3] = {1, 1, 1};
-  hsize_t count[3] = {1, 1, 1};
-  hsize_t block[3] = {ldim[0], ldim[1], ldim[2]};
-  hsize_t offset[3] = {foff[0], foff[1], foff[2]};
-
-  hid_t glob_dspace = H5Screate_simple(ndim, gdim, NULL);
-  hid_t locl_dspace = H5Screate_simple(ndim, ldim, NULL);
-
-  /* Use the class-member chunk size (cell-grid interior block) for
-     consistent chunking across all ranks, even when the local write
-     size differs for upper-boundary processes. */
-  hid_t dataset_prop = H5Pcreate(H5P_DATASET_CREATE);
-  H5Pset_chunk(dataset_prop, ndim, chdim);
-
-  string dname = "/" + grpname + "/" + datasetname;
-  hid_t dataset = H5Dcreate2(file_id, dname.c_str(), h5type, glob_dspace,
-                             H5P_DEFAULT, dataset_prop, H5P_DEFAULT);
-  H5Pclose(dataset_prop);
-
-  hid_t dataspace = H5Dget_space(dataset);
-  H5Sselect_hyperslab(dataspace, H5S_SELECT_SET, offset, stride, count, block);
-
-  hid_t dataset_xfer = H5Pcreate(H5P_DATASET_XFER);
-#ifdef USING_PARALLEL_HDF5
-  H5Pset_dxpl_mpio(dataset_xfer, H5FD_MPIO_COLLECTIVE);
-#else
-  eprintf("FieldWriteMethod = phdf5 in the input file "
-          "requires setting USING_PARALLEL_HDF5 in ipicdefs.h");
-#endif
-
-  H5Dwrite(dataset, h5type, locl_dspace, dataspace, dataset_xfer, buffer);
-
-  delete[] buffer;
-  H5Pclose(dataset_xfer);
-  H5Sclose(dataspace);
-  H5Dclose(dataset);
-  H5Sclose(locl_dspace);
-  H5Sclose(glob_dspace);
-
-  return 0;
-}
-
-void PHDF5fileClass::ReadPHDF5param() {
-
-  herr_t status;
-  string dname;
-  int datadims[3];
-  double L[3];
-
-  dname = "/Parameters/ncell";
-  status = H5LTread_dataset_int(file_id, dname.c_str(), datadims);
-
-  dname = "/Parameters/LxLyLz";
-  status = H5LTread_dataset_double(file_id, dname.c_str(), L);
-
-  ndim = 3;
-  if (datadims[0] <= 1 || datadims[1] <= 1 || datadims[2] <= 1)
-    ndim = 2;
-
-  for (int i = 0; i < ndim; i++) {
-    dim[i] = datadims[i];
-    LxLyLz[i] = L[i];
-  }
-}
-
-void PHDF5fileClass::ReadPHDF5dataset_double(string datasetname,
-                                             arr3_double data) {
-
-  herr_t status;
-  double* filedata;
-
-  filedata = new double[dim[0] * dim[1] * dim[2]];
-
-  status = H5LTread_dataset_double(file_id, datasetname.c_str(), filedata);
-
-  for (int i = 0; i < dim[0]; i++)
-    for (int j = 0; j < dim[1]; j++)
-      for (int k = 0; k < dim[2]; k++)
-        data[i][j][k] = filedata[i + j * dim[2] + k * dim[1] * dim[0]];
-}
-
-int PHDF5fileClass::getPHDF5ncx() { return (int)dim[0]; }
-
-int PHDF5fileClass::getPHDF5ncy() {
-  if (ndim < 2)
-    return 1;
-  return (int)dim[1];
-}
-
-int PHDF5fileClass::getPHDF5ncz() {
-  if (ndim < 3)
-    return 1;
-  return (int)dim[2];
-}
-
-int PHDF5fileClass::getPHDF5ndim() { return ndim; }
-
 #endif

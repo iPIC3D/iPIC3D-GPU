@@ -3,9 +3,7 @@
 
 /**
  * @file HostFieldLoops.h
- * @brief OpenMP loop from the local nodes of the host field arrays, which are
- *        [i][j][k] with k contiguous, into an output buffer ordered with x
- *        fastest: the order of the VTK STRUCTURED_POINTS files.
+ * @brief Pack host fields in VTK (x fastest) or HDF5 (z fastest) order.
  */
 
 #include <algorithm>
@@ -39,6 +37,30 @@ void fillNodesXFastest(T* out, int lx, int ly, int lz, Sample&& sample,
             o[c] = store(v[c]);
         }
     }
+}
+
+/** Z-contiguous rows. A two-dimensional slab has one plane. */
+template <class T, class Fill>
+void fillRows(T* packed, int planes, int rows, int cols, Fill fill) {
+  if (!cols)
+    return;
+#pragma omp parallel for collapse(2) schedule(static)
+  for (int i = 0; i < planes; ++i)
+    for (int j = 0; j < rows; ++j)
+      fill(packed + (std::size_t(i) * rows + j) * cols, i, j);
+}
+
+template <class T, class Row>
+void packRows(T* packed, int planes, int rows, int cols, Row row,
+              double scale = 1.0) {
+  fillRows(packed, planes, rows, cols, [&](T* dst, int i, int j) {
+    const T* src = row(i, j);
+    if (scale == 1.0)
+      std::copy_n(src, cols, dst);
+    else
+      for (int k = 0; k < cols; ++k)
+        dst[k] = src[k] * scale;
+  });
 }
 
 #endif // HOST_FIELD_LOOPS_H

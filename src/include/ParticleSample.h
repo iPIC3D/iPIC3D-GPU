@@ -16,7 +16,6 @@
 #include <cassert>
 #include <cstddef>
 #include <type_traits>
-#include <vector>
 
 /** The particles of a species that a particle writer writes: the host copy
  *  of all of them (ParticleSoAHost) or of those that
@@ -58,14 +57,6 @@ inline ParticleView viewOf(const ParticleSoAHost& p) {
   view.id = p.getParticleIDall();
   view.hasID = p.tracksParticleID();
   return view;
-}
-
-/** Every particle of the ns host copies part[s]. */
-inline std::vector<ParticleView> viewsOf(ParticleSoAHost* const* part, int ns) {
-  std::vector<ParticleView> views(ns);
-  for (int s = 0; s < ns; s++)
-    views[s] = viewOf(*part[s]);
-  return views;
 }
 
 /** The particles of a species that ParticlesOutputTrackedFraction or

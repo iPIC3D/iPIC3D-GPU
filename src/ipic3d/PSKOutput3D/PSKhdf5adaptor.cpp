@@ -22,6 +22,7 @@
 #ifndef NO_HDF5
 #include "PSKhdf5adaptor.h"
 #include "BuildInfoHDF5.h"
+#include "HostFieldLoops.h"
 #include "errors.h"
 #include <algorithm>
 #include <array>
@@ -29,36 +30,38 @@
 
 using namespace PSK;
 
-void HDF5OutputAdaptor::open(const std::string& name) {
-  _hdf5_file_id =
-      H5Fcreate(name.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
-  if (_hdf5_file_id < 0) {
-    eprintf("Could not create %s", name.c_str());
-  }
-  iPic3D::build::writeHDF5Attributes(_hdf5_file_id);
-}
+void HDF5OutputAdaptor::open(const std::string& name) { openFile(name, false); }
 
 void HDF5OutputAdaptor::open_append(const std::string& name) {
-  H5E_BEGIN_TRY {
+  openFile(name, true);
+}
+
+void HDF5OutputAdaptor::openFile(const std::string& name, bool append) {
+  // A rank file normally exists on append. Create it exclusively if missing.
+  if (append) {
+    H5E_BEGIN_TRY {
+      _hdf5_file_id = H5Fopen(name.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    }
+    H5E_END_TRY;
+  }
+  if (!append || _hdf5_file_id < 0) {
     _hdf5_file_id =
-        H5Fcreate(name.c_str(), H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT);
-  }
-  H5E_END_TRY;
-  if (_hdf5_file_id >= 0) {
+        H5Fcreate(name.c_str(), append ? H5F_ACC_EXCL : H5F_ACC_TRUNC,
+                  H5P_DEFAULT, H5P_DEFAULT);
+    if (_hdf5_file_id < 0)
+      eprintf("Could not open %s for writing", name.c_str());
     iPic3D::build::writeHDF5Attributes(_hdf5_file_id);
-    return;
   }
-  _hdf5_file_id = H5Fopen(name.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
-  if (_hdf5_file_id < 0) {
-    eprintf("Could not open %s for append", name.c_str());
-  }
+  links_ = H5Pcreate(H5P_LINK_CREATE);
+  if (links_ < 0 || H5Pset_create_intermediate_group(links_, 1) < 0)
+    eprintf("Could not configure HDF5 groups for %s", name.c_str());
 }
 
 void HDF5OutputAdaptor::close() {
-  if (H5Fclose(_hdf5_file_id) < 0) {
-    eprintf("H5Fclose failed");
-  }
-  _hdf5_file_id = -1;
+  const auto status = H5Pclose(links_);
+  if (H5Fclose(_hdf5_file_id) < 0 || status < 0)
+    eprintf("Could not close HDF5 output");
+  _hdf5_file_id = links_ = -1;
 }
 
 /** The sizes of a Dimens as HDF5 takes them. */
@@ -76,29 +79,24 @@ void HDF5OutputAdaptor::write_dataset(const std::string& tag, hid_t type,
     eprintf("Missing HDF5 dataset name or dimensions");
   }
   const hid_t space = H5Screate_simple(dims.size(), dims.data(), nullptr);
-  const htri_t exists =
-      overwrite ? H5LTpath_valid(_hdf5_file_id, tag.c_str(), false) : 0;
-  if (space < 0 || exists < 0) {
+  if (space < 0)
     eprintf("Could not prepare HDF5 dataset %s", tag.c_str());
-  }
 
+  // A cycle normally adds a new dataset. Avoid a second path traversal
+  // for every component. Repeated metadata still requires a shape check.
   hid_t dataset;
-  if (exists) {
+  H5E_BEGIN_TRY {
+    dataset = H5Dcreate2(_hdf5_file_id, tag.c_str(), type, space, links_,
+                         H5P_DEFAULT, H5P_DEFAULT);
+  }
+  H5E_END_TRY;
+  if (dataset < 0 && overwrite) {
     dataset = H5Dopen2(_hdf5_file_id, tag.c_str(), H5P_DEFAULT);
-    const hid_t stored = H5Dget_space(dataset);
-    if (stored < 0 || H5Sextent_equal(stored, space) <= 0) {
+    const hid_t stored = dataset < 0 ? -1 : H5Dget_space(dataset);
+    if (stored < 0 || H5Sextent_equal(stored, space) <= 0)
       eprintf("Cannot overwrite HDF5 dataset %s with different dimensions",
               tag.c_str());
-    }
     H5Sclose(stored);
-  } else {
-    const hid_t links = H5Pcreate(H5P_LINK_CREATE);
-    if (H5Pset_create_intermediate_group(links, 1) < 0) {
-      eprintf("Could not configure HDF5 groups for %s", tag.c_str());
-    }
-    dataset = H5Dcreate2(_hdf5_file_id, tag.c_str(), type, space, links,
-                         H5P_DEFAULT, H5P_DEFAULT);
-    H5Pclose(links);
   }
   if (dataset < 0 ||
       H5Dwrite(dataset, type, space, H5S_ALL, H5P_DEFAULT, data) < 0 ||
@@ -150,19 +148,7 @@ void writeRows(HDF5OutputAdaptor& out, const std::string& tag,
   const int planes = rank == 3 ? dims[0] : 1;
   const int rows = dims[rank - 2], cols = dims[rank - 1];
   std::unique_ptr<T[]> packed(new T[dims.nels()]);
-  if (cols) {
-#pragma omp parallel for collapse(2) schedule(static)
-    for (int i = 0; i < planes; ++i)
-      for (int j = 0; j < rows; ++j) {
-        const T* src = row(i, j);
-        T* dst = packed.get() + (size_t(i) * rows + j) * cols;
-        if (scale == 1.0)
-          std::copy_n(src, cols, dst);
-        else
-          for (int k = 0; k < cols; ++k)
-            dst[k] = src[k] * scale;
-      }
-  }
+  packRows(packed.get(), planes, rows, cols, row, scale);
   out.write(tag, dims, packed.get());
 }
 
@@ -239,17 +225,6 @@ void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
   writeField(
       *this, tag, dims, {field.dim1(), field.dim2(), field.dim3()},
       [&](int i, int j, int k) { return &field.get(i, j, k); }, scale);
-}
-
-void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,
-                              int species, const_arr4_double field,
-                              double scale) {
-  if (species < 0 || size_t(species) >= field.dim1()) {
-    eprintf("Species index out of range for %s", tag.c_str());
-  }
-  writeField(
-      *this, tag, dims, {field.dim2(), field.dim3(), field.dim4()},
-      [&](int i, int j, int k) { return &field.get(species, i, j, k); }, scale);
 }
 
 void HDF5OutputAdaptor::write(const std::string& tag, const Dimens dims,

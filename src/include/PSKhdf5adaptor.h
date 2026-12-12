@@ -33,6 +33,9 @@ namespace PSK {
 class HDF5OutputAdaptor : public OutputAdaptor {
 
   hid_t _hdf5_file_id = -1;
+  hid_t links_ = -1;
+
+  void openFile(const std::string& name, bool append);
 
   /** Create the dataset and its parent groups. Overwritable datasets must
    *  retain their shape when written again. */
@@ -75,8 +78,6 @@ public:
              const std::vector<double>& d_array);
   void write(const std::string& objname, const Dimens dimens,
              const_arr3_double d_array, double scale = 1.0);
-  void write(const std::string& objname, const Dimens dimens, const int i,
-             const_arr4_double d_array, double scale = 1.0);
 
   void write(const std::string& objname, const Dimens dimens, double** d_array);
 

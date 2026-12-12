@@ -4,7 +4,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -40,8 +39,11 @@ void ensureOutputFolder(const std::string& relativePath) {
 
 std::string readTextFile(const std::string& path) {
   std::ifstream in(path, std::ios::binary);
-  return std::string((std::istreambuf_iterator<char>(in)),
-                     std::istreambuf_iterator<char>());
+  // An unreadable manifest (including a directory at its path) is
+  // unavailable. Stream extraction lets the caller try another slot.
+  std::ostringstream text;
+  text << in.rdbuf();
+  return text.str();
 }
 
 void replaceTextFile(const std::string& path, const std::string& text) {

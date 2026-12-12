@@ -27,7 +27,6 @@
 //   This class should provide a mechanism to avoid having
 //   repeatedly opening and closing the same file.
 // ===
-#include "OpenFaceSheath.h"
 #include "PSKOutput.h"
 #include "ipicfwd.h"
 #ifndef NO_HDF5
@@ -35,7 +34,7 @@
 #endif
 
 struct OutputTagConfig;
-struct RestartParticleCellMetadata;
+struct CheckpointOutput;
 
 using namespace PSK;
 
@@ -44,7 +43,6 @@ private:
 #ifndef NO_HDF5
   myOutputAgent<PSK::HDF5OutputAdaptor> hdf5_agent;
 #endif
-  int cartesian_rank;
   string output_file;
 
 public:
@@ -55,9 +53,9 @@ public:
    *  the files of another decomposition aside. With restartFiles (HDF5
    *  checkpoints), rank 0 writes settings.hdf in the restart root too. */
   void init_output_files(Collective* col, VCtopology3D* vct, Grid3DCU* grid,
-                         EMfields3D* EMf, ParticleSoAHost** part, int ns,
-                         ParticleSoAHost** testpart, int nstestpart,
-                         bool outputFiles, bool restartFiles, int firstCycle);
+                         EMfields3D* EMf, ParticleSoAHost** part,
+                         ParticleSoAHost** testpart, bool outputFiles,
+                         bool restartFiles, int firstCycle);
   /** The particle arrays of arrays of the given species at a cycle, from
    *  their views (the particles the output writes), into the output file of
    *  the rank. */
@@ -68,17 +66,7 @@ public:
    *  file of the rank. */
   void append_test_particles(const ParticleOutputArrays& arrays, int cycle);
   void append_field_moment_output(const OutputTagConfig& cfg, int cycle);
-  void
-  setRestartParticleCellMetadata(const RestartParticleCellMetadata* metadata);
-  // `cycle` is the restart label: the loop cycle to execute first after
-  // restart. The rank's carried planet charge (0 without a planet) goes into
-  // the dataset /planet_carried_charge, its sheath of the open-inflow faces
-  // (none if empty) into /sheath_layout and /sheath_state, the record of its
-  // zero-current outflow control (none if empty) into /outflow_current.
-  void append_restart(int cycle, const string& restartDir,
-                      double planetCarriedCharge,
-                      const SheathCheckpoint& sheath,
-                      const std::vector<double>& outflowCurrent);
+  void append_restart(const string& filePath, const CheckpointOutput& data);
 };
 
 #endif // OUTPUT_WRAPPER_FPP_H

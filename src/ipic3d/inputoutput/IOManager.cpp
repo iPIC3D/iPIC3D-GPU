@@ -4,20 +4,19 @@
  */
 
 #include "IOManager.h"
-#include "Alloc.h" // newArr3, newArr4, delArr3, delArr4
 #include "AsyncOutput.h"
 #include "BenchmarkMode.h"
+#include "CheckpointOutput.h"
 #include "Collective.h"
 #include "EMfields3D.h"
 #include "Grid3DCU.h"
 #include "MPIdata.h"
 #include "OutputTagConfig.h"
-#include "ParallelIO.h" // free VTK/PHDF5 write functions
+#include "ParallelIO.h"
 #include "Parameters.h"
 #include "ParticleSoAHost.h"
 #include "Profiler.h"
 #include "RestartMeshMetadata.h"
-#include "RestartParticleCellMetadata.h"
 #include "VCtopology3D.h"
 #include "debug.h" // eprintf, warning_printf
 
@@ -30,6 +29,7 @@
 
 #ifndef NO_HDF5
 #include "OutputWrapperFPP.h"
+#include "phdf5.h"
 #endif
 
 #ifdef USE_ADIOS2
@@ -82,17 +82,14 @@ private:
  *  slot, stays the one a restart reads. */
 class CheckpointJob final : public OutputJob {
 public:
-  CheckpointJob(RestartSlotManager& slots, RestartWriteTarget target,
+  CheckpointJob(RestartSlotManager& slots, RestartCheckpoint target,
                 MPI_Comm comm, std::function<void()> write)
       : slots_(slots), target_(std::move(target)), comm_(comm),
         write_(std::move(write)) {}
   string name() const override {
     return "checkpoint of cycle " + std::to_string(target_.cycle);
   }
-  void write() override {
-    if (write_)
-      write_();
-  }
+  void write() override { write_(); }
   bool finish(bool wait) override {
     if (barrier_ == MPI_REQUEST_NULL) // not started
       MPI_Ibarrier(comm_, &barrier_);
@@ -105,64 +102,36 @@ public:
     }
     if (!done)
       return false;
-    slots_.publishIfRoot(target_);
-    slots_.completeLocal(target_);
+    slots_.completeWrite(std::move(target_));
     return true;
   }
 
 private:
   RestartSlotManager& slots_;
-  RestartWriteTarget target_;
+  RestartCheckpoint target_;
   MPI_Comm comm_;
   std::function<void()> write_;
   MPI_Request barrier_ = MPI_REQUEST_NULL;
 };
 
-/** The particle and checkpoint backends of this build, by preference, by
- *  their name in the input file (ParticlesWriteMethod, RestartWriteMethod). */
-std::vector<string> builtFileBackends() {
-  std::vector<string> built;
-#ifdef USE_ADIOS2
-  built.push_back("adios2");
-#endif
-#ifndef NO_HDF5
-  built.push_back("shdf5");
-#endif
-  return built;
-}
-
-/** The backend of the input key, which asked for requested ("": the first
- *  of the build): requested if the build has it, else the first of the
- *  build, else none (""). With warn, a backend replaced or none is warned
- *  of, the data (what) written with another one or not at all; the run goes
- *  on. */
-string chooseFileBackend(const char* key, const string& requested, bool warn,
-                         const char* what) {
-  const std::vector<string> built = builtFileBackends();
-  if (built.empty()) {
-    if (warn)
-      warning_printf("this build has neither ADIOS2 nor HDF5 (compile with "
-                     "USE_ADIOS2=ON or USE_HDF5=ON): no %s are written",
-                     what);
-    return "";
-  }
-  for (const string& name : built)
-    if (name == requested)
-      return name;
-  if (warn && !requested.empty())
-    warning_printf("%s = %s is not in this build (compile with %s): the %s "
+// Only particle output and checkpoints permit fallback to another backend.
+const FileBackendInfo* chooseFileBackend(const char* key,
+                                         const FileBackendInfo* requested,
+                                         bool warn, const char* what) {
+  if (requested && requested->built)
+    return requested;
+  const auto* fallback = defaultFileBackend();
+  if (warn && !fallback) {
+    warning_printf("this build has neither ADIOS2 nor HDF5 (compile with "
+                   "USE_ADIOS2=ON or USE_HDF5=ON): no %s are written",
+                   what);
+  } else if (warn && requested) {
+    warning_printf("%s = %s is not in this build (compile with %s=ON): the %s "
                    "are written with %s",
-                   key, requested.c_str(),
-                   requested == "adios2" ? "USE_ADIOS2=ON" : "USE_HDF5=ON",
-                   what, built.front().c_str());
-  return built.front();
-}
-
-/** The particle or restart backend of a name of builtFileBackends(). */
-template <typename Backend> Backend fileBackend(const string& name) {
-  return name == "adios2"  ? Backend::ADIOS2
-         : name == "shdf5" ? Backend::SHDF5
-                           : Backend::NONE;
+                   key, requested->input, requested->buildOption, what,
+                   fallback->input);
+  }
+  return fallback;
 }
 
 } // namespace
@@ -172,17 +141,6 @@ template <typename Backend> Backend fileBackend(const string& name) {
 IOManager::IOManager() = default;
 
 IOManager::~IOManager() {
-  // Defensive diagnostic: if finalize() was not called (e.g. early abort),
-  // NBCVTK split-collective writes may still be in flight. We cannot safely
-  // issue MPI calls from a destructor (MPI may already be finalized, and
-  // these are collective operations), so just warn the user that the last
-  // output cycle may be truncated.
-  if (fieldreqcounter_ > 0 || momentreqcounter_ > 0) {
-    dprintf("IOManager: ~IOManager() found %d field and %d moment NBCVTK "
-            "writes still pending; finalize() was not called. "
-            "Last output cycle may be truncated.\n",
-            fieldreqcounter_, momentreqcounter_);
-  }
   // the writers finish their jobs before the backends they use go
   async_.reset();
 #ifndef NO_HDF5
@@ -191,102 +149,75 @@ IOManager::~IOManager() {
 #ifdef USE_ADIOS2
   delete adiosManager_;
 #endif
-  // Free VTK write buffers (delArr needs the first two dimensions)
-  if (fieldwritebuffer_ && fieldBufDim0_ > 0) {
-    delArr4(fieldwritebuffer_, fieldBufDim0_, localWriteNy_, localWriteNx_);
-  }
-  if (momentwritebuffer_ && momentBufDim0_ > 0) {
-    delArr3(momentwritebuffer_, momentBufDim0_, localWriteNy_);
-  }
 }
 
 // ======= Initialization =======
 
 void IOManager::init(Collective* col, VCtopology3D* vct, Grid3DCU* grid,
-                     EMfields3D* EMf, ParticleSoAHost** outputPart, int ns,
-                     ParticleSoAHost** testpart, int nstestpart,
-                     int first_cycle) {
+                     EMfields3D* EMf, ParticleSoAHost** outputPart,
+                     ParticleSoAHost** testpart, int first_cycle) {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
     return;
 
   // Store non-owning pointers
   col_ = col;
-  vct_ = vct;
-  grid_ = grid;
-  EMf_ = EMf;
   outputPart_ = outputPart;
-  testpart_ = testpart;
-  ns_ = ns;
-  nstestpart_ = nstestpart;
-  samples_.assign(ns, ParticleSample());
+  const int ns = col->getNs();
   async_ = std::make_unique<AsyncOutput>(col->getAsyncOutput());
   first_cycle_ = first_cycle;
-  restart_cycle_ = col->getRestartOutputCycle();
 
-  const string writeMethod = col->getFieldWriteMethod();
-
-  // Step 1: the field backend, FieldWriteMethod. The input checks
-  // (Collective::ReadInput) admit only the backends of this build; adios2,
-  // whose field output is not implemented, never reaches this.
-  if (writeMethod == "shdf5")
-    fieldBackend_ = FieldBackend::SHDF5;
-  else if (writeMethod == "pvtk")
-    fieldBackend_ = FieldBackend::PVTK;
-  else if (writeMethod == "nbcvtk")
-    fieldBackend_ = FieldBackend::NBCVTK;
-  else if (writeMethod == "phdf5")
-    fieldBackend_ = FieldBackend::PARALLEL_HDF5;
-  else if (writeMethod == "adios2")
-    fieldBackend_ = FieldBackend::ADIOS2;
-  else {
-    // Fatal: carrying on would silently drop all field output.
-    eprintf("Unknown FieldWriteMethod '%s' in the input file. "
-            "Valid options: shdf5, phdf5, pvtk, nbcvtk",
-            writeMethod.c_str());
+  const auto fields = col->getFieldBackend();
+  const bool rank0 = vct->getCartesian_rank() == 0;
+  if (col->particle_output_requested() && Parameters::get_doWriteOutput()) {
+    if (const auto* particles = chooseFileBackend(
+            "ParticlesWriteMethod", col->getParticlesWriteMethod(), rank0,
+            "particles")) {
+      particleBackend_ = particles->backend;
+      particleViews_.resize(ns);
+      for (int s : col->getParticlesOutputSpecies()) {
+        auto& arrays =
+            col->particleOutputSelected(s) ? sampleArrays_ : hostArrays_;
+        if (arrays.empty())
+          arrays.resize(ns);
+        arrays[s] = outputArraysOf(*col, s);
+      }
+      if (!sampleArrays_.empty())
+        samples_.resize(ns);
+    }
   }
 
-  // Steps 2 and 3: the particle and checkpoint backends,
-  // ParticlesWriteMethod and RestartWriteMethod (chooseFileBackend); rank 0
-  // warns when it writes such data.
-  const bool rank0 = vct->getCartesian_rank() == 0;
-  particleBackend_ = fileBackend<ParticleBackend>(chooseFileBackend(
-      "ParticlesWriteMethod", col->getParticlesWriteMethod(),
-      rank0 && col->particle_output_requested(), "particles"));
-  restartBackend_ = fileBackend<RestartBackend>(
-      chooseFileBackend("RestartWriteMethod", col->getRestartWriteMethod(),
-                        rank0 && restart_cycle_ > 0, "checkpoints"));
-
-  if (restartBackend_ != RestartBackend::NONE &&
-      (restart_cycle_ > 0 || col->getCallFinalize())) {
-    const RestartMeshMetadata restartMesh =
-        makeCurrentRestartMeshMetadata(col, vct, grid, ns);
+  const auto* restart = col->restartOutputRequested()
+                            ? chooseFileBackend("RestartWriteMethod",
+                                                col->getRestartWriteMethod(),
+                                                rank0, "checkpoints")
+                            : nullptr;
+  if (restart) {
+    checkpointViews_.resize(ns);
+    checkpointArrays_.assign(ns, ParticleOutputArrays::all());
+    const RestartMeshMetadata restartMesh = RestartMeshMetadata::from(*col);
     // Continue from the slot the restart read ("" for a fresh run): the next
-    // checkpoint goes to the other slot. The backend by its manifest name.
-    restartSlots_.init(col->getRestartDirName(),
-                       restartBackend_ == RestartBackend::ADIOS2 ? "adios2"
-                                                                 : "hdf5",
-                       vct->getCartesian_rank(), MPIdata::get_nprocs(),
-                       restartMesh, col->getRestartReadSlot());
+    // checkpoint goes to the other slot.
+    const auto* reader = col->restartReader();
+    restartSlots_.init(col->getRestartDirName(), restart,
+                       vct->getCartesian_rank(), restartMesh,
+                       reader ? &reader->checkpoint : nullptr);
     MPI_Comm_dup(MPIdata::get_PicGlobalComm(), &checkpointComm_);
   }
 
   // ======= HDF5 backend setup =======
   // test particles are written with serial HDF5 only, into the rank files
-  const bool testParticleOutput =
-      nstestpart > 0 && !col->testparticle_output_is_off();
+  const bool testParticleOutput = col->testParticleOutputRequested();
 #ifndef NO_HDF5
   {
     // the rank files: serial-HDF5 fields, particles or test particles
-    const bool rankFiles = fieldBackend_ == FieldBackend::SHDF5 ||
-                           (particleBackend_ == ParticleBackend::SHDF5 &&
-                            col->particle_output_requested()) ||
+    const bool rankFiles = fields == FieldBackend::SHDF5 ||
+                           particleBackend_ == FileBackend::SHDF5 ||
                            testParticleOutput;
-    // PHDF5 uses free functions; no OutputWrapperFPP is needed.
-    if (rankFiles || restartBackend_ == RestartBackend::SHDF5) {
+    if (rankFiles || restartSlots_.backend() == FileBackend::SHDF5) {
       outputWrapperFPP_ = new OutputWrapperFPP;
       outputWrapperFPP_->init_output_files(
-          col, vct, grid, EMf, outputPart, ns, testpart, nstestpart, rankFiles,
-          restartBackend_ == RestartBackend::SHDF5, first_cycle_);
+          col, vct, grid, EMf, outputPart, testpart, rankFiles,
+          restartSlots_.backend() == FileBackend::SHDF5, first_cycle_);
     }
   }
 #else
@@ -298,67 +229,20 @@ void IOManager::init(Collective* col, VCtopology3D* vct, Grid3DCU* grid,
 
   // ======= ADIOS2 backend setup =======
 #ifdef USE_ADIOS2
-  if (particleBackend_ == ParticleBackend::ADIOS2 ||
-      restartBackend_ == RestartBackend::ADIOS2 ||
-      fieldBackend_ == FieldBackend::ADIOS2) {
-    using namespace std::string_literals;
-    const string particleTag = particleBackend_ == ParticleBackend::ADIOS2 &&
-                                       col->particle_output_requested()
-                                   ? col->getPclOutputTag()
-                                   : ""s;
-
+  const bool adiosParticles = particleBackend_ == FileBackend::ADIOS2;
+  if (adiosParticles || restartSlots_.backend() == FileBackend::ADIOS2) {
     adiosManager_ = new ADIOS2IO::ADIOS2Manager();
-    adiosManager_->initOutputFiles(""s, particleTag, col, vct, grid, EMf,
-                                   outputPart, ns, testpart, nstestpart);
+    adiosManager_->initOutputFiles(adiosParticles, col, vct, grid, EMf);
   }
 #endif
 
-  // ======= VTK write-buffer setup =======
-  // Compute local write sizes: interior nodes + boundary node for upper
-  // processes
-  localWriteNx_ = grid->getNXN() - 3 + (vct->isXupper() ? 1 : 0);
-  localWriteNy_ = grid->getNYN() - 3 + (vct->isYupper() ? 1 : 0);
-  localWriteNz_ = grid->getNZN() - 3 + (vct->isZupper() ? 1 : 0);
-
-  if (!col->field_output_is_off()) {
-    const OutputTagConfig& cfg = col->getOutputConfig();
-
-    if (fieldBackend_ == FieldBackend::PVTK) {
-      // Vector buffer needed for B, E, and J vector writes
-      if (cfg.needsAnyField()) {
-        fieldBufDim0_ = localWriteNz_;
-        fieldwritebuffer_ =
-            newArr4(float, fieldBufDim0_, localWriteNy_, localWriteNx_, 3);
-      }
-      // Scalar buffer needed for rho, pressure tensor
-      if (cfg.needsAnyMoments()) {
-        momentBufDim0_ = localWriteNz_;
-        momentwritebuffer_ =
-            newArr3(float, momentBufDim0_, localWriteNy_, localWriteNx_);
-      }
-    } else if (fieldBackend_ == FieldBackend::NBCVTK) {
-      fieldreqcounter_ = 0;
-      momentreqcounter_ = 0;
-      int nFieldWrites = cfg.countFieldWrites();
-      int nMomentWrites = cfg.countMomentWrites();
-      if (nFieldWrites > 0) {
-        fieldBufDim0_ = localWriteNz_ * nFieldWrites;
-        fieldwritebuffer_ =
-            newArr4(float, fieldBufDim0_, localWriteNy_, localWriteNx_, 3);
-        fieldreqArr_.resize(nFieldWrites);
-        fieldfhArr_.resize(nFieldWrites);
-        fieldstsArr_.resize(nFieldWrites);
-      }
-      if (nMomentWrites > 0) {
-        momentBufDim0_ = localWriteNz_ * nMomentWrites;
-        momentwritebuffer_ =
-            newArr3(float, momentBufDim0_, localWriteNy_, localWriteNx_);
-        momentreqArr_.resize(nMomentWrites);
-        momentfhArr_.resize(nMomentWrites);
-        momentstsArr_.resize(nMomentWrites);
-      }
-    }
-  }
+  if (fields == FieldBackend::PVTK || fields == FieldBackend::NBCVTK)
+    vtk_ = std::make_unique<VTKWriter>(*grid, *EMf, *col, *vct);
+#ifdef PHDF5
+  if (fields == FieldBackend::PARALLEL_HDF5)
+    parallelHdf5_ =
+        std::make_unique<ParallelHdf5Writer>(*grid, *EMf, *col, *vct);
+#endif
 }
 
 // ======= Field output =======
@@ -368,9 +252,7 @@ void IOManager::writeFields(int cycle) {
     return;
   profiling::Range range(profiling::Region::WriteFields);
 
-  const OutputTagConfig& cfg = col_->getOutputConfig();
-
-  switch (fieldBackend_) {
+  switch (col_->getFieldBackend()) {
 
   // Serial HDF5 (one file per process).
   case FieldBackend::SHDF5:
@@ -380,88 +262,25 @@ void IOManager::writeFields(int cycle) {
     async_->submit(OutputLane::Hdf5,
                    std::make_unique<WriteJob>(
                        "field output of cycle " + std::to_string(cycle),
-                       [this, &cfg, cycle] {
-                         outputWrapperFPP_->append_field_moment_output(cfg,
-                                                                       cycle);
+                       [this, cycle] {
+                         outputWrapperFPP_->append_field_moment_output(
+                             col_->getOutputConfig(), cycle);
                        }),
                    kFieldBuffers);
 #endif
     break;
 
-  // Blocking collective MPI-IO VTK.
   case FieldBackend::PVTK:
-    if (cfg.needsAnyField())
-      WriteFieldsVTK(grid_, EMf_, col_, vct_, col_->getFieldOutputTag(), cycle,
-                     fieldwritebuffer_);
-    if (cfg.needsAnyMoments())
-      WriteMomentsVTK(grid_, EMf_, col_, vct_, col_->getMomentsOutputTag(),
-                      cycle, momentwritebuffer_);
-    if ((!cfg.JSpecies.empty() || cfg.writeJTot) && fieldwritebuffer_)
-      WriteMomentsJVTK(grid_, EMf_, col_, vct_, cycle, fieldwritebuffer_);
-    break;
-
-  // Non-blocking collective MPI-IO VTK.
   case FieldBackend::NBCVTK:
-    // Complete any pending writes from the previous cycle
-    if (!fieldreqArr_.empty()) {
-      if (fieldreqcounter_ > 0) {
-        for (int si = 0; si < fieldreqcounter_; si++) {
-          int ec = MPI_File_write_all_end(fieldfhArr_[si],
-                                          &fieldwritebuffer_[si][0][0][0],
-                                          &fieldstsArr_[si]);
-          if (ec != MPI_SUCCESS) {
-            char es[100];
-            int len, cls;
-            MPI_Error_class(ec, &cls);
-            MPI_Error_string(cls, es, &len);
-            dprintf("MPI_Waitall error at field output cycle %d  %d  %s\n",
-                    cycle, si, es);
-          } else {
-            MPI_File_close(&fieldfhArr_[si]);
-          }
-        }
-      }
-      fieldreqcounter_ = WriteFieldsVTKNonblk(
-          grid_, EMf_, col_, vct_, cycle, fieldwritebuffer_,
-          fieldreqArr_.data(), fieldfhArr_.data());
-    }
-
-    if (!momentreqArr_.empty()) {
-      if (momentreqcounter_ > 0) {
-        for (int si = 0; si < momentreqcounter_; si++) {
-          int ec = MPI_File_write_all_end(momentfhArr_[si],
-                                          &momentwritebuffer_[si][0][0],
-                                          &momentstsArr_[si]);
-          if (ec != MPI_SUCCESS) {
-            char es[100];
-            int len, cls;
-            MPI_Error_class(ec, &cls);
-            MPI_Error_string(cls, es, &len);
-            dprintf("MPI_Waitall error at moments output cycle %d  %d %s\n",
-                    cycle, si, es);
-          } else {
-            MPI_File_close(&momentfhArr_[si]);
-          }
-        }
-      }
-      momentreqcounter_ = WriteMomentsVTKNonblk(
-          grid_, EMf_, col_, vct_, cycle, momentwritebuffer_,
-          momentreqArr_.data(), momentfhArr_.data());
-    }
+    if (vtk_)
+      vtk_->write(cycle);
     break;
 
   // Parallel HDF5.
   case FieldBackend::PARALLEL_HDF5:
-#ifndef NO_HDF5
+#ifdef PHDF5
     async_->waitLane(OutputLane::Hdf5); // HDF5 is used by one thread
-    WriteOutputParallel(grid_, EMf_, col_, vct_, cycle, cfg);
-#endif
-    break;
-
-  // ADIOS2 field output.
-  case FieldBackend::ADIOS2:
-#ifdef USE_ADIOS2
-    adiosManager_->appendFieldOutput(cycle);
+    parallelHdf5_->write(cycle);
 #endif
     break;
 
@@ -477,42 +296,41 @@ void IOManager::writeParticles(int cycle) {
     return;
   profiling::Range range(profiling::Region::WriteParticles);
 
-  // the particles of each species written: those that
-  // ParticlesOutputTrackedFraction or ParticlesOutputMaxPerCell selects, else
-  // all of them
-  std::vector<ParticleView> views(ns_);
+  // beforeParticleCopy waits for the previous writer before the next
+  // output reuses these views and the underlying host buffers.
   for (const int s : col_->getParticlesOutputSpecies())
-    views[s] = col_->particleOutputSelected(s) ? samples_[s].view()
-                                               : viewOf(*outputPart_[s]);
+    particleViews_[s] = col_->particleOutputSelected(s)
+                            ? samples_[s].view()
+                            : viewOf(*outputPart_[s]);
   std::function<void()> write;
   switch (particleBackend_) {
 
-  case ParticleBackend::ADIOS2:
+  case FileBackend::ADIOS2:
 #ifdef USE_ADIOS2
-    write = [this, cycle, views] {
-      adiosManager_->appendParticleOutput(cycle, views);
+    write = [this, cycle] {
+      adiosManager_->appendParticleOutput(cycle, particleViews_);
     };
 #endif
     break;
 
-  case ParticleBackend::SHDF5:
+  case FileBackend::SHDF5:
 #ifndef NO_HDF5
     if (outputWrapperFPP_)
-      write = [this, cycle, views] {
+      write = [this, cycle] {
         outputWrapperFPP_->append_particles(
             col_->getParticlesOutputArrays(), cycle,
-            col_->getParticlesOutputSpecies(), views);
+            col_->getParticlesOutputSpecies(), particleViews_);
       };
 #endif
     break;
 
-  case ParticleBackend::NONE:
+  case FileBackend::NONE:
     break;
   }
   // from the host particle buffers (and samples), which keep the data until
   // written
   if (write)
-    async_->submit(laneOf(particleBackend_ == ParticleBackend::ADIOS2),
+    async_->submit(laneOf(particleBackend_ == FileBackend::ADIOS2),
                    std::make_unique<WriteJob>("particle output of cycle " +
                                                   std::to_string(cycle),
                                               std::move(write)),
@@ -525,12 +343,6 @@ void IOManager::writeTestParticles(int cycle) {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
     return;
   profiling::Range range(profiling::Region::WriteTestParticles);
-
-  if (nstestpart_ == 0)
-    return;
-
-  // SoA data is authoritative; no conversion is needed because all writers use
-  // SoA accessors.
 
 #ifndef NO_HDF5
   if (outputWrapperFPP_) {
@@ -546,14 +358,18 @@ void IOManager::writeTestParticles(int cycle) {
 // ======= Restart output =======
 
 void IOManager::writeRestart(int cycle, double planetCarriedCharge,
+                             const RestartParticleCellMetadata& cells,
                              SheathCheckpoint sheath,
                              std::vector<double> outflowCurrent) {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
     return;
   profiling::Range range(profiling::Region::WriteRestart);
 
-  if (restartBackend_ == RestartBackend::NONE)
+  if (restartSlots_.backend() == FileBackend::NONE)
     return;
+
+  if (!cells.valid || cells.species.size() != checkpointViews_.size())
+    eprintf("Incomplete restart particle cell metadata");
 
   // One checkpoint at a time: a checkpoint goes to the slot the run's
   // previous one is not in, known once that one is published.
@@ -561,49 +377,40 @@ void IOManager::writeRestart(int cycle, double planetCarriedCharge,
 
   // Rank 0 removes the slot's manifest; only then may the ranks replace
   // their files, so an interrupted write leaves a slot marked incomplete.
-  RestartWriteTarget target = restartSlots_.beginWrite(cycle);
+  RestartCheckpoint target = restartSlots_.beginWrite(cycle);
 #ifndef NO_MPI
   MPI_Barrier(MPIdata::get_PicGlobalComm());
 #endif
-  restartSlots_.prepareRankFile(target);
-
-  std::function<void()> write;
-  switch (restartBackend_) {
-
-  case RestartBackend::ADIOS2:
+  const auto path = restartSlots_.prepareRankFile(target);
+  for (const int s : col_->getAllSpecies())
+    checkpointViews_[s] = viewOf(*outputPart_[s]);
+  auto write = [this, path,
+                data = CheckpointOutput{
+                    cycle, planetCarriedCharge, checkpointViews_, cells,
+                    std::move(sheath), std::move(outflowCurrent)}] {
 #ifdef USE_ADIOS2
-    write = [this, cycle, dir = target.dataDir, planetCarriedCharge,
-             sheath = std::move(sheath),
-             outflowCurrent = std::move(outflowCurrent)] {
-      adiosManager_->writeRestartOutput(cycle, dir, planetCarriedCharge, sheath,
-                                        outflowCurrent);
-    };
+    if (restartSlots_.backend() == FileBackend::ADIOS2) {
+      adiosManager_->writeRestartOutput(path, data);
+      return;
+    }
 #endif
-    break;
-
-  case RestartBackend::SHDF5:
 #ifndef NO_HDF5
-    if (outputWrapperFPP_)
-      write = [this, cycle, dir = target.dataDir, planetCarriedCharge,
-               sheath = std::move(sheath),
-               outflowCurrent = std::move(outflowCurrent)] {
-        outputWrapperFPP_->append_restart(cycle, dir, planetCarriedCharge,
-                                          sheath, outflowCurrent);
-      };
+    if (restartSlots_.backend() == FileBackend::SHDF5) {
+      outputWrapperFPP_->append_restart(path, data);
+      return;
+    }
 #endif
-    break;
-
-  case RestartBackend::NONE:
-    break;
-  }
+    eprintf("No checkpoint writer for %s", path.c_str());
+  };
 
   // From the host particle buffers (and cell metadata) and field arrays,
   // which keep the data until written; published once every rank has
   // closed its new rank file (CheckpointJob).
-  async_->submit(laneOf(restartBackend_ == RestartBackend::ADIOS2),
-                 std::make_unique<CheckpointJob>(
-                     restartSlots_, target, checkpointComm_, std::move(write)),
-                 kParticleBuffers | kFieldBuffers);
+  async_->submit(
+      laneOf(restartSlots_.backend() == FileBackend::ADIOS2),
+      std::make_unique<CheckpointJob>(restartSlots_, std::move(target),
+                                      checkpointComm_, std::move(write)),
+      kParticleBuffers | kFieldBuffers);
 }
 
 // ======= Finalization =======
@@ -633,7 +440,8 @@ void IOManager::finalize() {
   // Drain any in-flight NBCVTK split-collective writes from the last output
   // cycle. Must run before MPI_Finalize and is collective on the file's
   // communicator; c_Solver::Finalize() guarantees both.
-  drainNBCVTKPending();
+  if (vtk_)
+    vtk_->finalize();
 #ifdef USE_ADIOS2
   if (adiosManager_)
     adiosManager_->closeOutputFiles();
@@ -656,135 +464,30 @@ void IOManager::beforeFieldCopy() {
     async_->waitForReaders(kFieldBuffers);
 }
 
-void IOManager::drainNBCVTKPending() {
-  if (fieldBackend_ != FieldBackend::NBCVTK)
-    return;
-
-  if (fieldreqcounter_ > 0 && !fieldreqArr_.empty()) {
-    for (int si = 0; si < fieldreqcounter_; ++si) {
-      int ec = MPI_File_write_all_end(
-          fieldfhArr_[si], &fieldwritebuffer_[si][0][0][0], &fieldstsArr_[si]);
-      if (ec != MPI_SUCCESS) {
-        char es[100];
-        int len, cls;
-        MPI_Error_class(ec, &cls);
-        MPI_Error_string(cls, es, &len);
-        dprintf(
-            "MPI_File_write_all_end error during NBCVTK field drain  %d  %s\n",
-            si, es);
-      } else {
-        MPI_File_close(&fieldfhArr_[si]);
-      }
-    }
-    fieldreqcounter_ = 0;
-  }
-
-  if (momentreqcounter_ > 0 && !momentreqArr_.empty()) {
-    for (int si = 0; si < momentreqcounter_; ++si) {
-      int ec = MPI_File_write_all_end(
-          momentfhArr_[si], &momentwritebuffer_[si][0][0], &momentstsArr_[si]);
-      if (ec != MPI_SUCCESS) {
-        char es[100];
-        int len, cls;
-        MPI_Error_class(ec, &cls);
-        MPI_Error_string(cls, es, &len);
-        dprintf(
-            "MPI_File_write_all_end error during NBCVTK moment drain  %d  %s\n",
-            si, es);
-      } else {
-        MPI_File_close(&momentfhArr_[si]);
-      }
-    }
-    momentreqcounter_ = 0;
-  }
-}
-
 // ======= Scheduling query =======
 
 bool IOManager::needsFieldOutput(int cycle) const {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
     return false;
 
-  if (fieldBackend_ == FieldBackend::NONE || !Parameters::get_doWriteOutput() ||
-      col_->field_output_is_off())
-    return false;
-
-  const OutputTagConfig& cfg = col_->getOutputConfig();
-  if (!cfg.needsAnyField() && !cfg.needsAnyMoments())
-    return false;
-
-  return cycle % col_->getFieldOutputCycle() == 0 || cycle == first_cycle_;
+  return col_ && Parameters::get_doWriteOutput() &&
+         col_->fieldOutputDue(cycle, first_cycle_);
 }
 
 bool IOManager::needsParticleOutput(int cycle) const {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
     return false;
 
-  return particleBackend_ != ParticleBackend::NONE &&
-         col_->particle_output_requested() && Parameters::get_doWriteOutput() &&
+  return particleBackend_ != FileBackend::NONE &&
          cycle % col_->getParticlesOutputCycle() == 0;
 }
 
-bool IOManager::needsParticleSync(int cycle) const {
-  if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
-    return false;
-
-  return needsRestartParticleSync(cycle) || needsParticleOutput(cycle);
+bool IOManager::needsRestartOutput(int cycle) const {
+  return restartSlots_.backend() != FileBackend::NONE &&
+         cycle % col_->getRestartOutputCycle() == 0;
 }
 
-FieldOutputArrays IOManager::hostFields(int cycle) const {
-  if (needsRestartParticleSync(cycle))
-    return FieldOutputArrays::all();
-  if (!needsFieldOutput(cycle))
-    return {};
-  const OutputTagConfig& cfg = col_->getOutputConfig();
-  auto arrays = fieldOutputArraysOf(cfg);
-  if (cfg.writeJTot) {
-    // Parallel HDF5 builds the total from the host species arrays. The serial
-    // HDF5 and VTK writers consume the total already computed on the GPU.
-    const bool sumOnHost = fieldBackend_ == FieldBackend::PARALLEL_HDF5;
-    arrays.J = !sumOnHost;
-    arrays.speciesJ = sumOnHost || !cfg.JSpecies.empty();
-  }
-  return arrays;
-}
-
-std::vector<ParticleOutputArrays> IOManager::hostParticles(int cycle) const {
-  if (needsRestartParticleSync(cycle))
-    return std::vector<ParticleOutputArrays>(ns_, ParticleOutputArrays::all());
-  return particleOutputArrays(cycle, false);
-}
-
-std::vector<ParticleOutputArrays> IOManager::sampledParticles(int cycle) const {
-  return particleOutputArrays(cycle, true);
-}
-
-std::vector<ParticleOutputArrays>
-IOManager::particleOutputArrays(int cycle, bool selected) const {
-  std::vector<ParticleOutputArrays> arrays(ns_);
-  if (needsParticleOutput(cycle))
-    for (const int s : col_->getParticlesOutputSpecies())
-      if (col_->particleOutputSelected(s) == selected)
-        arrays[s] = outputArraysOf(*col_, s);
-  return arrays;
-}
-
-bool IOManager::needsRestartParticleSync(int cycle) const {
-  if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
-    return false;
-
-  return restartBackend_ != RestartBackend::NONE && restart_cycle_ > 0 &&
-         cycle % restart_cycle_ == 0;
-}
-
-void IOManager::setRestartParticleCellMetadata(
-    const RestartParticleCellMetadata* metadata) {
-#ifndef NO_HDF5
-  if (outputWrapperFPP_)
-    outputWrapperFPP_->setRestartParticleCellMetadata(metadata);
-#endif
-#ifdef USE_ADIOS2
-  if (adiosManager_)
-    adiosManager_->setRestartParticleCellMetadata(metadata);
-#endif
+bool IOManager::needsFinalCheckpoint() const {
+  return restartSlots_.backend() != FileBackend::NONE &&
+         col_->getCallFinalize() && Parameters::get_doWriteOutput();
 }

@@ -254,17 +254,11 @@ void ParticleSoAHost::loadOnHost(const loading::Initial& load, Field& fields) {
  * @brief Load this species from the restart file into the host SoA arrays.
  */
 void ParticleSoAHost::restartLoad() {
-  col_->read_particles_restart(vct_, speciesNumber_, u, v, w, q, x, y, z, id);
-  if (!trackParticleID_) {
-    id.clear();
-    return;
-  }
-
-  const int saved = id.size();
-  id.resize(getNOP());
-  for (int i = saved; i < getNOP(); ++i)
-    id[i] = PARTICLE_ID_INVALID;
-  particleIDGenerator_.restoreIDs(id.getList(), getNOP(), mpiComm_);
+  col_->restartReader()->readParticles(vct_, speciesNumber_, u, v, w, q, x, y,
+                                       z, id, trackParticleID_);
+  // The reader fills missing ID columns with PARTICLE_ID_INVALID.
+  if (trackParticleID_)
+    particleIDGenerator_.restoreIDs(id.getList(), getNOP(), mpiComm_);
 }
 
 // ======= Diagnostics =======

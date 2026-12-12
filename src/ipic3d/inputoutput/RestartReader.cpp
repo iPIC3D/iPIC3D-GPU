@@ -15,12 +15,15 @@
 #include "MPIdata.h"
 #include "OpenFaceSheath.h"
 #include "OutflowCurrent.h"
+#include "OutputBackend.h"
+#include "OutputTagConfig.h"
 #include "RestartRemapPlan.h"
 #include "VCtopology3D.h"
 #include "debug.h"    // eprintf
 #include "ipicdefs.h" // DVECWIDTH
 #include "ipichdf5.h" // HDF5 headers (guarded by NO_HDF5)
 #include "ipicmath.h" // roundup_to_multiple
+#include "restartOutputFiles.h"
 
 #include <algorithm>
 #include <array>
@@ -30,6 +33,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -40,24 +44,6 @@
 using std::string;
 
 namespace {
-
-RestartMeshMetadata
-makeDestinationMeshForRestart(const RestartMeshMetadata& source,
-                              const VCtopology3D* vct) {
-  RestartMeshMetadata destination = source;
-  destination.xlen = vct->getXLEN();
-  destination.ylen = vct->getYLEN();
-  destination.zlen = vct->getZLEN();
-  destination.nranks = vct->getNprocs();
-  destination.periodicX = vct->getPERIODICX();
-  destination.periodicY = vct->getPERIODICY();
-  destination.periodicZ = vct->getPERIODICZ();
-  destination.periodicParticleX = vct->getPERIODICX_P();
-  destination.periodicParticleY = vct->getPERIODICY_P();
-  destination.periodicParticleZ = vct->getPERIODICZ_P();
-  destination.valid = true;
-  return destination;
-}
 
 void validateDestinationGrid(const RestartRemapPlan& plan, const Grid* grid) {
   const RestartRankBox& destination = plan.destinationBox();
@@ -75,25 +61,12 @@ void validateDestinationGrid(const RestartRemapPlan& plan, const Grid* grid) {
   }
 }
 
-std::string restartRankFilePath(const std::string& restartDir,
-                                const std::string& backend, int rank) {
-  return restartDir + "/" + RestartSlotManager::rankFileName(backend, rank);
-}
-
-std::string restartBackendLabel(const std::string& backend) {
-  if (backend == "adios2")
-    return "ADIOS2";
-  if (backend == "hdf5")
-    return "HDF5";
-  return backend;
-}
-
 void printRestartReadSignature(const char* objectName,
-                               const std::string& backend,
+                               const FileBackendInfo* format,
                                const char* remapKind, int cycle) {
-  std::cout << "[*] " << objectName << " Restarting ("
-            << restartBackendLabel(backend) << ") with " << remapKind
-            << " remap from cycle label: " << cycle << std::endl;
+  std::cout << "[*] " << objectName << " Restarting (" << format->label
+            << ") with " << remapKind << " remap from cycle label: " << cycle
+            << std::endl;
 }
 
 size_t boxValueCount(const RestartBox3D& box) {
@@ -102,7 +75,7 @@ size_t boxValueCount(const RestartBox3D& box) {
 }
 
 template <typename T>
-void scatterActiveNodeBufferToGuardedArray(const RestartNodeCopy& copy,
+void scatterActiveNodeBufferToGuardedArray(const RestartCopy& copy,
                                            const T* src, arr3_double dst) {
   size_t index = 0;
   const auto nx_ = copy.destinationLocal.nx();
@@ -124,34 +97,71 @@ void scatterActiveNodeBufferToGuardedArray(const RestartNodeCopy& copy,
 
 struct ParticleReadSpan {
   int sourceRank = 0;
-  long long offset = 0;
-  long long count = 0;
+  size_t offset = 0;
+  size_t count = 0;
+  size_t sourceSize = 0;
 };
 
-struct RestartParticleChunkBuffers {
-  std::vector<double> u;
-  std::vector<double> v;
-  std::vector<double> w;
-  std::vector<double> q;
-  std::vector<double> x;
-  std::vector<double> y;
-  std::vector<double> z;
-  std::vector<cudaPclType_ID> id;
+// Open and validate each column once per source. A refined X split can
+// produce a separate span for every Y/Z row of that source.
+struct ParticleReadGroup {
+  const ParticleReadSpan *first, *end;
+  size_t count = 0;
 
-  void resize(size_t count, bool trackParticleID) {
-    u.resize(count);
-    v.resize(count);
-    w.resize(count);
-    q.resize(count);
-    x.resize(count);
-    y.resize(count);
-    z.resize(count);
-    if (trackParticleID) {
-      id.resize(count);
-      std::fill(id.begin(), id.end(), PARTICLE_ID_INVALID);
-    } else {
-      id.clear();
+  template <class Read> void forEachChunk(Read read) const {
+    constexpr size_t limit = 1u << 20;
+    size_t dst = 0;
+    for (auto span = first; span != end; ++span) {
+      for (size_t i = 0; i < span->count;) {
+        const auto n = std::min(limit, span->count - i);
+        read(dst, span->offset + i, n);
+        dst += n;
+        i += n;
+      }
     }
+  }
+
+  // A hyperslab may fit even when a column belongs to a different
+  // particle population. Validate the full extent of every column read.
+  template <class Shape>
+  void checkColumn(const std::string& name, const Shape& dims) const {
+    if (dims.size() != 1 || dims[0] != first->sourceSize)
+      eprintf("Incorrect particle column size for %s on restart rank %d "
+              "(expected %zu)",
+              name.c_str(), first->sourceRank, first->sourceSize);
+  }
+};
+
+// The readers issue synchronous selections directly into the aligned host
+// arrays. Only legacy floating-point IDs need a temporary conversion buffer.
+struct ParticleDestination {
+  vector_double &u, &v, &w, &q, &x, &y, &z;
+  vector_cudaPclType_ID& id;
+  bool trackIDs;
+  size_t begin = 0;
+
+  void resize(long long total) {
+    if (total > std::numeric_limits<int>::max() - (DVECWIDTH - 1))
+      eprintf("ERROR: restart particle count exceeds int-supported "
+              "ParticleSoAHost size");
+    const int count = static_cast<int>(total);
+    const int capacity = roundup_to_multiple(count, DVECWIDTH);
+    ParticleOutputArrays::all().forEach(
+        *this, trackIDs, [&](const char*, const char*, auto& column) {
+          column.reserve(capacity);
+          column.resize(count);
+        });
+    if (!trackIDs)
+      id.clear();
+  }
+
+  template <class Read> void readColumns(size_t count, Read read) {
+    ParticleOutputArrays::all().forEach(
+        *this, trackIDs,
+        [&](const char* hdf5, const char* adios, auto& column) {
+          read(hdf5, adios, &column[begin]);
+        });
+    begin += count;
   }
 };
 
@@ -160,22 +170,9 @@ int activeCellLinearIndex(int ix, int iy, int iz,
   return ix + iy * dims[0] + iz * dims[0] * dims[1];
 }
 
-void validateSourceActiveCellDims(const RestartCellCopy& copy,
-                                  const RestartMeshMetadata& sourceMesh,
-                                  const std::array<int, 3>& dims) {
-  const RestartRankBox sourceBox =
-      restartRankBoxFor(sourceMesh, copy.sourceRank);
-  if (dims[0] != sourceBox.activeCells.nx() ||
-      dims[1] != sourceBox.activeCells.ny() ||
-      dims[2] != sourceBox.activeCells.nz()) {
-    eprintf("ERROR: restart particle active-cell metadata dimensions "
-            "do not match the source rank active-cell box");
-  }
-}
-
 void appendMergedSpan(std::vector<ParticleReadSpan>& spans,
                       const ParticleReadSpan& span) {
-  if (span.count <= 0)
+  if (span.count == 0)
     return;
 
   if (!spans.empty()) {
@@ -190,47 +187,62 @@ void appendMergedSpan(std::vector<ParticleReadSpan>& spans,
   spans.push_back(span);
 }
 
-void appendParticleSpansForCopy(const RestartCellCopy& copy,
-                                const std::array<int, 3>& activeCellDims,
-                                const std::vector<int>& cellOffsets,
-                                const std::vector<int>& cellCounts,
-                                std::vector<ParticleReadSpan>& spans) {
-  const int expectedCells =
-      activeCellDims[0] * activeCellDims[1] * activeCellDims[2];
-  if (static_cast<int>(cellOffsets.size()) != expectedCells ||
-      static_cast<int>(cellCounts.size()) != expectedCells) {
-    eprintf("ERROR: restart particle cell metadata size mismatch");
-  }
-
-  for (int iz = copy.sourceLocal.z.begin; iz < copy.sourceLocal.z.end; ++iz) {
-    for (int iy = copy.sourceLocal.y.begin; iy < copy.sourceLocal.y.end; ++iy) {
-      const int firstCell = activeCellLinearIndex(copy.sourceLocal.x.begin, iy,
-                                                  iz, activeCellDims);
-      const int lastCell = activeCellLinearIndex(copy.sourceLocal.x.end - 1, iy,
-                                                 iz, activeCellDims);
-
-      const long long begin = cellOffsets[firstCell];
-      const long long end =
-          static_cast<long long>(cellOffsets[lastCell]) + cellCounts[lastCell];
-
-      ParticleReadSpan span;
-      span.sourceRank = copy.sourceRank;
-      span.offset = begin;
-      span.count = end - begin;
-      appendMergedSpan(spans, span);
-    }
-  }
-}
-
 struct RestartParticleCellLayout {
   std::array<int, 3> activeCellDims = {{0, 0, 0}};
   std::vector<int> offsets;
   std::vector<int> counts;
+  size_t sourceSize = 0;
 
-  size_t activeCellCount() const {
-    return static_cast<size_t>(activeCellDims[0]) *
-           static_cast<size_t>(activeCellDims[1]) *
-           static_cast<size_t>(activeCellDims[2]);
+  template <class Source>
+  void read(Source& source, const RestartRankBox& box,
+            const ParticleDatasets& names, FileBackend backend) {
+    source.readInts(ParticleDatasets::dimensions(backend), activeCellDims);
+    const auto& cellsBox = box.activeCells;
+    if (activeCellDims !=
+        std::array<int, 3>{cellsBox.nx(), cellsBox.ny(), cellsBox.nz()})
+      eprintf("Restart cell dimensions do not match source rank %d", box.rank);
+    const size_t cells = static_cast<size_t>(activeCellDims[0]) *
+                         activeCellDims[1] * activeCellDims[2];
+    offsets.resize(cells);
+    counts.resize(cells);
+    source.readInts(names.path(names.offsets), offsets);
+    source.readInts(names.path(names.counts), counts);
+    // Each X row is read as one contiguous span. Validate all cells before
+    // using the endpoints, or a corrupt count can silently discard a row.
+    long long expected = 0;
+    for (size_t i = 0; i < cells; ++i) {
+      if (counts[i] < 0 || offsets[i] != expected)
+        eprintf(
+            "Invalid particle offset or count on restart rank %d at cell %zu",
+            box.rank, i);
+      expected += counts[i];
+    }
+    // No next offset exists for the last cell. Check the column extent
+    // before allocating storage from the reported count.
+    sourceSize = static_cast<size_t>(expected);
+    if (!source.matchesSize(names, sourceSize))
+      eprintf("Particle count disagrees with X column on restart rank %d",
+              box.rank);
+  }
+
+  void appendSpans(const RestartCopy& copy,
+                   std::vector<ParticleReadSpan>& spans) const {
+    for (int iz = copy.sourceLocal.z.begin; iz < copy.sourceLocal.z.end; ++iz) {
+      for (int iy = copy.sourceLocal.y.begin; iy < copy.sourceLocal.y.end;
+           ++iy) {
+        const int firstCell = activeCellLinearIndex(copy.sourceLocal.x.begin,
+                                                    iy, iz, activeCellDims);
+        const int lastCell = activeCellLinearIndex(copy.sourceLocal.x.end - 1,
+                                                   iy, iz, activeCellDims);
+
+        const size_t begin = offsets[firstCell];
+        const size_t end =
+            static_cast<size_t>(offsets[lastCell]) + counts[lastCell];
+
+        appendMergedSpan(spans,
+                         {copy.sourceRank, begin, end - begin, sourceSize});
+      }
+    }
   }
 };
 
@@ -241,965 +253,415 @@ long long totalParticleSpanCount(const std::vector<ParticleReadSpan>& spans) {
   return total;
 }
 
-void resizeParticleVectors(long long totalParticles, vector_double& u,
-                           vector_double& v, vector_double& w, vector_double& q,
-                           vector_double& x, vector_double& y, vector_double& z,
-                           vector_cudaPclType_ID& id, bool trackParticleID) {
-  if (totalParticles > std::numeric_limits<int>::max()) {
-    eprintf("ERROR: restart particle count exceeds int-supported "
-            "ParticleSoAHost size");
-  }
+// Selection geometry and storage order are identical for both formats.
+template <class Shape> struct FieldSelection {
+  using Size = typename Shape::value_type;
+  Shape shape, start, count;
 
-  const int nop = static_cast<int>(totalParticles);
-  const int padded_nop = roundup_to_multiple(nop, DVECWIDTH);
+  FieldSelection(const RestartBox3D& nodes, const RestartBox3D& local)
+      : shape{Size(nodes.nx()), Size(nodes.ny()), Size(nodes.nz())},
+        start{Size(local.x.begin), Size(local.y.begin), Size(local.z.begin)},
+        count{Size(local.nx()), Size(local.ny()), Size(local.nz())} {}
+};
 
-  u.reserve(padded_nop);
-  v.reserve(padded_nop);
-  w.reserve(padded_nop);
-  q.reserve(padded_nop);
-  x.reserve(padded_nop);
-  y.reserve(padded_nop);
-  z.reserve(padded_nop);
-  if (trackParticleID)
-    id.reserve(padded_nop);
-
-  u.resize(nop);
-  v.resize(nop);
-  w.resize(nop);
-  q.resize(nop);
-  x.resize(nop);
-  y.resize(nop);
-  z.resize(nop);
-  if (trackParticleID) {
-    id.resize(nop);
-  } else {
-    id.clear();
-  }
-}
-
-void copyChunkToParticleVectors(const RestartParticleChunkBuffers& buffers,
-                                size_t count, long long destinationOffset,
-                                vector_double& u, vector_double& v,
-                                vector_double& w, vector_double& q,
-                                vector_double& x, vector_double& y,
-                                vector_double& z, vector_cudaPclType_ID& id,
-                                bool trackParticleID) {
-  const size_t dst = static_cast<size_t>(destinationOffset);
-  std::copy_n(buffers.u.data(), count, &u[dst]);
-  std::copy_n(buffers.v.data(), count, &v[dst]);
-  std::copy_n(buffers.w.data(), count, &w[dst]);
-  std::copy_n(buffers.q.data(), count, &q[dst]);
-  std::copy_n(buffers.x.data(), count, &x[dst]);
-  std::copy_n(buffers.y.data(), count, &y[dst]);
-  std::copy_n(buffers.z.data(), count, &z[dst]);
-  if (trackParticleID) {
-    std::copy_n(buffers.id.data(), count, &id[dst]);
-  }
-}
-
-constexpr long long kRestartParticleChunkSize = 1LL << 20;
-
-template <typename ReadChunk>
-void readParticleSpanChunks(const ParticleReadSpan& span,
-                            RestartParticleChunkBuffers& buffers,
-                            long long& destinationOffset, vector_double& u,
-                            vector_double& v, vector_double& w,
-                            vector_double& q, vector_double& x,
-                            vector_double& y, vector_double& z,
-                            vector_cudaPclType_ID& id, bool trackParticleID,
-                            ReadChunk readChunk) {
-  long long remaining = span.count;
-  long long sourceOffset = span.offset;
-  while (remaining > 0) {
-    const size_t chunk = static_cast<size_t>(
-        std::min<long long>(remaining, kRestartParticleChunkSize));
-
-    readChunk(sourceOffset, chunk, buffers);
-    copyChunkToParticleVectors(buffers, chunk, destinationOffset, u, v, w, q, x,
-                               y, z, id, trackParticleID);
-
-    sourceOffset += static_cast<long long>(chunk);
-    destinationOffset += static_cast<long long>(chunk);
-    remaining -= static_cast<long long>(chunk);
-  }
+template <class Read>
+void readLegacyIDs(const std::string& key, const ParticleReadGroup& group,
+                   cudaPclType_ID* column, Read read) {
+  std::vector<double> legacy;
+  group.forEachChunk([&](size_t dst, size_t offset, size_t n) {
+    legacy.resize(n);
+    read(legacy.data(), offset, n);
+    for (size_t i = 0; i < n; ++i) {
+      const auto id = legacy[i];
+      if (!(id >= 0 && id < static_cast<double>(PARTICLE_ID_INVALID)) ||
+          std::trunc(id) != id)
+        eprintf("Invalid legacy particle ID in %s", key.c_str());
+      column[dst + i] = static_cast<cudaPclType_ID>(id);
+    }
+  });
 }
 
 #ifdef USE_ADIOS2
+class AdiosRankFile {
+  adios2::ADIOS adios_;
+  adios2::IO io_;
+  adios2::Engine engine_;
 
-std::string dimsToString(const adios2::Dims& dims) {
-  std::stringstream ss;
-  ss << "{";
-  for (size_t i = 0; i < dims.size(); ++i) {
-    if (i > 0)
-      ss << ", ";
-    ss << dims[i];
+public:
+  using Shape = adios2::Dims;
+  static constexpr bool adios = true;
+  static constexpr auto cycleName = RestartCheckpoint::adiosCycleName;
+
+  explicit AdiosRankFile(const std::string& file)
+      : io_(adios_.DeclareIO("Restart")) {
+    io_.SetEngine(kAdiosEngine);
+    engine_ = io_.Open(file, adios2::Mode::Read);
+    const auto steps = engine_.Steps();
+    if (!steps)
+      eprintf("No readable ADIOS2 restart step in %s", file.c_str());
+    for (size_t step = 0; step < steps; ++step) {
+      if (engine_.BeginStep() != adios2::StepStatus::OK)
+        eprintf("Cannot read ADIOS2 restart step in %s", file.c_str());
+      if (step + 1 < steps)
+        engine_.EndStep();
+    }
   }
-  ss << "}";
-  return ss.str();
-}
 
-bool beginLastAdiosStep(adios2::Engine& engine, int last_cycle) {
-  const auto stepNum = engine.Steps();
-  for (unsigned int step = 0; engine.BeginStep() == adios2::StepStatus::OK;
-       ++step) {
-    if (step < stepNum - 1) {
-      engine.EndStep();
-      continue;
-    }
+  ~AdiosRankFile() {
+    engine_.EndStep();
+    engine_.Close();
+  }
 
-    int fileCycle = -1;
-    engine.Get<int>("cycle", fileCycle, adios2::Mode::Sync);
-    if (fileCycle != last_cycle) {
-      engine.EndStep();
-      eprintf("restart cycle label in source rank file does not "
-              "match the selected checkpoint label");
-    }
+  template <class T> bool scalar(const char* name, T& value) {
+    if (io_.VariableType(name).empty())
+      return false;
+    auto var = io_.InquireVariable<T>(name);
+    if (!var || var.ShapeID() != adios2::ShapeID::GlobalValue)
+      eprintf("Expected a scalar of the correct type for %s", name);
+    engine_.Get(var, value, adios2::Mode::Sync);
     return true;
   }
-  return false;
-}
 
-class AdiosActiveNodeRemapReader {
-public:
-  void readInto(adios2::IO& io, adios2::Engine& engine,
-                const std::string& variableName, const RestartNodeCopy& copy,
-                const RestartMeshMetadata& sourceMesh, arr3_double dst) {
-    auto var = io.InquireVariable<cudaCommonType>(variableName);
-    if (!var) {
-      eprintf("ERROR: ADIOS2 restart variable %s is missing",
-              variableName.c_str());
-    }
-
-    const RestartRankBox sourceBox =
-        restartRankBoxFor(sourceMesh, copy.sourceRank);
-    const adios2::Dims expectedShape = {
-        static_cast<size_t>(sourceBox.activeNodes.nx()),
-        static_cast<size_t>(sourceBox.activeNodes.ny()),
-        static_cast<size_t>(sourceBox.activeNodes.nz())};
-    const adios2::Dims actualShape = var.Shape();
-    if (actualShape != expectedShape) {
-      const std::string expected = dimsToString(expectedShape);
-      const std::string actual = dimsToString(actualShape);
-      eprintf("ERROR: ADIOS2 restart variable %s has shape %s, "
-              "expected source active-node shape %s",
-              variableName.c_str(), actual.c_str(), expected.c_str());
-    }
-
-    const adios2::Dims start = {static_cast<size_t>(copy.sourceLocal.x.begin),
-                                static_cast<size_t>(copy.sourceLocal.y.begin),
-                                static_cast<size_t>(copy.sourceLocal.z.begin)};
-    const adios2::Dims count = {static_cast<size_t>(copy.sourceLocal.nx()),
-                                static_cast<size_t>(copy.sourceLocal.ny()),
-                                static_cast<size_t>(copy.sourceLocal.nz())};
-
-    buffer_.resize(boxValueCount(copy.sourceLocal));
-    var.SetSelection({start, count});
-    engine.Get<cudaCommonType>(var, buffer_.data(), adios2::Mode::Sync);
-
-    scatterActiveNodeBufferToGuardedArray(copy, buffer_.data(), dst);
+  template <class T> bool array(const char* name, std::vector<T>& values) {
+    if (io_.VariableType(name).empty())
+      return false;
+    auto var = io_.InquireVariable<T>(name);
+    if (!var || var.ShapeID() != adios2::ShapeID::GlobalArray ||
+        var.Shape().size() != 1)
+      eprintf("Expected a one-dimensional array for %s", name);
+    values.resize(var.Shape()[0]);
+    if (!values.empty())
+      engine_.Get(var, values.data(), adios2::Mode::Sync);
+    return true;
   }
 
-private:
-  std::vector<cudaCommonType> buffer_;
-};
-
-class AdiosParticleRemapReader {
-public:
-  void readMetadata(adios2::IO& io, adios2::Engine& engine, int species,
-                    const RestartCellCopy& copy,
-                    const RestartMeshMetadata& sourceMesh,
-                    RestartParticleCellLayout& layout) {
-    auto dimsVar = io.InquireVariable<int>("activeCellDims");
-    if (!dimsVar) {
-      eprintf("ERROR: ADIOS2 restart activeCellDims variable is missing");
-    }
-    int dimsRaw[3] = {0, 0, 0};
-    dimsVar.SetSelection({{0}, {3}});
-    engine.Get<int>(dimsVar, dimsRaw, adios2::Mode::Sync);
-
-    layout.activeCellDims = {{dimsRaw[0], dimsRaw[1], dimsRaw[2]}};
-    validateSourceActiveCellDims(copy, sourceMesh, layout.activeCellDims);
-
-    const std::string spec = std::to_string(species);
-    auto offsetsVar = io.InquireVariable<int>("part" + spec + "CellOffsets");
-    auto countsVar = io.InquireVariable<int>("part" + spec + "CellCounts");
-    if (!offsetsVar || !countsVar) {
-      eprintf("ERROR: ADIOS2 restart particle cell metadata is missing");
-    }
-
-    const size_t activeCells = layout.activeCellCount();
-    layout.offsets.resize(activeCells);
-    layout.counts.resize(activeCells);
-    offsetsVar.SetSelection({{0}, {activeCells}});
-    countsVar.SetSelection({{0}, {activeCells}});
-    engine.Get<int>(offsetsVar, layout.offsets.data(), adios2::Mode::Sync);
-    engine.Get<int>(countsVar, layout.counts.data(), adios2::Mode::Sync);
+  template <class Values>
+  void readInts(const std::string& name, Values& values) {
+    auto var = io_.InquireVariable<int>(name);
+    if (!var || var.Shape() != Shape{values.size()})
+      eprintf("Missing or incorrectly sized ADIOS2 restart variable %s",
+              name.c_str());
+    engine_.Get(var, values.data(), adios2::Mode::Sync);
   }
 
-  void readChunk(adios2::IO& io, adios2::Engine& engine, int species,
-                 long long offset, size_t count,
-                 RestartParticleChunkBuffers& buffers, bool trackParticleID) {
-    buffers.resize(count, trackParticleID);
-    const std::string prefix = "part" + std::to_string(species);
-
-    readDoubleVariable(io, engine, prefix + "VelocityU", offset, count,
-                       buffers.u.data());
-    readDoubleVariable(io, engine, prefix + "VelocityV", offset, count,
-                       buffers.v.data());
-    readDoubleVariable(io, engine, prefix + "VelocityW", offset, count,
-                       buffers.w.data());
-    readDoubleVariable(io, engine, prefix + "charge", offset, count,
-                       buffers.q.data());
-    readDoubleVariable(io, engine, prefix + "PositionX", offset, count,
-                       buffers.x.data());
-    readDoubleVariable(io, engine, prefix + "PositionY", offset, count,
-                       buffers.y.data());
-    readDoubleVariable(io, engine, prefix + "PositionZ", offset, count,
-                       buffers.z.data());
-    if (trackParticleID)
-      readIDVariableIfPresent(io, engine, prefix + "ID", offset, count,
-                              buffers.id.data());
+  bool matchesSize(const ParticleDatasets& names, size_t count) {
+    const auto key = names.path(names.adiosX);
+    auto var = io_.InquireVariable<double>(key);
+    // BP files can omit an empty array.
+    return var ? var.Shape() == Shape{count}
+               : count == 0 && io_.VariableType(key).empty();
   }
 
-private:
-  void readDoubleVariable(adios2::IO& io, adios2::Engine& engine,
-                          const std::string& variableName, long long offset,
-                          size_t count, double* dst) {
-    auto var = io.InquireVariable<cudaCommonType>(variableName);
-    if (!var) {
-      eprintf("ERROR: ADIOS2 restart variable %s is missing",
-              variableName.c_str());
-    }
-
-    var.SetSelection({{static_cast<size_t>(offset)}, {count}});
-    engine.Get<cudaCommonType>(var, dst, adios2::Mode::Sync);
+  void readField(OutputVariable field, int axis, int,
+                 const FieldSelection<Shape>& region, double* data) {
+    const auto name = field.adiosName(axis);
+    auto var = io_.InquireVariable<double>(name);
+    if (!var || var.Shape() != region.shape)
+      eprintf("Missing or incorrectly shaped ADIOS2 restart field %s",
+              name.c_str());
+    var.SetSelection({region.start, region.count});
+    engine_.Get(var, data, adios2::Mode::Sync);
   }
 
-  void readIDVariableIfPresent(adios2::IO& io, adios2::Engine& engine,
-                               const std::string& variableName,
-                               long long offset, size_t count,
-                               cudaPclType_ID* dst) {
-    auto var = io.InquireVariable<cudaPclType_ID>(variableName);
-    if (!var) {
-      auto legacyVar = io.InquireVariable<cudaCommonType>(variableName);
-      if (!legacyVar)
-        return;
+  bool contains(const std::string& key) {
+    return !io_.VariableType(key).empty();
+  }
 
-      std::vector<cudaCommonType> legacy(count);
-      legacyVar.SetSelection({{static_cast<size_t>(offset)}, {count}});
-      engine.Get<cudaCommonType>(legacyVar, legacy.data(), adios2::Mode::Sync);
-      for (size_t i = 0; i < count; ++i) {
-        dst[i] = static_cast<cudaPclType_ID>(legacy[i]);
+  template <class T>
+  void readColumn(const std::string& key, const ParticleReadGroup& group,
+                  T* column) {
+    auto read = [&](auto& variable, auto* data, size_t offset, size_t count) {
+      variable.SetSelection({{offset}, {count}});
+      engine_.Get(variable, data, adios2::Mode::Sync);
+    };
+    auto var = io_.InquireVariable<T>(key);
+    if constexpr (std::is_same_v<T, cudaPclType_ID>) {
+      if (!var) {
+        auto legacy = io_.InquireVariable<double>(key);
+        if (legacy) {
+          group.checkColumn(key, legacy.Shape());
+          readLegacyIDs(key, group, column,
+                        [&](double* data, size_t offset, size_t n) {
+                          read(legacy, data, offset, n);
+                        });
+          return;
+        }
       }
-      return;
     }
-
-    var.SetSelection({{static_cast<size_t>(offset)}, {count}});
-    engine.Get<cudaPclType_ID>(var, dst, adios2::Mode::Sync);
+    if (!var)
+      eprintf("Missing or incorrectly typed ADIOS2 variable %s", key.c_str());
+    group.checkColumn(key, var.Shape());
+    group.forEachChunk([&](size_t dst, size_t offset, size_t n) {
+      read(var, column + dst, offset, n);
+    });
   }
 };
-
 #endif
 
 #ifndef NO_HDF5
+// HDF5 converts between numeric types implicitly. Check the stored type
+// before reading to prevent truncation of IDs, offsets or particle counts.
+template <class T> hid_t hdf5Type() {
+  if constexpr (std::is_same_v<T, int>)
+    return H5T_NATIVE_INT;
+  else if constexpr (std::is_same_v<T, double>)
+    return H5T_NATIVE_DOUBLE;
+  else {
+    static_assert(std::is_same_v<T, cudaPclType_ID>);
+    return H5T_NATIVE_UINT64;
+  }
+}
 
-class Hdf5ActiveNodeRemapReader {
+template <size_t N> class Hdf5RestartDataset {
 public:
-  void readInto(hid_t file_id, const std::string& datasetPath,
-                const RestartNodeCopy& copy,
-                const RestartMeshMetadata& sourceMesh, arr3_double dst) {
-    hid_t dataset_id = H5Dopen2(file_id, datasetPath.c_str(), H5P_DEFAULT);
-    if (dataset_id < 0) {
-      eprintf("ERROR: could not open dataset %s", datasetPath.c_str());
+  using Shape = std::array<hsize_t, N>;
+
+  Hdf5RestartDataset(hid_t file, const std::string& name, bool scalar = false)
+      : dataset_(H5Dopen2(file, name.c_str(), H5P_DEFAULT)) {
+    if (dataset_ < 0)
+      eprintf("Could not open HDF5 restart dataset %s", name.c_str());
+    space_ = H5Dget_space(dataset_);
+    type_ = H5Dget_type(dataset_);
+    if (space_ < 0 || type_ < 0)
+      eprintf("Could not inspect HDF5 restart dataset %s", name.c_str());
+    const int rank = H5Sget_simple_extent_ndims(space_);
+    // HDF5 writes one extent per dimension. Verify the rank first.
+    if (scalar) {
+      if ((rank != 0 && rank != 1) || H5Sget_simple_extent_npoints(space_) != 1)
+        eprintf("Expected a scalar for %s", name.c_str());
+    } else if (rank != int(N) ||
+               H5Sget_simple_extent_dims(space_, dims_.data(), nullptr) < 0)
+      eprintf("Expected a rank-%zu HDF5 restart dataset at %s", N,
+              name.c_str());
+  }
+  Hdf5RestartDataset(const Hdf5RestartDataset&) = delete;
+  Hdf5RestartDataset& operator=(const Hdf5RestartDataset&) = delete;
+  ~Hdf5RestartDataset() {
+    H5Tclose(type_);
+    H5Sclose(space_);
+    H5Dclose(dataset_);
+  }
+
+  const Shape& shape() const { return dims_; }
+
+  template <class T> bool hasType() const {
+    // Permit the opposite byte order.
+    if (H5Tget_size(type_) != sizeof(T))
+      return false;
+    if constexpr (std::is_floating_point_v<T>)
+      return H5Tget_class(type_) == H5T_FLOAT;
+    return H5Tget_class(type_) == H5T_INTEGER &&
+           H5Tget_sign(type_) ==
+               (std::is_signed_v<T> ? H5T_SGN_2 : H5T_SGN_NONE);
+  }
+
+  template <class T>
+  void readAll(const std::string& name, T* dst, hid_t memory = H5S_ALL) const {
+    if (!hasType<T>())
+      eprintf("Incorrect HDF5 restart type for %s", name.c_str());
+    if (H5Dread(dataset_, hdf5Type<T>(), memory, space_, H5P_DEFAULT, dst) < 0)
+      eprintf("Could not read HDF5 restart dataset %s", name.c_str());
+  }
+
+  template <class T>
+  void read(const std::string& name, T* dst, const Shape& start,
+            const Shape& count) const {
+    if (count == dims_ && start == Shape{}) {
+      readAll(name, dst);
+      return;
     }
-
-    hid_t file_space = H5Dget_space(dataset_id);
-    hsize_t dims[3] = {0, 0, 0};
-    const int ndims = H5Sget_simple_extent_dims(file_space, dims, NULL);
-    if (ndims != 3) {
-      H5Sclose(file_space);
-      H5Dclose(dataset_id);
-      eprintf("ERROR: HDF5 restart dataset %s is not rank-3",
-              datasetPath.c_str());
-    }
-
-    const RestartRankBox sourceBox =
-        restartRankBoxFor(sourceMesh, copy.sourceRank);
-    const hsize_t expected[3] = {
-        static_cast<hsize_t>(sourceBox.activeNodes.nx()),
-        static_cast<hsize_t>(sourceBox.activeNodes.ny()),
-        static_cast<hsize_t>(sourceBox.activeNodes.nz())};
-    if (dims[0] != expected[0] || dims[1] != expected[1] ||
-        dims[2] != expected[2]) {
-      H5Sclose(file_space);
-      H5Dclose(dataset_id);
-      eprintf("ERROR: HDF5 restart dataset %s has unexpected "
-              "source active-node shape",
-              datasetPath.c_str());
-    }
-
-    const hsize_t start[3] = {static_cast<hsize_t>(copy.sourceLocal.x.begin),
-                              static_cast<hsize_t>(copy.sourceLocal.y.begin),
-                              static_cast<hsize_t>(copy.sourceLocal.z.begin)};
-    const hsize_t count[3] = {static_cast<hsize_t>(copy.sourceLocal.nx()),
-                              static_cast<hsize_t>(copy.sourceLocal.ny()),
-                              static_cast<hsize_t>(copy.sourceLocal.nz())};
-
-    H5Sselect_hyperslab(file_space, H5S_SELECT_SET, start, NULL, count, NULL);
-    hid_t mem_space = H5Screate_simple(3, count, NULL);
-
-    buffer_.resize(boxValueCount(copy.sourceLocal));
-    const herr_t status = H5Dread(dataset_id, H5T_NATIVE_DOUBLE, mem_space,
-                                  file_space, H5P_DEFAULT, buffer_.data());
-
-    H5Sclose(mem_space);
-    H5Sclose(file_space);
-    H5Dclose(dataset_id);
-
-    if (status < 0) {
-      eprintf("ERROR: could not read hyperslab from HDF5 restart "
-              "dataset %s",
-              datasetPath.c_str());
-    }
-
-    scatterActiveNodeBufferToGuardedArray(copy, buffer_.data(), dst);
+    for (size_t i = 0; i < N; ++i)
+      if (start[i] > dims_[i] || count[i] > dims_[i] - start[i])
+        eprintf("Selection outside HDF5 restart dataset %s", name.c_str());
+    const hid_t memory = H5Screate_simple(N, count.data(), nullptr);
+    if (memory < 0 || H5Sselect_hyperslab(space_, H5S_SELECT_SET, start.data(),
+                                          nullptr, count.data(), nullptr) < 0)
+      eprintf("Could not select HDF5 restart dataset %s", name.c_str());
+    readAll(name, dst, memory);
+    H5Sclose(memory);
   }
 
 private:
-  std::vector<double> buffer_;
+  hid_t dataset_, space_, type_;
+  Shape dims_{};
 };
 
-class Hdf5ParticleRemapReader {
+class Hdf5RankFile {
+  hid_t file_;
+
 public:
-  void readMetadata(hid_t file_id, int species, int last_cycle,
-                    const RestartCellCopy& copy,
-                    const RestartMeshMetadata& sourceMesh,
-                    RestartParticleCellLayout& layout) {
-    readIntDataset(file_id, "/particles/active_cell_dims", dimsBuffer_);
-    if (dimsBuffer_.size() != 3) {
-      eprintf("ERROR: HDF5 restart active_cell_dims has invalid size");
-    }
-    layout.activeCellDims = {{dimsBuffer_[0], dimsBuffer_[1], dimsBuffer_[2]}};
-    validateSourceActiveCellDims(copy, sourceMesh, layout.activeCellDims);
-
-    const std::string cycle = "cycle_" + std::to_string(last_cycle);
-    const std::string speciesPath =
-        "/particles/species_" + std::to_string(species);
-
-    readIntDataset(file_id, speciesPath + "/cell_offsets/" + cycle,
-                   layout.offsets);
-    readIntDataset(file_id, speciesPath + "/cell_counts/" + cycle,
-                   layout.counts);
+  bool contains(const std::string& key) const {
+    const htri_t found = H5Lexists(file_, key.c_str(), H5P_DEFAULT);
+    if (found < 0)
+      eprintf("Could not check for HDF5 restart dataset %s", key.c_str());
+    return found > 0;
   }
 
-  void readChunk(hid_t file_id, int species, int last_cycle, long long offset,
-                 size_t count, RestartParticleChunkBuffers& buffers,
-                 bool trackParticleID) {
-    buffers.resize(count, trackParticleID);
-    const std::string cycle = "cycle_" + std::to_string(last_cycle);
-    const std::string speciesPath =
-        "/particles/species_" + std::to_string(species);
+  using Shape = Hdf5RestartDataset<3>::Shape;
+  static constexpr bool adios = false;
+  static constexpr auto cycleName = RestartCheckpoint::hdf5CycleName;
 
-    readDoubleSelection(file_id, speciesPath + "/u/" + cycle, offset, count,
-                        buffers.u.data());
-    readDoubleSelection(file_id, speciesPath + "/v/" + cycle, offset, count,
-                        buffers.v.data());
-    readDoubleSelection(file_id, speciesPath + "/w/" + cycle, offset, count,
-                        buffers.w.data());
-    readDoubleSelection(file_id, speciesPath + "/q/" + cycle, offset, count,
-                        buffers.q.data());
-    readDoubleSelection(file_id, speciesPath + "/x/" + cycle, offset, count,
-                        buffers.x.data());
-    readDoubleSelection(file_id, speciesPath + "/y/" + cycle, offset, count,
-                        buffers.y.data());
-    readDoubleSelection(file_id, speciesPath + "/z/" + cycle, offset, count,
-                        buffers.z.data());
-    if (trackParticleID)
-      readIDSelectionIfPresent(file_id, speciesPath + "/ID/" + cycle, offset,
-                               count, buffers.id.data());
+  explicit Hdf5RankFile(const std::string& file)
+      : file_(H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT)) {
+    if (file_ < 0)
+      eprintf("Could not open HDF5 restart file %s", file.c_str());
+  }
+  ~Hdf5RankFile() {
+    if (H5Fclose(file_) < 0)
+      eprintf("Could not close HDF5 restart file");
+  }
+  Hdf5RankFile(const Hdf5RankFile&) = delete;
+  Hdf5RankFile& operator=(const Hdf5RankFile&) = delete;
+
+  template <class T> bool scalar(const char* name, T& value) {
+    if (!contains(name))
+      return false;
+    Hdf5RestartDataset<1>(file_, name, true).readAll(name, &value);
+    return true;
   }
 
-private:
-  void readIntDataset(hid_t file_id, const std::string& datasetPath,
-                      std::vector<int>& dst) {
-    hid_t dataset_id = H5Dopen2(file_id, datasetPath.c_str(), H5P_DEFAULT);
-    if (dataset_id < 0) {
-      eprintf("ERROR: could not open HDF5 restart dataset %s",
-              datasetPath.c_str());
-    }
-
-    hid_t space_id = H5Dget_space(dataset_id);
-    hsize_t dims[1] = {0};
-    const int ndims = H5Sget_simple_extent_dims(space_id, dims, NULL);
-    if (ndims != 1) {
-      H5Sclose(space_id);
-      H5Dclose(dataset_id);
-      eprintf("ERROR: HDF5 restart dataset %s is not rank-1",
-              datasetPath.c_str());
-    }
-
-    dst.resize(static_cast<size_t>(dims[0]));
-    const herr_t status = H5Dread(dataset_id, H5T_NATIVE_INT, H5S_ALL, H5S_ALL,
-                                  H5P_DEFAULT, dst.data());
-    H5Sclose(space_id);
-    H5Dclose(dataset_id);
-
-    if (status < 0) {
-      eprintf("ERROR: could not read HDF5 restart dataset %s",
-              datasetPath.c_str());
-    }
+  template <class T> bool array(const char* name, std::vector<T>& values) {
+    if (!contains(name))
+      return false;
+    const Hdf5RestartDataset<1> dataset(file_, name);
+    values.resize(dataset.shape()[0]);
+    if (!values.empty())
+      dataset.readAll(name, values.data());
+    return true;
   }
 
-  template <typename T>
-  void readSelection(hid_t file_id, const std::string& datasetPath,
-                     hid_t nativeType, long long offset, size_t count, T* dst) {
-    hid_t dataset_id = H5Dopen2(file_id, datasetPath.c_str(), H5P_DEFAULT);
-    if (dataset_id < 0) {
-      eprintf("ERROR: could not open HDF5 restart dataset %s",
-              datasetPath.c_str());
-    }
-
-    hid_t file_space = H5Dget_space(dataset_id);
-    hsize_t dims[1] = {0};
-    const int ndims = H5Sget_simple_extent_dims(file_space, dims, NULL);
-    if (ndims != 1) {
-      H5Sclose(file_space);
-      H5Dclose(dataset_id);
-      eprintf("ERROR: HDF5 restart dataset %s is not rank-1",
-              datasetPath.c_str());
-    }
-    if (offset < 0 || offset + static_cast<long long>(count) >
-                          static_cast<long long>(dims[0])) {
-      H5Sclose(file_space);
-      H5Dclose(dataset_id);
-      eprintf("ERROR: HDF5 restart particle selection is outside "
-              "dataset %s",
-              datasetPath.c_str());
-    }
-
-    const hsize_t start[1] = {static_cast<hsize_t>(offset)};
-    const hsize_t selectedCount[1] = {static_cast<hsize_t>(count)};
-    H5Sselect_hyperslab(file_space, H5S_SELECT_SET, start, NULL, selectedCount,
-                        NULL);
-    hid_t mem_space = H5Screate_simple(1, selectedCount, NULL);
-
-    const herr_t status = H5Dread(dataset_id, nativeType, mem_space, file_space,
-                                  H5P_DEFAULT, dst);
-
-    H5Sclose(mem_space);
-    H5Sclose(file_space);
-    H5Dclose(dataset_id);
-
-    if (status < 0) {
-      eprintf("ERROR: could not read HDF5 restart particle selection "
-              "from %s",
-              datasetPath.c_str());
-    }
+  template <class Values>
+  void readInts(const std::string& name, Values& values) {
+    const Hdf5RestartDataset<1> dataset(file_, name);
+    if (dataset.shape()[0] != values.size())
+      eprintf("Incorrectly sized HDF5 restart dataset %s", name.c_str());
+    dataset.readAll(name, values.data());
   }
 
-  void readDoubleSelection(hid_t file_id, const std::string& datasetPath,
-                           long long offset, size_t count, double* dst) {
-    readSelection(file_id, datasetPath, H5T_NATIVE_DOUBLE, offset, count, dst);
+  bool matchesSize(const ParticleDatasets& names, size_t count) {
+    const Hdf5RestartDataset<1> x(file_, names.path(names.hdf5X));
+    return x.hasType<double>() && x.shape()[0] == count;
   }
 
-  void readIDSelectionIfPresent(hid_t file_id, const std::string& datasetPath,
-                                long long offset, size_t count,
-                                cudaPclType_ID* dst) {
-    const htri_t exists = H5Lexists(file_id, datasetPath.c_str(), H5P_DEFAULT);
-    if (exists <= 0)
-      return;
-
-    readSelection(file_id, datasetPath, H5T_NATIVE_UINT64, offset, count, dst);
+  void readField(OutputVariable field, int axis, int cycle,
+                 const FieldSelection<Shape>& region, double* data) {
+    const auto name = field.serialPath(axis, cycle);
+    const Hdf5RestartDataset<3> dataset(file_, name);
+    if (dataset.shape() != region.shape)
+      eprintf("Incorrectly shaped HDF5 restart field %s", name.c_str());
+    dataset.read(name, data, region.start, region.count);
   }
 
-  std::vector<int> dimsBuffer_;
+  template <class T>
+  void readColumn(const std::string& key, const ParticleReadGroup& group,
+                  T* column) {
+    const Hdf5RestartDataset<1> dataset(file_, key);
+    group.checkColumn(key, dataset.shape());
+    auto read = [&](auto* data, size_t offset, size_t n) {
+      dataset.read(key, data, {offset}, {n});
+    };
+    if constexpr (std::is_same_v<T, cudaPclType_ID>) {
+      if (dataset.hasType<double>()) {
+        readLegacyIDs(key, group, column, read);
+        return;
+      }
+    }
+    group.forEachChunk([&](size_t dst, size_t offset, size_t n) {
+      read(column + dst, offset, n);
+    });
+  }
 };
 
 #endif
+
+// Both writers record rank identity. Matching dimensions alone cannot
+// distinguish neighbouring files on an evenly divided mesh.
+template <class Source>
+void checkIdentity(Source& source, const std::string& path, int cycle,
+                   const RestartRankBox& box) {
+  auto topology = [](const char* name) {
+    return Source::adios ? std::string(name) : RankTopology::hdf5Path(name);
+  };
+  int storedCycle = -1, storedRank = -1;
+  if (!source.scalar(Source::cycleName, storedCycle) || storedCycle != cycle)
+    eprintf("Restart cycle mismatch in %s (expected %d, got %d)", path.c_str(),
+            cycle, storedCycle);
+  if (!source.scalar(topology(RankTopology::rankName).c_str(), storedRank) ||
+      storedRank != box.rank)
+    eprintf("Restart rank mismatch in %s (expected %d, got %d)", path.c_str(),
+            box.rank, storedRank);
+  std::array<int, 3> coordinates;
+  source.readInts(topology(RankTopology::coordinatesName), coordinates);
+  if (coordinates != box.coord)
+    eprintf("Restart coordinates mismatch in %s", path.c_str());
+}
+} // namespace
 
 struct RestartReadContext {
-  RestartReadContext(const std::string& restartDir_, int lastCycle_,
-                     const VCtopology3D* vct, RestartCheckpoint checkpoint_)
-      : checkpoint(std::move(checkpoint_)),
-        destinationMesh(makeDestinationMeshForRestart(checkpoint.mesh, vct)),
-        plan(checkpoint.mesh, destinationMesh, vct->getCartesian_rank()),
-        restartDir(restartDir_), lastCycle(lastCycle_),
-        rank(vct->getCartesian_rank()), xlen(vct->getXLEN()),
-        ylen(vct->getYLEN()), zlen(vct->getZLEN()), nranks(vct->getNprocs()) {}
+  RestartReadContext(const VCtopology3D& vct, const RestartCheckpoint& source,
+                     const RestartMeshMetadata& destination)
+      : checkpoint(source),
+        plan(source.mesh, destination, vct.getCartesian_rank()) {}
 
-  bool matches(const std::string& restartDir_, int lastCycle_,
-               const VCtopology3D* vct) const {
-    return restartDir == restartDir_ && lastCycle == lastCycle_ &&
-           rank == vct->getCartesian_rank() && xlen == vct->getXLEN() &&
-           ylen == vct->getYLEN() && zlen == vct->getZLEN() &&
-           nranks == vct->getNprocs();
-  }
-
-  void validateGridOnce(const Grid* grid) {
-    if (!gridValidated) {
-      validateDestinationGrid(plan, grid);
-      gridValidated = true;
-    }
-  }
-
-  RestartCheckpoint checkpoint;
-  RestartMeshMetadata destinationMesh;
+  const RestartCheckpoint& checkpoint;
   RestartRemapPlan plan;
-  std::string restartDir;
-  int lastCycle = -1;
-  int rank = 0;
-  int xlen = 0;
-  int ylen = 0;
-  int zlen = 0;
-  int nranks = 0;
-  bool gridValidated = false;
   RestartParticleCellLayout particleCellLayout;
-  RestartParticleChunkBuffers particleBuffers;
   std::vector<ParticleReadSpan> particleSpans;
+  std::vector<double> fieldBuffer;
+
+  // One open source at most. In the common same-layout case this serves
+  // all fields, species and controller records until releaseBuffers().
+  template <class Read> void withSource(int rank, Read read) {
 #ifdef USE_ADIOS2
-  AdiosActiveNodeRemapReader adiosFieldReader;
-  AdiosParticleRemapReader adiosParticleReader;
+    if (checkpoint.format->backend == FileBackend::ADIOS2)
+      return visit(adios_, rank, read);
 #endif
 #ifndef NO_HDF5
-  Hdf5ActiveNodeRemapReader hdf5FieldReader;
-  Hdf5ParticleRemapReader hdf5ParticleReader;
+    if (checkpoint.format->backend == FileBackend::SHDF5)
+      return visit(hdf5_, rank, read);
+#endif
+    eprintf("No reader of %s restarts in this build", checkpoint.format->label);
+  }
+
+private:
+  template <class Source, class Read>
+  void visit(std::unique_ptr<Source>& file, int rank, Read& read) {
+    if (!file || box_.rank != rank) {
+      file.reset();
+      box_ = restartRankBoxFor(plan.sourceMesh(), rank);
+      const auto path = checkpoint.rankPath(rank);
+      file = std::make_unique<Source>(path);
+      checkIdentity(*file, path, checkpoint.cycle, box_);
+    }
+    read(*file, box_);
+  }
+  RestartRankBox box_;
+#ifdef USE_ADIOS2
+  std::unique_ptr<AdiosRankFile> adios_;
+#endif
+#ifndef NO_HDF5
+  std::unique_ptr<Hdf5RankFile> hdf5_;
 #endif
 };
 
-std::unique_ptr<RestartReadContext> restartReadContext;
+RestartReader::RestartReader(const std::string& rootDir,
+                             const std::string& slot, std::string& report,
+                             const RestartMeshMetadata& destination)
+    : checkpoint(resolveCheckpoint(rootDir, slot, report)),
+      destination_(destination) {}
 
-RestartReadContext& contextForRestartRead(const std::string& restartDir,
-                                          int lastCycle,
-                                          const VCtopology3D* vct,
-                                          const Grid* grid) {
-  if (restartReadContext &&
-      restartReadContext->matches(restartDir, lastCycle, vct)) {
-    if (grid)
-      restartReadContext->validateGridOnce(grid);
-    return *restartReadContext;
-  }
+RestartReader::~RestartReader() = default;
 
-  RestartCheckpoint checkpoint = RestartSlotManager::readManifest(restartDir);
-  if (!checkpoint.found) {
-    eprintf("ERROR: restart directory %s does not contain a restart "
-            "manifest",
-            restartDir.c_str());
-  }
-  if (!checkpoint.mesh.valid) {
-    eprintf("ERROR: restart manifest is missing source mesh metadata");
-  }
-  if (checkpoint.cycle != lastCycle) {
-    eprintf("ERROR: selected restart cycle label %d does not match "
-            "manifest cycle label %d",
-            lastCycle, checkpoint.cycle);
-  }
+void RestartReader::releaseBuffers() { context_.reset(); }
 
-  std::unique_ptr<RestartReadContext> newContext(new RestartReadContext(
-      restartDir, lastCycle, vct, std::move(checkpoint)));
-  if (grid)
-    newContext->validateGridOnce(grid);
-  restartReadContext = std::move(newContext);
-  return *restartReadContext;
+RestartReadContext& RestartReader::contextFor(const VCtopology3D* vct) {
+  if (!context_)
+    context_ =
+        std::make_unique<RestartReadContext>(*vct, checkpoint, destination_);
+  return *context_;
 }
 
-#ifdef USE_ADIOS2
-
-void readAdiosFieldsRemapped(RestartReadContext& context, arr3_double Bxn,
-                             arr3_double Byn, arr3_double Bzn, arr3_double Ex,
-                             arr3_double Ey, arr3_double Ez, arr4_double* rhons,
-                             int ns, const Grid* grid) {
-  const RestartRemapPlan& plan = context.plan;
-
-  for (const RestartNodeCopy& copy : plan.nodeCopies()) {
-    const std::string name_file = restartRankFilePath(
-        context.restartDir, context.checkpoint.backend, copy.sourceRank);
-
-    adios2::ADIOS adios;
-    adios2::IO ioField =
-        adios.DeclareIO("FieldRestartRemap" + std::to_string(copy.sourceRank));
-    ioField.SetEngine("BP5");
-    adios2::Engine engineField = ioField.Open(name_file, adios2::Mode::Read);
-
-    if (!beginLastAdiosStep(engineField, context.lastCycle)) {
-      engineField.Close();
-      eprintf("ERROR: ADIOS2 restart file did not contain a readable step");
-    }
-
-    context.adiosFieldReader.readInto(ioField, engineField, "Bx", copy,
-                                      plan.sourceMesh(), Bxn);
-    context.adiosFieldReader.readInto(ioField, engineField, "By", copy,
-                                      plan.sourceMesh(), Byn);
-    context.adiosFieldReader.readInto(ioField, engineField, "Bz", copy,
-                                      plan.sourceMesh(), Bzn);
-    context.adiosFieldReader.readInto(ioField, engineField, "Ex", copy,
-                                      plan.sourceMesh(), Ex);
-    context.adiosFieldReader.readInto(ioField, engineField, "Ey", copy,
-                                      plan.sourceMesh(), Ey);
-    context.adiosFieldReader.readInto(ioField, engineField, "Ez", copy,
-                                      plan.sourceMesh(), Ez);
-
-    for (int i = 0; i < ns; i++) {
-      arr3_double rhoSpecies(rhons->fetch_arr4()[i], grid->getNXN(),
-                             grid->getNYN(), grid->getNZN());
-      context.adiosFieldReader.readInto(ioField, engineField,
-                                        "rhosSpecies" + std::to_string(i), copy,
-                                        plan.sourceMesh(), rhoSpecies);
-    }
-
-    engineField.EndStep();
-    engineField.Close();
-  }
-}
-
-void collectAdiosParticleSpans(RestartReadContext& context, int species,
-                               std::vector<ParticleReadSpan>& spans) {
-  const RestartRemapPlan& plan = context.plan;
-
-  for (const RestartCellCopy& copy : plan.cellCopies()) {
-    const std::string name_file = restartRankFilePath(
-        context.restartDir, context.checkpoint.backend, copy.sourceRank);
-
-    adios2::ADIOS adios;
-    adios2::IO ioParticle = adios.DeclareIO("ParticleRestartMetadata" +
-                                            std::to_string(copy.sourceRank));
-    ioParticle.SetEngine("BP5");
-    adios2::Engine engineParticle =
-        ioParticle.Open(name_file, adios2::Mode::Read);
-
-    if (!beginLastAdiosStep(engineParticle, context.lastCycle)) {
-      engineParticle.Close();
-      eprintf("ERROR: ADIOS2 restart particle file did not contain "
-              "a readable step");
-    }
-
-    context.adiosParticleReader.readMetadata(ioParticle, engineParticle,
-                                             species, copy, plan.sourceMesh(),
-                                             context.particleCellLayout);
-    appendParticleSpansForCopy(copy, context.particleCellLayout.activeCellDims,
-                               context.particleCellLayout.offsets,
-                               context.particleCellLayout.counts, spans);
-
-    engineParticle.EndStep();
-    engineParticle.Close();
-  }
-}
-
-void readAdiosParticlesRemapped(RestartReadContext& context, int species,
-                                vector_double& u, vector_double& v,
-                                vector_double& w, vector_double& q,
-                                vector_double& x, vector_double& y,
-                                vector_double& z, vector_cudaPclType_ID& id,
-                                bool trackParticleID) {
-  std::vector<ParticleReadSpan>& spans = context.particleSpans;
-  spans.clear();
-  collectAdiosParticleSpans(context, species, spans);
-
-  const long long totalParticles = totalParticleSpanCount(spans);
-  resizeParticleVectors(totalParticles, u, v, w, q, x, y, z, id,
-                        trackParticleID);
-  if (totalParticles == 0)
-    return;
-
-  long long destinationOffset = 0;
-  size_t spanIndex = 0;
-  while (spanIndex < spans.size()) {
-    const int sourceRank = spans[spanIndex].sourceRank;
-    const std::string name_file = restartRankFilePath(
-        context.restartDir, context.checkpoint.backend, sourceRank);
-
-    adios2::ADIOS adios;
-    adios2::IO ioParticle =
-        adios.DeclareIO("ParticleRestartRead" + std::to_string(sourceRank));
-    ioParticle.SetEngine("BP5");
-    adios2::Engine engineParticle =
-        ioParticle.Open(name_file, adios2::Mode::Read);
-
-    if (!beginLastAdiosStep(engineParticle, context.lastCycle)) {
-      engineParticle.Close();
-      eprintf("ERROR: ADIOS2 restart particle file did not contain "
-              "a readable step");
-    }
-
-    while (spanIndex < spans.size() &&
-           spans[spanIndex].sourceRank == sourceRank) {
-      const ParticleReadSpan& span = spans[spanIndex];
-      readParticleSpanChunks(span, context.particleBuffers, destinationOffset,
-                             u, v, w, q, x, y, z, id, trackParticleID,
-                             [&](long long sourceOffset, size_t chunk,
-                                 RestartParticleChunkBuffers& buffers) {
-                               context.adiosParticleReader.readChunk(
-                                   ioParticle, engineParticle, species,
-                                   sourceOffset, chunk, buffers,
-                                   trackParticleID);
-                             });
-      ++spanIndex;
-    }
-
-    engineParticle.EndStep();
-    engineParticle.Close();
-  }
-}
-
-#endif
-
-#ifndef NO_HDF5
-
-void readHdf5FieldsRemapped(RestartReadContext& context, arr3_double Bxn,
-                            arr3_double Byn, arr3_double Bzn, arr3_double Ex,
-                            arr3_double Ey, arr3_double Ez, arr4_double* rhons,
-                            int ns, const Grid* grid) {
-  const RestartRemapPlan& plan = context.plan;
-  const std::string cycle_str = "cycle_" + std::to_string(context.lastCycle);
-
-  for (const RestartNodeCopy& copy : plan.nodeCopies()) {
-    const std::string name_file = restartRankFilePath(
-        context.restartDir, context.checkpoint.backend, copy.sourceRank);
-
-    hid_t file_id = H5Fopen(name_file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-    if (file_id < 0) {
-      eprintf("ERROR: could not open HDF5 restart file: %s", name_file.c_str());
-    }
-
-    context.hdf5FieldReader.readInto(file_id, "/fields/Bx/" + cycle_str, copy,
-                                     plan.sourceMesh(), Bxn);
-    context.hdf5FieldReader.readInto(file_id, "/fields/By/" + cycle_str, copy,
-                                     plan.sourceMesh(), Byn);
-    context.hdf5FieldReader.readInto(file_id, "/fields/Bz/" + cycle_str, copy,
-                                     plan.sourceMesh(), Bzn);
-    context.hdf5FieldReader.readInto(file_id, "/fields/Ex/" + cycle_str, copy,
-                                     plan.sourceMesh(), Ex);
-    context.hdf5FieldReader.readInto(file_id, "/fields/Ey/" + cycle_str, copy,
-                                     plan.sourceMesh(), Ey);
-    context.hdf5FieldReader.readInto(file_id, "/fields/Ez/" + cycle_str, copy,
-                                     plan.sourceMesh(), Ez);
-
-    for (int i = 0; i < ns; i++) {
-      arr3_double rhoSpecies(rhons->fetch_arr4()[i], grid->getNXN(),
-                             grid->getNYN(), grid->getNZN());
-      const string dsPath =
-          "/moments/species_" + std::to_string(i) + "/rho/" + cycle_str;
-      context.hdf5FieldReader.readInto(file_id, dsPath, copy, plan.sourceMesh(),
-                                       rhoSpecies);
-    }
-
-    H5Fclose(file_id);
-  }
-}
-
-void collectHdf5ParticleSpans(RestartReadContext& context, int species,
-                              std::vector<ParticleReadSpan>& spans) {
-  const RestartRemapPlan& plan = context.plan;
-
-  for (const RestartCellCopy& copy : plan.cellCopies()) {
-    const std::string name_file = restartRankFilePath(
-        context.restartDir, context.checkpoint.backend, copy.sourceRank);
-
-    hid_t file_id = H5Fopen(name_file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-    if (file_id < 0) {
-      eprintf("ERROR: could not open HDF5 restart file: %s", name_file.c_str());
-    }
-
-    context.hdf5ParticleReader.readMetadata(file_id, species, context.lastCycle,
-                                            copy, plan.sourceMesh(),
-                                            context.particleCellLayout);
-    appendParticleSpansForCopy(copy, context.particleCellLayout.activeCellDims,
-                               context.particleCellLayout.offsets,
-                               context.particleCellLayout.counts, spans);
-    H5Fclose(file_id);
-  }
-}
-
-void readHdf5ParticlesRemapped(RestartReadContext& context, int species,
-                               vector_double& u, vector_double& v,
-                               vector_double& w, vector_double& q,
-                               vector_double& x, vector_double& y,
-                               vector_double& z, vector_cudaPclType_ID& id,
-                               bool trackParticleID) {
-  std::vector<ParticleReadSpan>& spans = context.particleSpans;
-  spans.clear();
-  collectHdf5ParticleSpans(context, species, spans);
-
-  const long long totalParticles = totalParticleSpanCount(spans);
-  resizeParticleVectors(totalParticles, u, v, w, q, x, y, z, id,
-                        trackParticleID);
-  if (totalParticles == 0)
-    return;
-
-  long long destinationOffset = 0;
-  size_t spanIndex = 0;
-  while (spanIndex < spans.size()) {
-    const int sourceRank = spans[spanIndex].sourceRank;
-    const std::string name_file = restartRankFilePath(
-        context.restartDir, context.checkpoint.backend, sourceRank);
-
-    hid_t file_id = H5Fopen(name_file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-    if (file_id < 0) {
-      eprintf("ERROR: could not open HDF5 restart file: %s", name_file.c_str());
-    }
-
-    while (spanIndex < spans.size() &&
-           spans[spanIndex].sourceRank == sourceRank) {
-      const ParticleReadSpan& span = spans[spanIndex];
-      readParticleSpanChunks(span, context.particleBuffers, destinationOffset,
-                             u, v, w, q, x, y, z, id, trackParticleID,
-                             [&](long long sourceOffset, size_t chunk,
-                                 RestartParticleChunkBuffers& buffers) {
-                               context.hdf5ParticleReader.readChunk(
-                                   file_id, species, context.lastCycle,
-                                   sourceOffset, chunk, buffers,
-                                   trackParticleID);
-                             });
-      ++spanIndex;
-    }
-
-    H5Fclose(file_id);
-  }
-}
-
-#endif
-
-// A missing scalar identifies an older checkpoint. Type, shape and read
-// errors in a present scalar are checkpoint errors.
-#ifdef USE_ADIOS2
-template <class Read>
-bool readAdiosRankState(const std::string& file, int cycle, Read read) {
-  adios2::ADIOS adios;
-  auto io = adios.DeclareIO("RankStateRestart");
-  io.SetEngine("BP5");
-  auto engine = io.Open(file, adios2::Mode::Read);
-  if (!beginLastAdiosStep(engine, cycle))
-    eprintf("No readable ADIOS2 restart step in %s", file.c_str());
-  const bool found = read(io, engine);
-  engine.EndStep();
-  engine.Close();
-  return found;
-}
-
-bool readAdiosPlanetCharge(const std::string& file, int cycle, double& value) {
-  return readAdiosRankState(file, cycle, [&](auto& io, auto& engine) {
-    const char* name = RestartCheckpoint::planetChargeName;
-    if (io.VariableType(name).empty())
-      return false;
-    auto var = io.template InquireVariable<double>(name);
-    if (!var || var.ShapeID() != adios2::ShapeID::GlobalValue)
-      eprintf("Expected a scalar double for %s in %s", name, file.c_str());
-    engine.Get(var, value, adios2::Mode::Sync);
-    return true;
-  });
-}
-#endif
-
-#ifndef NO_HDF5
-bool readHdf5PlanetCharge(const std::string& path, double& value) {
-  const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-  const char* name = RestartCheckpoint::planetChargeName;
-  const htri_t found = H5Lexists(file, name, H5P_DEFAULT);
-  if (found < 0) {
-    eprintf("Could not look up %s in %s", name, path.c_str());
-  }
-  if (found) {
-    const hid_t dataset = H5Dopen2(file, name, H5P_DEFAULT);
-    const hid_t space = H5Dget_space(dataset);
-    const hid_t type = H5Dget_type(dataset);
-    if (space < 0 || type < 0 || H5Tget_class(type) != H5T_FLOAT ||
-        H5Tget_size(type) != sizeof(double) ||
-        H5Sget_simple_extent_ndims(space) > 1 ||
-        H5Sget_simple_extent_npoints(space) != 1 ||
-        H5Dread(dataset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT,
-                &value) < 0) {
-      eprintf("Expected a scalar double for %s in %s", name, path.c_str());
-    }
-    H5Tclose(type);
-    H5Sclose(space);
-    H5Dclose(dataset);
-  }
-  H5Fclose(file);
-  return found > 0;
-}
-#endif
-
-// The sheath of the open-inflow faces of a source rank: false if its file
-// has none.  A present array of another type or shape is a checkpoint error.
-#if defined(USE_ADIOS2) || !defined(NO_HDF5)
-bool hasSheathRecord(bool layout, bool state, const std::string& file) {
-  if (layout != state)
-    eprintf("Incomplete sheath checkpoint in %s: missing %s", file.c_str(),
-            layout ? kSheathStateName : kSheathLayoutName);
-  return layout;
-}
-#endif
-
-#ifdef USE_ADIOS2
-template <class T>
-bool getAdiosArray(adios2::IO& io, adios2::Engine& engine, const char* name,
-                   const std::string& file, std::vector<T>& values) {
-  if (io.VariableType(name).empty())
-    return false;
-  auto var = io.InquireVariable<T>(name);
-  if (!var || var.ShapeID() != adios2::ShapeID::GlobalArray ||
-      var.Shape().size() != 1) {
-    eprintf("Expected a one-dimensional array for %s in %s", name,
-            file.c_str());
-  }
-  values.resize(var.Shape()[0]);
-  var.SetSelection({adios2::Dims{0}, adios2::Dims{values.size()}});
-  engine.Get(var, values.data(), adios2::Mode::Sync);
-  return true;
-}
-
-bool readAdiosSheath(const std::string& file, int cycle,
-                     SheathCheckpoint& sheath) {
-  return readAdiosRankState(file, cycle, [&](auto& io, auto& engine) {
-    const bool layout =
-        getAdiosArray(io, engine, kSheathLayoutName, file, sheath.layout);
-    const bool state =
-        getAdiosArray(io, engine, kSheathStateName, file, sheath.state);
-    return hasSheathRecord(layout, state, file);
-  });
-}
-#endif
-
-#ifndef NO_HDF5
-template <class T>
-bool readHdf5Array(hid_t file, const char* name, hid_t memoryType,
-                   H5T_class_t typeClass, const std::string& path,
-                   std::vector<T>& values) {
-  const htri_t found = H5Lexists(file, name, H5P_DEFAULT);
-  if (found < 0) {
-    eprintf("Could not look up %s in %s", name, path.c_str());
-  }
-  if (!found)
-    return false;
-  const hid_t dataset = H5Dopen2(file, name, H5P_DEFAULT);
-  const hid_t space = H5Dget_space(dataset);
-  const hid_t type = H5Dget_type(dataset);
-  if (space < 0 || type < 0 || H5Tget_class(type) != typeClass ||
-      H5Tget_size(type) != sizeof(T) ||
-      H5Sget_simple_extent_ndims(space) != 1) {
-    eprintf("Expected a one-dimensional array for %s in %s", name,
-            path.c_str());
-  }
-  values.resize(H5Sget_simple_extent_npoints(space));
-  if (!values.empty() && H5Dread(dataset, memoryType, H5S_ALL, H5S_ALL,
-                                 H5P_DEFAULT, values.data()) < 0) {
-    eprintf("Could not read %s in %s", name, path.c_str());
-  }
-  H5Tclose(type);
-  H5Sclose(space);
-  H5Dclose(dataset);
-  return true;
-}
-
-bool readHdf5Sheath(const std::string& path, SheathCheckpoint& sheath) {
-  const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-  const bool layout = readHdf5Array(file, kSheathLayoutName, H5T_NATIVE_INT,
-                                    H5T_INTEGER, path, sheath.layout);
-  const bool state = readHdf5Array(file, kSheathStateName, H5T_NATIVE_DOUBLE,
-                                   H5T_FLOAT, path, sheath.state);
-  H5Fclose(file);
-  return hasSheathRecord(layout, state, path);
-}
-#endif
+namespace {
 
 void checkFiniteSheathState(const double* state, size_t patches,
                             const std::string& file) {
@@ -1328,28 +790,15 @@ RestartCheckpoint
 RestartReader::resolveCheckpoint(const std::string& restartDir,
                                  const std::string& requestedSlot,
                                  std::string& report) {
-  if (RestartSlotManager::defaultBackend().empty()) {
+  if (!defaultFileBackend()) {
     eprintf("Restart requires compiling with USE_ADIOS2 or HDF5 (without "
             "NO_HDF5).");
   }
   const bool root = MPIdata::get_rank() == 0;
 
-  // Rank 0 checks the slots (manifests and every rank file) and chooses;
-  // the other ranks load the chosen slot, so a file system that shows the
-  // ranks different states cannot split the run between two checkpoints.
-  report.clear();
-  RestartCheckpoint checkpoint;
-  char chosen = 0;
-  if (root) {
-    checkpoint = RestartSlotManager::resolve(restartDir, requestedSlot, report);
-    if (checkpoint.found)
-      chosen = checkpoint.slot[0];
-  }
-#ifndef NO_MPI
-  MPI_Bcast(&chosen, 1, MPI_CHAR, 0, MPIdata::get_PicGlobalComm());
-#endif
-
-  if (chosen == 0) {
+  auto checkpoint =
+      RestartSlotManager::resolve(restartDir, requestedSlot, report);
+  if (!checkpoint.found) {
     if (root) {
       std::cout << "ERROR: no usable restart checkpoint in " << restartDir
                 << " (legacy flat restarts are unsupported).\n"
@@ -1358,18 +807,10 @@ RestartReader::resolveCheckpoint(const std::string& restartDir,
     MPIdata::exit(1);
   }
 
-  if (!root) {
-    std::string reason;
-    checkpoint = RestartSlotManager::loadSlot(
-        restartDir, std::string(1, chosen), false, reason);
-    if (!checkpoint.found) {
-      eprintf("ERROR: cannot read restart_%c selected by rank 0: %s", chosen,
-              reason.c_str());
-    }
+  if (!root)
     return checkpoint;
-  }
 
-  if (checkpoint.backend == "hdf5") {
+  if (checkpoint.format->backend == FileBackend::SHDF5) {
     printf("\n");
     printf("==================================================================="
            "======\n");
@@ -1378,10 +819,9 @@ RestartReader::resolveCheckpoint(const std::string& restartDir,
            "======\n");
     printf("\n");
   }
-  std::cout << "[*] Restart checkpoint ("
-            << restartBackendLabel(checkpoint.backend) << ") = restart_"
-            << checkpoint.slot << ", cycle label = " << checkpoint.cycle
-            << " (requested: "
+  std::cout << "[*] Restart checkpoint (" << checkpoint.format->label
+            << ") = restart_" << checkpoint.slot
+            << ", cycle label = " << checkpoint.cycle << " (requested: "
             << (requestedSlot.empty() ? std::string("latest")
                                       : "restart_" + requestedSlot)
             << ")" << std::endl;
@@ -1400,68 +840,64 @@ RestartReader::resolveCheckpoint(const std::string& restartDir,
 void RestartReader::readFields(const VCtopology3D* vct, const Grid* grid,
                                arr3_double Bxn, arr3_double Byn,
                                arr3_double Bzn, arr3_double Ex, arr3_double Ey,
-                               arr3_double Ez, arr4_double* rhons_, int ns,
-                               const std::string& restartDir, int last_cycle) {
-  RestartReadContext& context =
-      contextForRestartRead(restartDir, last_cycle, vct, grid);
-  if (context.checkpoint.mesh.ns < ns) {
-    eprintf("ERROR: restart manifest has fewer species than this run");
-  }
-
+                               arr3_double Ez, arr4_double* rhons_) {
+  RestartReadContext& context = contextFor(vct);
+  validateDestinationGrid(context.plan, grid);
   if (vct->getCartesian_rank() == 0) {
-    printRestartReadSignature("Fields", context.checkpoint.backend,
-                              "active-node", last_cycle);
+    printRestartReadSignature("Fields", checkpoint.format, "active-node",
+                              checkpoint.cycle);
   }
 
-  // the reader of the backend that wrote the checkpoint, one of this build
-  // (RestartSlotManager::isBuilt)
-#ifdef USE_ADIOS2
-  if (context.checkpoint.backend == "adios2")
-    return readAdiosFieldsRemapped(context, Bxn, Byn, Bzn, Ex, Ey, Ez, rhons_,
-                                   ns, grid);
-#endif
-#ifndef NO_HDF5
-  if (context.checkpoint.backend == "hdf5")
-    return readHdf5FieldsRemapped(context, Bxn, Byn, Bzn, Ex, Ey, Ez, rhons_,
-                                  ns, grid);
-#endif
-  eprintf("ERROR: no reader of %s restarts in this build",
-          context.checkpoint.backend.c_str());
+  const std::array<arr3_double, 3> magnetic{Bxn, Byn, Bzn},
+      electric{Ex, Ey, Ez};
+  for (const auto& copy : context.plan.nodeCopies()) {
+    context.withSource(copy.sourceRank, [&](auto& source,
+                                            const RestartRankBox& box) {
+      using Source = std::decay_t<decltype(source)>;
+      const FieldSelection<typename Source::Shape> region(box.activeNodes,
+                                                          copy.sourceLocal);
+      auto& buffer = context.fieldBuffer;
+      buffer.resize(boxValueCount(copy.sourceLocal));
+      auto read = [&](OutputVariable field, int axis, arr3_double dst) {
+        source.readField(field, axis, checkpoint.cycle, region, buffer.data());
+        scatterActiveNodeBufferToGuardedArray(copy, buffer.data(), dst);
+      };
+      for (int c = 0; c < 3; ++c)
+        read({Quantity::B}, c, magnetic[c]);
+      for (int c = 0; c < 3; ++c)
+        read({Quantity::E}, c, electric[c]);
+      for (int s = 0; s < destination_.ns; ++s) {
+        arr3_double rho(rhons_->fetch_arr4()[s], grid->getNXN(), grid->getNYN(),
+                        grid->getNZN());
+        read({Quantity::Rho, s}, 0, rho);
+      }
+    });
+  }
 }
 
-double RestartReader::readPlanetCharge(const VCtopology3D* vct,
-                                       const std::string& restartDir,
-                                       int last_cycle) {
-  const auto& context =
-      contextForRestartRead(restartDir, last_cycle, vct, nullptr);
+double RestartReader::readPlanetCharge(const VCtopology3D* vct) {
+  auto& context = contextFor(vct);
   PlanetCharge share{};
   int missing = 0;
-  for (const RestartCellCopy& copy : context.plan.cellCopies()) {
-    const std::string file = restartRankFilePath(
-        restartDir, context.checkpoint.backend, copy.sourceRank);
+  for (const RestartCopy& copy : context.plan.cellCopies()) {
+    const std::string file = checkpoint.rankPath(copy.sourceRank);
     double value = 0.0;
     bool found = false;
-#ifdef USE_ADIOS2
-    if (context.checkpoint.backend == "adios2")
-      found = readAdiosPlanetCharge(file, last_cycle, value);
-#endif
-#ifndef NO_HDF5
-    if (context.checkpoint.backend == "hdf5")
-      found = readHdf5PlanetCharge(file, value);
-#endif
-    if (!found) {
+    context.withSource(
+        copy.sourceRank, [&](auto& source, const RestartRankBox& box) {
+          found = source.scalar(RestartCheckpoint::planetChargeName, value);
+          if (found) {
+            if (!std::isfinite(value))
+              eprintf("Non-finite %s in %s",
+                      RestartCheckpoint::planetChargeName, file.c_str());
+            const double fraction =
+                static_cast<double>(boxValueCount(copy.global)) /
+                boxValueCount(box.activeCells);
+            share.add(value * fraction);
+          }
+        });
+    if (!found)
       missing = 1;
-      continue;
-    }
-    if (!std::isfinite(value)) {
-      eprintf("Non-finite %s in %s", RestartCheckpoint::planetChargeName,
-              file.c_str());
-    }
-    const auto source =
-        restartRankBoxFor(context.plan.sourceMesh(), copy.sourceRank);
-    const double fraction = static_cast<double>(boxValueCount(copy.global)) /
-                            boxValueCount(source.activeCells);
-    share.add(value * fraction);
   }
 #ifndef NO_MPI
   MPI_Allreduce(MPI_IN_PLACE, &missing, 1, MPI_INT, MPI_MAX,
@@ -1469,34 +905,33 @@ double RestartReader::readPlanetCharge(const VCtopology3D* vct,
 #endif
   if (missing && vct->getCartesian_rank() == 0)
     std::cerr << "WARNING: missing " << RestartCheckpoint::planetChargeName
-              << " in " << restartDir
+              << " in " << checkpoint.dataDir
               << ". Source ranks without it contribute zero.\n";
   return share.value();
 }
 
-bool RestartReader::readOpenFaceSheath(
-    const VCtopology3D* vct, const std::string& restartDir, int last_cycle,
-    const SheathLayout& destination, std::vector<double>& state, int& cycles) {
-  const auto& context =
-      contextForRestartRead(restartDir, last_cycle, vct, nullptr);
+bool RestartReader::readOpenFaceSheath(const VCtopology3D* vct,
+                                       const SheathLayout& destination,
+                                       std::vector<double>& state,
+                                       int& cycles) {
+  auto& context = contextFor(vct);
   const size_t n = destination.count();
   state.assign(kSheathCheckpointFields.size(n), 0.0);
   std::vector<long long> covered(n, 0);
   cycles = 0;
   int youngest = std::numeric_limits<int>::max();
-  for (const RestartCellCopy& copy : context.plan.cellCopies()) {
-    const std::string file = restartRankFilePath(
-        restartDir, context.checkpoint.backend, copy.sourceRank);
+  for (const RestartCopy& copy : context.plan.cellCopies()) {
+    const std::string file = checkpoint.rankPath(copy.sourceRank);
     SheathCheckpoint sheath;
     bool found = false;
-#ifdef USE_ADIOS2
-    if (context.checkpoint.backend == "adios2")
-      found = readAdiosSheath(file, last_cycle, sheath);
-#endif
-#ifndef NO_HDF5
-    if (context.checkpoint.backend == "hdf5")
-      found = readHdf5Sheath(file, sheath);
-#endif
+    context.withSource(copy.sourceRank, [&](auto& source, const auto&) {
+      const bool layout = source.array(kSheathLayoutName, sheath.layout);
+      const bool statePresent = source.array(kSheathStateName, sheath.state);
+      if (layout != statePresent)
+        eprintf("Incomplete sheath checkpoint in %s: missing %s", file.c_str(),
+                layout ? kSheathStateName : kSheathLayoutName);
+      found = layout;
+    });
     if (!found)
       continue;
     SheathLayout source;
@@ -1538,45 +973,29 @@ bool RestartReader::readOpenFaceSheath(
     state.assign(kSheathCheckpointFields.size(n), 0.0);
     cycles = 0;
   } else {
-    checkFiniteSheathState(state.data(), n, restartDir);
+    checkFiniteSheathState(state.data(), n, checkpoint.dataDir);
   }
   return whole;
 }
 
-bool RestartReader::readOutflowCurrent(const VCtopology3D* vct,
-                                       const std::string& restartDir,
-                                       int last_cycle, unsigned faces,
+bool RestartReader::readOutflowCurrent(const VCtopology3D* vct, unsigned faces,
                                        OutflowCurrent& state) {
   std::vector<double> record;
-  const auto& context =
-      contextForRestartRead(restartDir, last_cycle, vct, nullptr);
+  auto& context = contextFor(vct);
   // One source rank, all of whose cells this rank takes: the same box
   const auto& copies = context.plan.cellCopies();
   if (copies.size() != 1)
     return false;
-  const RestartCellCopy& copy = copies.front();
+  const RestartCopy& copy = copies.front();
   const RestartRankBox source =
       restartRankBoxFor(context.plan.sourceMesh(), copy.sourceRank);
   if (boxValueCount(copy.global) != boxValueCount(source.activeCells))
     return false;
-  const std::string file = restartRankFilePath(
-      restartDir, context.checkpoint.backend, copy.sourceRank);
+  const std::string file = checkpoint.rankPath(copy.sourceRank);
   bool found = false;
-#ifdef USE_ADIOS2
-  if (context.checkpoint.backend == "adios2") {
-    found = readAdiosRankState(file, last_cycle, [&](auto& io, auto& engine) {
-      return getAdiosArray(io, engine, kOutflowCurrentName, file, record);
-    });
-  }
-#endif
-#ifndef NO_HDF5
-  if (context.checkpoint.backend == "hdf5") {
-    const hid_t h5 = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-    found = readHdf5Array(h5, kOutflowCurrentName, H5T_NATIVE_DOUBLE, H5T_FLOAT,
-                          file, record);
-    H5Fclose(h5);
-  }
-#endif
+  context.withSource(copy.sourceRank, [&](auto& input, const auto&) {
+    found = input.array(kOutflowCurrentName, record);
+  });
   for (const double value : record)
     if (!std::isfinite(value))
       eprintf("Non-finite %s in %s", kOutflowCurrentName, file.c_str());
@@ -1593,32 +1012,58 @@ bool RestartReader::readOutflowCurrent(const VCtopology3D* vct,
 // readParticles  —  position, velocity, charge, and optional ID for one species
 // ===========================================================================
 
-void RestartReader::readParticles(
-    const VCtopology3D* vct, int species_number, vector_double& u,
-    vector_double& v, vector_double& w, vector_double& q, vector_double& x,
-    vector_double& y, vector_double& z, vector_cudaPclType_ID& id,
-    bool trackParticleID, const std::string& restartDir, int last_cycle) {
-  RestartReadContext& context =
-      contextForRestartRead(restartDir, last_cycle, vct, nullptr);
-  if (species_number >= context.checkpoint.mesh.ns) {
-    eprintf("ERROR: requested restart species is not present in checkpoint");
+void RestartReader::readParticles(const VCtopology3D* vct, int species_number,
+                                  vector_double& u, vector_double& v,
+                                  vector_double& w, vector_double& q,
+                                  vector_double& x, vector_double& y,
+                                  vector_double& z, vector_cudaPclType_ID& id,
+                                  bool trackParticleID) {
+  RestartReadContext& context = contextFor(vct);
+  if (species_number < 0 || species_number >= destination_.ns) {
+    eprintf("ERROR: requested restart species outside destination range");
   }
 
   if (vct->getCartesian_rank() == 0 && species_number == 0) {
-    printRestartReadSignature("Particle", context.checkpoint.backend,
-                              "active-cell", last_cycle);
+    printRestartReadSignature("Particle", checkpoint.format, "active-cell",
+                              checkpoint.cycle);
   }
 
-#ifdef USE_ADIOS2
-  if (context.checkpoint.backend == "adios2")
-    return readAdiosParticlesRemapped(context, species_number, u, v, w, q, x, y,
-                                      z, id, trackParticleID);
-#endif
-#ifndef NO_HDF5
-  if (context.checkpoint.backend == "hdf5")
-    return readHdf5ParticlesRemapped(context, species_number, u, v, w, q, x, y,
-                                     z, id, trackParticleID);
-#endif
-  eprintf("ERROR: no reader of %s restarts in this build",
-          context.checkpoint.backend.c_str());
+  const auto backend = checkpoint.format->backend;
+  const auto names =
+      ParticleDatasets::checkpoint(backend, species_number, checkpoint.cycle);
+  auto& spans = context.particleSpans;
+  spans.clear();
+  auto& layout = context.particleCellLayout;
+  for (const auto& copy : context.plan.cellCopies()) {
+    context.withSource(copy.sourceRank, [&](auto& source, const auto& box) {
+      layout.read(source, box, names, backend);
+    });
+    layout.appendSpans(copy, spans);
+  }
+  ParticleDestination dst{u, v, w, q, x, y, z, id, trackParticleID};
+  dst.resize(totalParticleSpanCount(spans));
+  for (size_t i = 0; i < spans.size();) {
+    const auto rank = spans[i].sourceRank;
+    const auto first = i;
+    size_t count = 0;
+    do {
+      count += spans[i++].count;
+    } while (i < spans.size() && spans[i].sourceRank == rank);
+    const ParticleReadGroup group{spans.data() + first, spans.data() + i,
+                                  count};
+    context.withSource(rank, [&](auto& source, const auto&) {
+      dst.readColumns(
+          group.count, [&](const char* hdf5, const char* adios, auto* column) {
+            const auto key =
+                names.path(backend == FileBackend::ADIOS2 ? adios : hdf5);
+            if constexpr (std::is_same_v<decltype(column), cudaPclType_ID*>) {
+              if (!source.contains(key)) {
+                std::fill_n(column, group.count, PARTICLE_ID_INVALID);
+                return;
+              }
+            }
+            source.readColumn(key, group, column);
+          });
+    });
+  }
 }

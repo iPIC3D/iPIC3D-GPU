@@ -224,7 +224,7 @@ public:
    * @param cycle Current simulation cycle (not read with finalCheckpoint).
    * @param finalCheckpoint Only the copy of the final checkpoint (Finalize).
    */
-  void outputCopyAsync(int cycle, bool finalCheckpoint = false);
+  bool outputCopyAsync(int cycle, bool finalCheckpoint = false);
   /**
    * @brief Write configured outputs for one cycle.
    *
@@ -316,7 +316,7 @@ private:
                                                  cudaStream_t stream);
   /** @brief Convert guarded sorter cell metadata to active-cell restart
    * metadata. */
-  void prepareActiveRestartParticleCellMetadata();
+  void submitCheckpoint(int cycle, double planetCharge);
   /** @brief Wait on the host for the copies and sums of the last
    * outputCopyAsync (eventOutputCopy). */
   void awaitOutputCopy();
@@ -497,7 +497,6 @@ private:
   string cq;
   string ds;
   string num_proc_str;
-  int restart_cycle;
   int restart_status;
   int first_cycle;
   int ns;

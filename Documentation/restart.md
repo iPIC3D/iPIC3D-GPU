@@ -29,7 +29,7 @@ All simulation parameters are read from the input file, as on a fresh start. `nc
 ## Requirements
 
 - A build with the backend of the checkpoint read: ADIOS2 or HDF5. With neither, a restart stops at startup. The HDF5 path is less tested than ADIOS2.
-- The same global mesh, no more species than the checkpoint, and compatible boundary and input parameters.
+- The same global cell counts, domain lengths and cell spacing, no more species than the checkpoint, and compatible boundary and input parameters. `--check` validates the mesh against the selected manifest. Older manifests can omit lengths and spacings.
 - The same MPI topology, or a [refinement by powers of two](#restart-remapping).
 - A checkpoint from another build, or without a build signature, gives a warning, not an error.
 
@@ -51,17 +51,19 @@ With `AsyncOutput = 1`, writer threads write the rank files while the run goes o
 
 ## Slot selection
 
-Rank 0 selects the slot and broadcasts the choice:
+Rank 0 selects the slot and broadcasts the exact manifest it checked. Every rank uses that copy to plan its reads.
 
 - With `restart=A` or `restart=B`, it tries that slot, then the other.
 - With `restart` or `restart=latest`, it tries the slot named by `latest_restart.json`, then the other. Without a usable file, it tries the slot whose manifest has the higher generation first.
 
-A slot is usable when:
+Rank 0 checks each candidate before opening the checkpoint.
 
-- its `manifest.json` exists and names that slot;
-- the manifest names a backend of this build;
-- it has a valid cycle, rank count and mesh;
-- a rank file exists for each of the `nranks` ranks it records.
+- The manifest must name its own slot. Duplicate values for a recognised key at the same level invalidate it.
+- The backend must be available in this build. Legacy manifests that omit the backend use the build default.
+- The cycle must fit the solver’s integer range. The two rank counts must agree. The mesh needs at least one species and one cell per rank on each axis. The reader supports active nodes and particles sorted by active cell.
+- Each rank needs a nonempty HDF5 file or a BP5 directory with nonempty `md.idx`, `md.0` and `data.0` files for the single-rank writer.
+
+These checks let the solver try the other slot before it opens an incomplete stream. They do not verify the contents of every dataset.
 
 A restart reads a checkpoint with the backend the manifest records, whatever `RestartWriteMethod` says.
 
@@ -113,7 +115,11 @@ A checkpoint can be loaded onto a different MPI topology when:
 
 Each destination rank reads the fields and the particles of the source boxes it overlaps. For the output files of the old decomposition, see [Output](output.md#restarts-and-existing-files) and [Data analysis](data-analysis.md#restarts).
 
-A restart reads the particles in chunks of at most 2²⁰ per array, so its host memory peaks at the particle arrays plus about 64 MB.
+Before reading particle data, the solver checks that each offset follows the preceding cell, all counts are nonnegative and their sum matches the X column length. Every particle column read must have the full expected length, even when the new rank needs only part of it. Corrupt metadata or a mismatched column stops the run. Slot fallback applies only during selection.
+
+When the solver opens a source file it verifies the saved cycle, Cartesian rank and coordinates before restoring any arrays. The rank must match the source decomposition recorded in the manifest, including when the new decomposition differs. Both backends reject incompatible numeric types.
+
+The reader keeps one source file open until it switches ranks or finishes initialisation. It opens each particle column once for all spans from a source rank and fills the final host arrays in chunks of up to 2²⁰ particles. Legacy IDs stored as doubles require up to 8 MiB of temporary storage. The reader accepts only nonnegative integers within the ID range. When a tracked species lacks an ID column, the solver generates IDs for those particles.
 
 ## Restart initialisation
 

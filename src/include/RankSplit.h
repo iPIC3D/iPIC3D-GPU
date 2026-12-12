@@ -19,6 +19,10 @@ struct RankSplit {
   constexpr int regularCells() const {
     return cells / ranks + (cells % ranks != 0);
   }
+  /** A ceiling split must leave at least one cell for the last rank. */
+  constexpr bool valid() const {
+    return cells > 0 && ranks > 0 && 1LL * (ranks - 1) * regularCells() < cells;
+  }
   /** The first global cell of the rank at a coordinate of the
    *  decomposition. */
   constexpr int firstCell(int coord) const { return coord * regularCells(); }

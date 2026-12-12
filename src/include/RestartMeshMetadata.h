@@ -2,11 +2,12 @@
 #define RESTART_MESH_METADATA_H
 
 class Collective;
-class VCtopology3D;
-class Grid3DCU;
 
 struct RestartMeshMetadata {
-  bool valid = false;
+  /** The actual run mesh for both remapping and writing checkpoints. */
+  static RestartMeshMetadata from(const Collective& col);
+
+  bool valid() const;
 
   int xlen = 1;
   int ylen = 1;
@@ -36,10 +37,5 @@ struct RestartMeshMetadata {
   bool particlesStoreActiveCellsOnly = true;
   bool particlesSortedByActiveCell = true;
 };
-
-RestartMeshMetadata makeCurrentRestartMeshMetadata(const Collective* col,
-                                                   const VCtopology3D* vct,
-                                                   const Grid3DCU* grid,
-                                                   int ns);
 
 #endif // RESTART_MESH_METADATA_H

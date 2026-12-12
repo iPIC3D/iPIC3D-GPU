@@ -511,6 +511,74 @@ VtkField readVtk(const fs::path& path) {
   return field;
 }
 
+// The four-species GEM runs exercise both tensor layouts. Read the stored
+// species independently of the solver's tag parser and check every node.
+template <class Read> bool tensorTotals(Read read, double tolerance) {
+  for (const std::string name : {"PXY", "Qxyz"}) {
+    const auto total = read(name, -1);
+    if (total.empty())
+      return false;
+    std::vector<double> sum(total.size()), magnitude(total.size());
+    for (int species = 0; species < 4; ++species) {
+      const auto values = read(name, species);
+      if (values.size() != total.size())
+        return false;
+      for (size_t i = 0; i < total.size(); ++i) {
+        sum[i] += values[i];
+        magnitude[i] += std::abs(values[i]);
+      }
+    }
+    for (size_t i = 0; i < total.size(); ++i)
+      if (!std::isfinite(total[i]) || !std::isfinite(sum[i]) ||
+          std::abs(total[i] - sum[i]) > tolerance * magnitude[i])
+        return false;
+  }
+  return true;
+}
+
+#ifdef TEST_SHDF5
+std::vector<double> readHdf5Field(hid_t file, const std::string& key,
+                                  std::array<hsize_t, 3>* shape = nullptr) {
+  int rank = 0;
+  std::array<hsize_t, 3> dims{};
+  if (H5LTget_dataset_ndims(file, key.c_str(), &rank) < 0 || rank != 3 ||
+      H5LTget_dataset_info(file, key.c_str(), dims.data(), nullptr, nullptr) <
+          0)
+    return {};
+  if (shape)
+    *shape = dims;
+  std::vector<double> data(dims[0] * dims[1] * dims[2]);
+  if (H5LTread_dataset_double(file, key.c_str(), data.data()) < 0)
+    return {};
+  return data;
+}
+
+bool hdf5TensorTotals(const fs::path& path, bool parallel) {
+  const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+  if (file < 0)
+    return false;
+  const bool ok = tensorTotals(
+      [&](std::string name, int species) {
+        if (name == "PXY")
+          name = "pXY";
+        std::string key = parallel ? "/Fields/" : "/moments/";
+        if (!parallel && species >= 0)
+          key += "species_" + std::to_string(species) + "/";
+        key += name;
+        if (species < 0)
+          key += "_tot";
+        else if (parallel)
+          key += "_" + std::to_string(species);
+        if (!parallel)
+          key += "/cycle_8";
+        return readHdf5Field(file, key);
+      },
+      1e-14);
+  H5Fclose(file);
+  return ok;
+}
+#endif
+
 /** The largest difference at a cycle between the values of a probe at x and
  *  those of its definition in the field output, over the largest value of
  *  each field; the column in name. */
@@ -731,8 +799,11 @@ void testReconnection(const Build& build) {
 #ifdef TEST_TIME_RANKS
   checkRankTimers(data, 0, 12);
 #endif
+#ifdef TEST_SHDF5
   if (build.hdf5)
-    check(holdsFile(data, "proc0.hdf"), "serial-HDF5 field file");
+    check(hdf5TensorTotals(data / "proc0.hdf", false),
+          "serial HDF5 tensor totals");
+#endif
   if (build.adios2)
     check(holdsFile(data, "particle_0.bp"), "ADIOS2 particle file");
   for (const char* folder :
@@ -1046,6 +1117,30 @@ void testSheathCheckpoints(const Build& build, const Keys& setup) {
        {SheathRestartCase::Settled, SheathRestartCase::MixedAges,
         SheathRestartCase::NonFinite})
     testSheathCheckpointRemap(build, keys, checkpoint, scenario);
+
+  // The checkpoint has already served the valid remap cases. Break an
+  // interior particle count that a row-end-only reader would overlook.
+  const auto path = checkpoint / "data/restart_A/restart0.hdf";
+  const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+  const char* counts = "/particles/species_0/cell_counts/cycle_0";
+  const hid_t dataset = H5Dopen2(file, counts, H5P_DEFAULT);
+  const hid_t space = H5Dget_space(dataset);
+  const hsize_t first = 0, one = 1;
+  const hid_t memory = H5Screate_simple(1, &one, nullptr);
+  const int invalid = -1;
+  const bool changed = H5Sget_simple_extent_ndims(space) == 1 &&
+                       H5Sselect_hyperslab(space, H5S_SELECT_SET, &first,
+                                           nullptr, &one, nullptr) >= 0 &&
+                       H5Dwrite(dataset, H5T_NATIVE_INT, memory, space,
+                                H5P_DEFAULT, &invalid) >= 0;
+  H5Sclose(memory);
+  H5Sclose(space);
+  H5Dclose(dataset);
+  H5Fclose(file);
+  check(changed, "corrupt a checkpoint particle count");
+  if (changed)
+    runSolver(build, checkpoint, kExosphere, keys, 2, true,
+              "Invalid particle offset or count");
 }
 #endif
 
@@ -1401,13 +1496,47 @@ void testParallelHdf5(const Build& build) {
   if (!build.phdf5)
     return;
   const fs::path dir = build.work / "writer_phdf5";
-  const Keys keys = gemKeys(2, 2, 3) + kQuiet +
-                    Keys{{"FieldWriteMethod", "phdf5"},
-                         {"FieldOutputCycle", "2"},
-                         {"FieldOutputTag", "B+E"},
-                         {"MomentsOutputTag", "rho+P_tot"}};
-  if (runSolver(build, dir, kGem2D, keys, kRanks))
-    check(holdsFile(dir / "data", ".h5"), "phdf5 field files");
+  const Keys keys =
+      gemKeys(2, 2, 3) + kQuiet +
+      Keys{{"nxc", "31"},
+           {"nyc", "15"},
+           {"nzc", "4"},
+           {"FieldWriteMethod", "phdf5"},
+           {"FieldOutputCycle", "2"},
+           {"FieldOutputTag", "B+E"},
+           {"MomentsOutputTag", "J_tot+rho+PXY+P_tot+Qxyz+Qxyz_tot"}};
+  if (!runSolver(build, dir, kGem2D, keys, kRanks))
+    return;
+#ifdef TEST_SHDF5
+  const auto text = deckText(build.decks / kGem2D, keys);
+  const auto name = deckValue(text, "SimulationName");
+  // The shortened upper ranks have different local sizes. A hole in the
+  // collective file could pass a totals test (zero equals a sum of zeros).
+  const auto initial = dir / "data" / (name + "_00000.h5");
+  const auto file = H5Fopen(initial.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+  check(file >= 0, "parallel HDF5 initial file");
+  if (file >= 0) {
+    std::array<hsize_t, 3> shape{};
+    const auto bz = readHdf5Field(file, "/Fields/Bz", &shape);
+    const auto guide = std::stod(deckValue(text, "B0z"));
+    check(shape == std::array<hsize_t, 3>{32, 16, 5} && !bz.empty() &&
+              std::all_of(
+                  bz.begin(), bz.end(),
+                  [guide](double b) { return std::abs(b - guide) < 1e-14; }),
+          "parallel HDF5 covers every node on an uneven grid");
+    const auto jz = readHdf5Field(file, "/Fields/Jz_tot");
+    check(jz.size() == bz.size() &&
+              std::all_of(jz.begin(), jz.end(),
+                          [](double j) { return std::isfinite(j); }) &&
+              std::any_of(jz.begin(), jz.end(),
+                          [](double j) { return j != 0; }) &&
+              H5Lexists(file, "/Fields/Jz_0", H5P_DEFAULT) == 0,
+          "parallel HDF5 total current without individual currents");
+    H5Fclose(file);
+  }
+  check(hdf5TensorTotals(dir / "data" / (name + "_00002.h5"), true),
+        "parallel HDF5 tensor totals");
+#endif
 }
 
 /**
@@ -1429,20 +1558,36 @@ void runWithProbe(const Build& build, const std::string& name,
   std::string widths;
   for (const int width : halfWidth)
     widths += std::to_string(width) + " ";
-  const Keys output = {
-      {"FieldOutputCycle", "1"},
-      {"FieldWriteMethod", vtkWriter ? vtkWriter : "pvtk"},
-      {"FieldOutputTag", "B+E"},
-      {"MomentsOutputTag", vtkWriter ? "rho+J+P+P_tot" : "rho+J+P"},
-      {"PoissonCorrection", "yes"},
-      {"PoissonCorrectionCycle", "2"}};
+  const Keys output = {{"FieldOutputCycle", "1"},
+                       {"FieldWriteMethod", vtkWriter ? vtkWriter : "pvtk"},
+                       {"FieldOutputTag", "B+E"},
+                       {"MomentsOutputTag",
+                        vtkWriter ? "rho+J+P+P_tot+Qxyz+Qxyz_tot" : "rho+J+P"},
+                       {"PoissonCorrection", "yes"},
+                       {"PoissonCorrectionCycle", "2"}};
   writeTrajectory(dir, text);
   if (!runSolver(build, dir, deck, setup + output + probeKeys(text, widths),
                  kRanks))
     return;
-  if (vtkWriter)
-    check(holdsFile(dir / "data", "_PXX_tot_2.vtk"),
-          std::string(vtkWriter) + " field files");
+  if (vtkWriter) {
+    const auto prefix = deckValue(text, "SimulationName") + "_";
+    const auto last = std::stoi(deckValue(text, "ncycles")) - 1;
+    const bool ok = tensorTotals(
+        [&](const std::string& tag, int species) {
+          const std::string id = species < 0 ? "_tot" : std::to_string(species);
+          const auto file =
+              prefix + tag + id + "_" + std::to_string(last) + ".vtk";
+          const auto field = readVtk(dir / "data" / file);
+          std::vector<double> data;
+          for (int k = 0; k < field.nodes[2]; ++k)
+            for (int j = 0; j < field.nodes[1]; ++j)
+              for (int i = 0; i < field.nodes[0]; ++i)
+                data.push_back(field.at(i, j, k, 0));
+          return data;
+        },
+        3e-7);
+    check(ok, std::string(vtkWriter) + " last-cycle tensor totals");
+  }
   check(readConserved(dir).finite(), name + ": diagnostics finite");
   const int ns = std::stoi(deckValue(text, "ns"));
   const int cycles = std::stoi(deckValue(text, "ncycles"));
@@ -1557,6 +1702,83 @@ void testCases2D(const Build& build) {
             "species 0: the initial state needs a drift speed of 2 c at (");
 }
 
+void testSerialHdf5Restart(const Build& build) {
+#ifdef TEST_SHDF5
+  if (!build.hdf5)
+    return;
+  const auto dir = build.work / "disabled_hdf5";
+  const auto data = dir / "data";
+  const auto file = data / "proc0.hdf";
+  const Keys off =
+      gemKeys(1, 1, 1) + kQuiet + Keys{{"FieldWriteMethod", "shdf5"}};
+  if (!runSolver(build, dir, kGem2D, off, 1))
+    return;
+  check(!fs::exists(file) && !fs::exists(data / "settings.hdf"),
+        "disabled output creates no serial HDF5 files");
+  // Cycle 1 is both a checkpoint and a field sample. Restarting with
+  // no active HDF5 writers must leave the previous samples in place.
+  const Keys on = off + Keys{{"ncycles", "2"},
+                             {"FieldOutputCycle", "1"},
+                             {"FieldOutputTag", "E"},
+                             {"RestartOutputCycle", "1"},
+                             {"RestartWriteMethod", "shdf5"}};
+  if (!runSolver(build, dir, kGem2D, on, 1) ||
+      !runSolver(build, dir, kGem2D, off, 1, true))
+    return;
+  const hid_t h = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+  check(h >= 0 && H5Lexists(h, "/fields/Ex/cycle_1", H5P_DEFAULT) > 0,
+        "disabled output preserves HDF5 datasets at the restart cycle");
+  if (h >= 0)
+    H5Fclose(h);
+
+  runSolver(build, dir, kGem2D, off + Keys{{"Lx", "17.125"}}, 1, true,
+            "Restart requires the original domain lengths");
+
+  // A file from another rank of an evenly divided mesh has the right shape.
+  const auto checkpoint = data / "restart_B/restart0.hdf";
+  auto setRank = [&](int value) {
+    const hid_t h5 = H5Fopen(checkpoint.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    const hid_t record =
+        h5 < 0 ? -1 : H5Dopen2(h5, "/topology/cartesian_rank", H5P_DEFAULT);
+    const bool ok = record >= 0 && H5Dwrite(record, H5T_NATIVE_INT, H5S_ALL,
+                                            H5S_ALL, H5P_DEFAULT, &value) >= 0;
+    if (record >= 0)
+      H5Dclose(record);
+    if (h5 >= 0)
+      H5Fclose(h5);
+    check(ok, "set checkpoint source rank");
+    return ok;
+  };
+  if (!setRank(1))
+    return;
+  runSolver(build, dir, kGem2D, off, 1, true, "Restart rank mismatch");
+  if (!setRank(0))
+    return;
+
+  // The selected span still fits a column with a trailing particle.
+  // Check that the reader compares the full extent with the cell table.
+  const hid_t rank = H5Fopen(checkpoint.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+  const char* y = "/particles/species_0/y/cycle_1";
+  hsize_t length = 0;
+  int ndim = 0;
+  bool changed =
+      rank >= 0 && H5LTget_dataset_ndims(rank, y, &ndim) >= 0 && ndim == 1 &&
+      H5LTget_dataset_info(rank, y, &length, nullptr, nullptr) >= 0 &&
+      H5Ldelete(rank, y, H5P_DEFAULT) >= 0;
+  if (changed) {
+    ++length;
+    const std::vector<double> dataY(length);
+    changed = H5LTmake_dataset_double(rank, y, 1, &length, dataY.data()) >= 0;
+  }
+  if (rank >= 0)
+    H5Fclose(rank);
+  check(changed, "extend a checkpoint particle column");
+  if (changed)
+    runSolver(build, dir, kGem2D, off, 1, true,
+              "Incorrect particle column size");
+#endif
+}
+
 void testCases3D(const Build& build) {
   std::cout << "3D cases\n";
   const Keys tiny3D =
@@ -1610,7 +1832,8 @@ const struct {
     {"outflow", {testOutflowZeroCurrent, testMagnetosphere}},
     {"cases_2d", {testCases2D}},
     {"output",
-     {testCases3D, testProbes, testParallelHdf5, testParticlesOfTestSpecies}},
+     {testCases3D, testProbes, testParallelHdf5, testSerialHdf5Restart,
+      testParticlesOfTestSpecies}},
 };
 
 } // namespace

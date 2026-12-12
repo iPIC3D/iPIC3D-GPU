@@ -19,286 +19,39 @@
  * limitations under the License.
  */
 
-#include <fstream>
-#include <mpi.h>
-
+#include "ParallelIO.h"
 #include "BuildInfo.h"
 #include "Collective.h"
-#include "EMfields3D.h"
-#include "Grid3DCU.h"
-#include "HostFieldLoops.h"
-#include "MPIdata.h"
-#include "OutputTagConfig.h"
-#include "ParallelIO.h"
-#include "ParticleSoAHost.h"
+#include "FieldOutput.h"
 #include "VCtopology3D.h"
 #include "debug.h"
-#include "math.h"
+#include "errors.h"
 #include <algorithm>
+#include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <iomanip>
-#include <iostream>
-#include <sstream>
-#include <vector>
 
-/*! Function used to write the EM fields using the parallel HDF5 library */
-void WriteOutputParallel(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
-                         VCtopology3D* vct, int cycle,
-                         const OutputTagConfig& cfg) {
+OwnedNodes::OwnedNodes(const Grid3DCU& grid, const CollectiveIO& col,
+                       const VCtopology3D& topology)
+    : global{col.getNxc() + 1, col.getNyc() + 1, col.getNzc() + 1},
+      local{grid.get_nxc_r() + topology.isXupper(),
+            grid.get_nyc_r() + topology.isYupper(),
+            grid.get_nzc_r() + topology.isZupper()},
+      offset{grid.getCellOffsetX(), grid.getCellOffsetY(),
+             grid.getCellOffsetZ()} {}
 
-#ifdef PHDF5
-  stringstream filenmbr;
-  string filename;
-
-  /* ------------------- */
-  /* Setup the file name */
-  /* ------------------- */
-
-  filenmbr << setfill('0') << setw(5) << cycle;
-  filename = col->getSaveDirName() + "/" + col->getSimName() + "_" +
-             filenmbr.str() + ".h5";
-
-  /* ----------------------------------------------------------------------------
-   */
-  /* Define the number of cells in the globa and local mesh and set the mesh
-   * size */
-  /* ----------------------------------------------------------------------------
-   */
-
-  int nxc = grid->getNXC();
-  int nyc = grid->getNYC();
-  int nzc = grid->getNZC();
-
-  int dglob[3] = {col->getNxc(), col->getNyc(), col->getNzc()};
-  int dlocl[3] = {nxc - 2, nyc - 2, nzc - 2};
-  double L[3] = {col->getLx(), col->getLy(), col->getLz()};
-
-  /* --------------------------------------- */
-  /* Declare and open the parallel HDF5 file */
-  /* --------------------------------------- */
-
-  PHDF5fileClass outputfile(filename, 3, vct->getCoordinates(),
-                            vct->getFieldComm());
-
-  const bool bp = (col->getParticlesOutputCycle() > 0);
-
-  outputfile.CreatePHDF5file(L, dglob, dlocl, bp);
-
-  /* ----------------------------------------------------------------- */
-  /* All quantities on the node grid: global = Nxc+1,                  */
-  /* interior local = nxc-2, upper-boundary local = nxc-1, data from 1 */
-  /*                                                                   */
-  /* This matches the VTK convention:                                  */
-  /*   VTK lx = nxn - 3 = nxc - 2  (interior)                         */
-  /*   VTK lx = nxn - 3 + 1 = nxc - 1  (upper boundary)              */
-  /* ----------------------------------------------------------------- */
-  const bool xu = vct->isXupper();
-  const bool yu = vct->isYupper();
-  const bool zu = vct->isZupper();
-  const hsize_t gdim[3] = {(hsize_t)(col->getNxc() + 1),
-                           (hsize_t)(col->getNyc() + 1),
-                           (hsize_t)(col->getNzc() + 1)};
-  const hsize_t ldim[3] = {(hsize_t)(nxc - 2 + (xu ? 1 : 0)),
-                           (hsize_t)(nyc - 2 + (yu ? 1 : 0)),
-                           (hsize_t)(nzc - 2 + (zu ? 1 : 0))};
-  const hsize_t foff[3] = {(hsize_t)(vct->getCoordinates(0) * (nxc - 2)),
-                           (hsize_t)(vct->getCoordinates(1) * (nyc - 2)),
-                           (hsize_t)(vct->getCoordinates(2) * (nzc - 2))};
-
-  const int ns = col->getNs();
-
-  // --- B field ---
-  if (cfg.writeB) {
-    outputfile.WritePHDF5dataset("Fields", "Bx", EMf->getBxTot(), 1, 1, 1, gdim,
-                                 ldim, foff);
-    outputfile.WritePHDF5dataset("Fields", "By", EMf->getByTot(), 1, 1, 1, gdim,
-                                 ldim, foff);
-    outputfile.WritePHDF5dataset("Fields", "Bz", EMf->getBzTot(), 1, 1, 1, gdim,
-                                 ldim, foff);
-  }
-
-  // --- E field ---
-  if (cfg.writeE) {
-    outputfile.WritePHDF5dataset("Fields", "Ex", EMf->getEx(), 1, 1, 1, gdim,
-                                 ldim, foff);
-    outputfile.WritePHDF5dataset("Fields", "Ey", EMf->getEy(), 1, 1, 1, gdim,
-                                 ldim, foff);
-    outputfile.WritePHDF5dataset("Fields", "Ez", EMf->getEz(), 1, 1, 1, gdim,
-                                 ldim, foff);
-  }
-
-  // --- Per-species rho ---
-  for (int si : cfg.rhoSpecies) {
-    outputfile.WritePHDF5dataset("Fields", "rho_" + std::to_string(si),
-                                 EMf->getRHOns(si), 1, 1, 1, gdim, ldim, foff,
-                                 kOutputDensityScale);
-  }
-
-  // --- Total rho ---
-  if (cfg.writeRhoTot) {
-    outputfile.WritePHDF5dataset("Fields", "rho_tot", EMf->getRHOn(), 1, 1, 1,
-                                 gdim, ldim, foff, kOutputDensityScale);
-  }
-
-  // --- Per-species J ---
-  for (int si : cfg.JSpecies) {
-    string s = std::to_string(si);
-    outputfile.WritePHDF5dataset("Fields", "Jx_" + s, EMf->getJxs(si), 1, 1, 1,
-                                 gdim, ldim, foff);
-    outputfile.WritePHDF5dataset("Fields", "Jy_" + s, EMf->getJys(si), 1, 1, 1,
-                                 gdim, ldim, foff);
-    outputfile.WritePHDF5dataset("Fields", "Jz_" + s, EMf->getJzs(si), 1, 1, 1,
-                                 gdim, ldim, foff);
-  }
-
-  // --- Total J ---
-  if (cfg.writeJTot) {
-    EMf->sumOverSpeciesJ();
-    outputfile.WritePHDF5dataset("Fields", "Jx_tot", EMf->getJx(), 1, 1, 1,
-                                 gdim, ldim, foff);
-    outputfile.WritePHDF5dataset("Fields", "Jy_tot", EMf->getJy(), 1, 1, 1,
-                                 gdim, ldim, foff);
-    outputfile.WritePHDF5dataset("Fields", "Jz_tot", EMf->getJz(), 1, 1, 1,
-                                 gdim, ldim, foff);
-  }
-
-  // --- Per-species pressure tensor ---
-  {
-    struct PDesc {
-      const char* name;
-      const std::set<int>& species;
-      arr3_double (EMfields3D::*getter)(int);
-    };
-    PDesc pdescs[] = {
-        {"pXX", cfg.PXXSpecies, &EMfields3D::getpXXsn},
-        {"pXY", cfg.PXYSpecies, &EMfields3D::getpXYsn},
-        {"pXZ", cfg.PXZSpecies, &EMfields3D::getpXZsn},
-        {"pYY", cfg.PYYSpecies, &EMfields3D::getpYYsn},
-        {"pYZ", cfg.PYZSpecies, &EMfields3D::getpYZsn},
-        {"pZZ", cfg.PZZSpecies, &EMfields3D::getpZZsn},
-    };
-    for (auto& pd : pdescs)
-      for (int si : pd.species)
-        outputfile.WritePHDF5dataset(
-            "Fields", string(pd.name) + "_" + std::to_string(si),
-            (EMf->*(pd.getter))(si), 1, 1, 1, gdim, ldim, foff);
-  }
-
-  // --- Total pressure tensor ---
-  if (cfg.needsAnyPTot()) {
-    const int nxn = grid->getNXN();
-    const int nyn = grid->getNYN();
-    const int nzn = grid->getNZN();
-    // Temporary buffer sized for full local node array (including ghosts).
-    // We write from index 1 via the WritePHDF5dataset(i0=1) overload.
-    arr3_double tmp(nxn, nyn, nzn);
-
-    auto writePTot = [&](const char* name, bool doWrite,
-                         double (EMfields3D::*g4)(int, int, int, int) const) {
-      if (!doWrite)
-        return;
-#pragma omp parallel for collapse(2) schedule(static)
-      for (int i = 0; i < (int)ldim[0]; i++)
-        for (int j = 0; j < (int)ldim[1]; j++)
-          for (int k = 0; k < (int)ldim[2]; k++) {
-            double sum = 0.0;
-            for (int s = 0; s < ns; s++)
-              sum += (EMf->*g4)(i + 1, j + 1, k + 1, s);
-            tmp[i + 1][j + 1][k + 1] = sum;
-          }
-      outputfile.WritePHDF5dataset("Fields", string(name) + "_tot", tmp, 1, 1,
-                                   1, gdim, ldim, foff);
-    };
-
-    writePTot("pXX", cfg.writePXXTot, &EMfields3D::getpXXsn);
-    writePTot("pXY", cfg.writePXYTot, &EMfields3D::getpXYsn);
-    writePTot("pXZ", cfg.writePXZTot, &EMfields3D::getpXZsn);
-    writePTot("pYY", cfg.writePYYTot, &EMfields3D::getpYYsn);
-    writePTot("pYZ", cfg.writePYZTot, &EMfields3D::getpYZsn);
-    writePTot("pZZ", cfg.writePZZTot, &EMfields3D::getpZZsn);
-  }
-
-  // --- Per-species heat-flux tensor ---
-  for (int c = 0; c < HeatFlux::ComponentCount; ++c) {
-    for (int si : cfg.heatFluxSpecies[c]) {
-      outputfile.WritePHDF5dataset(
-          "Fields",
-          string(HeatFlux::ComponentNames[c]) + "_" + std::to_string(si),
-          EMf->getHeatFluxComponent(si, c), 1, 1, 1, gdim, ldim, foff);
-    }
-  }
-
-  // --- Total heat-flux tensor ---
-  if (cfg.needsAnyHeatFluxTot()) {
-    const int nxn = grid->getNXN();
-    const int nyn = grid->getNYN();
-    const int nzn = grid->getNZN();
-    arr3_double tmp(nxn, nyn, nzn);
-
-    for (int c = 0; c < HeatFlux::ComponentCount; ++c) {
-      if (!cfg.writeHeatFluxTot[c])
-        continue;
-#pragma omp parallel for collapse(2) schedule(static)
-      for (int i = 0; i < (int)ldim[0]; i++)
-        for (int j = 0; j < (int)ldim[1]; j++)
-          for (int k = 0; k < (int)ldim[2]; k++) {
-            double sum = 0.0;
-            for (int s = 0; s < ns; s++)
-              sum += EMf->getHeatFlux(i + 1, j + 1, k + 1, s, c);
-            tmp[i + 1][j + 1][k + 1] = sum;
-          }
-      outputfile.WritePHDF5dataset("Fields",
-                                   string(HeatFlux::ComponentNames[c]) + "_tot",
-                                   tmp, 1, 1, 1, gdim, ldim, foff);
-    }
-  }
-
-  outputfile.ClosePHDF5file();
-
-#else
-  eprintf(" The input file requests the use of the Parallel HDF5 functions,\n"
-          " but the code has been compiled using the sequential HDF5 library.\n"
-          " Recompile the code using the parallel HDF5 options\n"
-          " or change the input file options. ");
-#endif
+// A failed split collective cannot safely be retried with a reused buffer.
+void checkOutputMPI(int error, const char* operation, const std::string& path) {
+  if (error == MPI_SUCCESS)
+    return;
+  char message[MPI_MAX_ERROR_STRING];
+  int length = 0;
+  MPI_Error_string(error, message, &length);
+  eprintf("%s failed for %s: %.*s", operation, path.c_str(), length, message);
 }
 
-#include <functional>
-
-// ─── VTK MPI-IO helpers ──────────────────────────────────────────────
-
-/** Common grid geometry for VTK writers. */
-struct VTKGridInfo {
-  int nxn, nyn,
-      nzn; // local node counts (excluding ghosts, +1 for upper boundary)
-  int dimX, dimY, dimZ; // global node counts
-  double spaceX, spaceY, spaceZ;
-  int nPoints;
-  int cycle;      // simulation cycle (used by nonblocking writers)
-  int lx, ly, lz; // local write sizes (interior nodes excluding 3 ghost layers)
-};
-
-static VTKGridInfo getVTKGridInfo(Grid3DCU* grid, CollectiveIO* col,
-                                  VCtopology3D* vct) {
-  VTKGridInfo g;
-  g.nxn = grid->getNXN() + (vct->isXupper() ? 1 : 0);
-  g.nyn = grid->getNYN() + (vct->isYupper() ? 1 : 0);
-  g.nzn = grid->getNZN() + (vct->isZupper() ? 1 : 0);
-  g.dimX = col->getNxc() + 1;
-  g.dimY = col->getNyc() + 1;
-  g.dimZ = col->getNzc() + 1;
-  g.spaceX = g.dimX > 1 ? col->getLx() / (g.dimX - 1) : col->getLx();
-  g.spaceY = g.dimY > 1 ? col->getLy() / (g.dimY - 1) : col->getLy();
-  g.spaceZ = g.dimZ > 1 ? col->getLz() / (g.dimZ - 1) : col->getLz();
-  g.nPoints = g.dimX * g.dimY * g.dimZ;
-  g.cycle = 0;
-  g.lx = g.nxn - 3;
-  g.ly = g.nyn - 3;
-  g.lz = g.nzn - 3;
-  return g;
-}
-
+namespace {
 /**
  * @brief Header of a BINARY STRUCTURED_POINTS legacy VTK file, with the build
  *        identity as dataset field data (BuildInfo.h) between the geometry and
@@ -307,8 +60,12 @@ static VTKGridInfo getVTKGridInfo(Grid3DCU* grid, CollectiveIO* col,
  * @param pointData The lines after POINT_DATA (VECTORS/SCALARS ...).
  */
 static std::string vtkHeader(const std::string& description,
-                             const VTKGridInfo& g,
+                             const std::array<int, 3>& dims,
+                             const CollectiveIO& col,
                              const std::string& pointData) {
+  // A distributed mesh can exceed INT_MAX nodes even when each rank fits
+  // in one MPI count.
+  const std::uint64_t points = std::uint64_t(dims[0]) * dims[1] * dims[2];
   char geometry[512];
   snprintf(geometry, sizeof(geometry),
            "# vtk DataFile Version 2.0\n"
@@ -318,33 +75,17 @@ static std::string vtkHeader(const std::string& description,
            "DIMENSIONS %d %d %d\n"
            "ORIGIN 0 0 0\n"
            "SPACING %f %f %f\n",
-           description.c_str(), g.dimX, g.dimY, g.dimZ, g.spaceX, g.spaceY,
-           g.spaceZ);
+           description.c_str(), dims[0], dims[1], dims[2], col.getDx(),
+           col.getDy(), col.getDz());
   return std::string(geometry) + iPic3D::build::vtkFieldData() + "POINT_DATA " +
-         std::to_string(g.nPoints) + "\n" + pointData;
-}
-
-/**
- * @brief Collective open of a new VTK file. A file of the same name (from an
- *        earlier run segment) is removed first: its header, which holds the
- *        build identity, can be longer, and its last bytes would stay at the
- *        end of the new file.
- */
-static void openNewVTK(MPI_Comm comm, const std::string& path, MPI_File* fh) {
-  int rank = 0;
-  MPI_Comm_rank(comm, &rank);
-  if (rank == 0)
-    MPI_File_delete(path.c_str(), MPI_INFO_NULL); // no such file: ignored
-  MPI_Barrier(comm);
-  MPI_File_open(comm, path.c_str(), MPI_MODE_CREATE | MPI_MODE_WRONLY,
-                MPI_INFO_NULL, fh);
+         std::to_string(points) + "\n" + pointData;
 }
 
 /** Store of fillNodesXFastest for the VTK files: float32, big-endian (the
  *  legacy VTK binary order) on a little-endian machine. */
 struct vtkFloat {
-  bool swap;
-  explicit vtkFloat(bool littleEndian) : swap(littleEndian) {}
+  const std::uint16_t one = 1;
+  const bool swap = *reinterpret_cast<const unsigned char*>(&one) != 0;
   float operator()(double x) const {
     float f = (float)x;
     if (swap) {
@@ -357,823 +98,193 @@ struct vtkFloat {
   }
 };
 
-/**
- * @brief Write a 3-component vector VTK file via MPI-IO.  sample(i, j, k, v)
- *        gives the 3 components at local node (i, j, k).
- */
-template <typename Sample>
-static void writeVectorVTK(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
-                           VCtopology3D* vct, const std::string& filepath,
-                           const std::string& vectorName,
-                           const std::string& description, float**** buf,
-                           const VTKGridInfo& g, Sample&& sample) {
-  const int lx = g.nxn - 3, ly = g.nyn - 3, lz = g.nzn - 3;
-  fillNodesXFastest<3>(buf[0][0][0], lx, ly, lz, sample,
-                       vtkFloat(EMf->isLittleEndian()));
-
-  const std::string header =
-      vtkHeader(description, g, "VECTORS " + vectorName + " float\n");
-  const int nelem = static_cast<int>(header.size());
-  MPI_Offset disp = nelem;
-  MPI_File fh;
-  MPI_Status status;
-
-  openNewVTK(vct->getFieldComm(), filepath, &fh);
-  if (vct->getCartesian_rank() == 0)
-    MPI_File_write(fh, const_cast<char*>(header.data()), nelem, MPI_BYTE,
-                   &status);
-
-  int ec = MPI_File_set_view(fh, disp, EMf->getXYZeType(),
-                             EMf->getProcviewXYZ(), "native", MPI_INFO_NULL);
-  if (ec != MPI_SUCCESS) {
-    char es[100];
-    int len, cls;
-    MPI_Error_class(ec, &cls);
-    MPI_Error_string(cls, es, &len);
-    dprintf("Error in MPI_File_set_view: %s\n", es);
+std::string vtkDescription(OutputVariable v) {
+  const std::string prefix =
+      v.species < 0 ? "Total " : "Species " + std::to_string(v.species) + " ";
+  switch (v.kind) {
+  case Quantity::B:
+    return "Magnetic Field";
+  case Quantity::E:
+    return "Electric Field";
+  case Quantity::J:
+    return prefix + "current";
+  case Quantity::Rho:
+    return prefix + (v.species < 0 ? "charge density" : "density");
+  case Quantity::Pressure:
+    return prefix + "pressure " + v.name();
+  case Quantity::HeatFlux:
+    return prefix + "heat flux " + v.name();
   }
-  ec = MPI_File_write_all(fh, buf[0][0][0], lx * ly * lz, EMf->getXYZeType(),
-                          &status);
-  if (ec != MPI_SUCCESS) {
-    char es[100];
-    int len, cls;
-    MPI_Error_class(ec, &cls);
-    MPI_Error_string(cls, es, &len);
-    dprintf("Error in MPI_File_write_all: %s\n", es);
-  }
-  MPI_File_close(&fh);
+  return "";
 }
+} // namespace
 
-/**
- * @brief Write a scalar VTK file via MPI-IO.  sample(i, j, k, v) gives the
- *        value v[0] at local node (i, j, k).
- */
-template <typename Sample>
-static void writeScalarVTK(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
-                           VCtopology3D* vct, const std::string& filepath,
-                           const std::string& scalarName,
-                           const std::string& description, float*** buf,
-                           const VTKGridInfo& g, Sample&& sample) {
-  const int lx = g.nxn - 3, ly = g.nyn - 3, lz = g.nzn - 3;
-  fillNodesXFastest<1>(buf[0][0], lx, ly, lz, sample,
-                       vtkFloat(EMf->isLittleEndian()));
+VTKWriter::VTKWriter(Grid3DCU& grid, EMfields3D& fields, CollectiveIO& col,
+                     VCtopology3D& topology)
+    : fields_(fields), topology_(topology),
+      nonblocking_(col.getFieldBackend() == FieldBackend::NBCVTK),
+      ns_(col.getNs()), nodes_(grid, col, topology) {
+  const std::string prefix =
+      col.getSaveDirName() + "/" + col.getSimName() + "_";
+  std::size_t components = 0;
+  col.getOutputConfig().forEach([&](OutputVariable v) {
+    const std::string tag = v.name() + v.suffix();
+    const std::string pointData =
+        v.isVector() ? "VECTORS " + tag + " float\n"
+                     : "SCALARS " + tag + " float\nLOOKUP_TABLE default\n";
+    datasets_.push_back(
+        {v, prefix + tag + "_",
+         vtkHeader(vtkDescription(v), nodes_.global, col, pointData)});
+    const std::size_t width = v.components();
+    components =
+        nonblocking_ ? components + width : std::max(components, width);
+  });
 
-  const std::string header =
-      vtkHeader(description, g,
-                "SCALARS " + scalarName + " float\nLOOKUP_TABLE default\n");
-  const int nelem = static_cast<int>(header.size());
-  MPI_Offset disp = nelem;
-  MPI_File fh;
-  MPI_Status status;
+  if (datasets_.empty())
+    return;
+  const auto& n = nodes_.local;
+  const std::size_t nodes = std::size_t(n[0]) * n[1] * n[2];
+  if (nodes > INT_MAX || components > SIZE_MAX / sizeof(float) / nodes)
+    eprintf("VTK output exceeds the MPI count or buffer size limit for %s",
+            prefix.c_str());
+  count_ = static_cast<int>(nodes);
 
-  openNewVTK(vct->getFieldComm(), filepath, &fh);
-  if (vct->getCartesian_rank() == 0)
-    MPI_File_write(fh, const_cast<char*>(header.data()), nelem, MPI_BYTE,
-                   &status);
-
-  int ec = MPI_File_set_view(fh, disp, MPI_FLOAT, EMf->getProcview(), "native",
-                             MPI_INFO_NULL);
-  if (ec != MPI_SUCCESS) {
-    char es[100];
-    int len, cls;
-    MPI_Error_class(ec, &cls);
-    MPI_Error_string(cls, es, &len);
-    dprintf("Error in MPI_File_set_view: %s\n", es);
-  }
-  ec = MPI_File_write_all(fh, buf[0][0], lx * ly * lz, MPI_FLOAT, &status);
-  if (ec != MPI_SUCCESS) {
-    char es[100];
-    int len, cls;
-    MPI_Error_class(ec, &cls);
-    MPI_Error_string(cls, es, &len);
-    dprintf("Error in MPI_File_write_all: %s\n", es);
-  }
-  MPI_File_close(&fh);
-}
-
-/** Build a VTK output file path. */
-static std::string vtkPath(CollectiveIO* col, const std::string& tag,
-                           int cycle) {
-  ostringstream ss;
-  ss << col->getSaveDirName() << "/" << col->getSimName() << "_" << tag << "_"
-     << cycle << ".vtk";
-  return ss.str();
-}
-
-// ─── WriteFieldsVTK: B and E (OutputTagConfig) ───────────────────────
-
-void WriteFieldsVTK(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
-                    VCtopology3D* vct, const string& outputTag, int cycle,
-                    float**** fieldwritebuffer) {
-
-  const OutputTagConfig& cfg = col->getOutputConfig();
-  VTKGridInfo g = getVTKGridInfo(grid, col, vct);
-
-  if (cfg.writeB) {
-    writeVectorVTK(grid, EMf, col, vct, vtkPath(col, "B", cycle), "B",
-                   "Magnetic Field", fieldwritebuffer, g,
-                   [&](int i, int j, int k, double* v) {
-                     v[0] = EMf->getBxTot(i, j, k);
-                     v[1] = EMf->getByTot(i, j, k);
-                     v[2] = EMf->getBzTot(i, j, k);
-                   });
-  }
-
-  if (cfg.writeE) {
-    writeVectorVTK(grid, EMf, col, vct, vtkPath(col, "E", cycle), "E",
-                   "Electric Field", fieldwritebuffer, g,
-                   [&](int i, int j, int k, double* v) {
-                     v[0] = EMf->getEx(i, j, k);
-                     v[1] = EMf->getEy(i, j, k);
-                     v[2] = EMf->getEz(i, j, k);
-                   });
-  }
-}
-
-// ─── WriteMomentsVTK: OutputTagConfig, numeric species naming ───────────
-
-void WriteMomentsVTK(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
-                     VCtopology3D* vct, const string& outputTag, int cycle,
-                     float*** momentswritebuffer) {
-
-  const OutputTagConfig& cfg = col->getOutputConfig();
-  VTKGridInfo g = getVTKGridInfo(grid, col, vct);
-  const int ns = col->getNs();
-
-  // --- Per-species rho ---
-  for (int si : cfg.rhoSpecies) {
-    writeScalarVTK(grid, EMf, col, vct,
-                   vtkPath(col, "rho" + std::to_string(si), cycle),
-                   "rho" + std::to_string(si),
-                   "Species " + std::to_string(si) + " density",
-                   momentswritebuffer, g, [&](int i, int j, int k, double* v) {
-                     v[0] = (EMf->getRHOns(i, j, k, si) * kOutputDensityScale);
-                   });
-  }
-
-  // --- Total rho ---
-  if (cfg.writeRhoTot) {
-    writeScalarVTK(grid, EMf, col, vct, vtkPath(col, "rho_tot", cycle),
-                   "rho_tot", "Total charge density", momentswritebuffer, g,
-                   [&](int i, int j, int k, double* v) {
-                     v[0] = (EMf->getRHOn(i, j, k) * kOutputDensityScale);
-                   });
-  }
-
-  // --- Per-species J and Total J ---
-  // J is a vector quantity and uses the field (vector) write buffer.
-  // These are written by WriteMomentsJVTK(), called separately from IOManager.
-
-  // --- Per-species pressure tensor components ---
-  struct PDesc {
-    const char* name;
-    const std::set<int>& species;
-    bool writeTot;
-    std::function<double(int, int, int, int)> getter;
+  checkOutputMPI(MPI_Type_contiguous(3, MPI_FLOAT, &xyz_),
+                 "MPI_Type_contiguous", prefix);
+  checkOutputMPI(MPI_Type_commit(&xyz_), "MPI_Type_commit", prefix);
+  auto makeView = [&](MPI_Datatype element, MPI_Datatype& view) {
+    // MPI_ORDER_FORTRAN makes the first (X) index vary fastest.
+    checkOutputMPI(MPI_Type_create_subarray(3, nodes_.global.data(), n.data(),
+                                            nodes_.offset.data(),
+                                            MPI_ORDER_FORTRAN, element, &view),
+                   "MPI_Type_create_subarray", prefix);
+    checkOutputMPI(MPI_Type_commit(&view), "MPI_Type_commit", prefix);
   };
-  PDesc pdescs[] = {
-      {"PXX", cfg.PXXSpecies, cfg.writePXXTot,
-       [&](int x, int y, int z, int s) { return EMf->getpXXsn(x, y, z, s); }},
-      {"PXY", cfg.PXYSpecies, cfg.writePXYTot,
-       [&](int x, int y, int z, int s) { return EMf->getpXYsn(x, y, z, s); }},
-      {"PXZ", cfg.PXZSpecies, cfg.writePXZTot,
-       [&](int x, int y, int z, int s) { return EMf->getpXZsn(x, y, z, s); }},
-      {"PYY", cfg.PYYSpecies, cfg.writePYYTot,
-       [&](int x, int y, int z, int s) { return EMf->getpYYsn(x, y, z, s); }},
-      {"PYZ", cfg.PYZSpecies, cfg.writePYZTot,
-       [&](int x, int y, int z, int s) { return EMf->getpYZsn(x, y, z, s); }},
-      {"PZZ", cfg.PZZSpecies, cfg.writePZZTot,
-       [&](int x, int y, int z, int s) { return EMf->getpZZsn(x, y, z, s); }},
-  };
-
-  for (auto& pd : pdescs) {
-    // Per-species
-    for (int si : pd.species) {
-      std::string tag = std::string(pd.name) + std::to_string(si);
-      writeScalarVTK(grid, EMf, col, vct, vtkPath(col, tag, cycle), tag,
-                     "Species " + std::to_string(si) + " pressure " + pd.name,
-                     momentswritebuffer, g,
-                     [&](int i, int j, int k, double* v) {
-                       v[0] = pd.getter(i, j, k, si);
-                     });
-    }
-    // Total (sum over all species on-the-fly)
-    if (pd.writeTot) {
-      std::string tag = std::string(pd.name) + "_tot";
-      writeScalarVTK(grid, EMf, col, vct, vtkPath(col, tag, cycle), tag,
-                     "Total pressure " + std::string(pd.name),
-                     momentswritebuffer, g,
-                     [&](int i, int j, int k, double* v) {
-                       double sum = 0.0;
-                       for (int s = 0; s < ns; s++)
-                         sum += pd.getter(i, j, k, s);
-                       v[0] = sum;
-                     });
-    }
-  }
-
-  // --- Per-species and total heat-flux tensor components ---
-  for (int c = 0; c < HeatFlux::ComponentCount; ++c) {
-    const std::string name = HeatFlux::ComponentNames[c];
-    for (int si : cfg.heatFluxSpecies[c]) {
-      std::string tag = name + std::to_string(si);
-      writeScalarVTK(grid, EMf, col, vct, vtkPath(col, tag, cycle), tag,
-                     "Species " + std::to_string(si) + " heat flux " + name,
-                     momentswritebuffer, g,
-                     [&](int i, int j, int k, double* v) {
-                       v[0] = EMf->getHeatFlux(i, j, k, si, c);
-                     });
-    }
-    if (cfg.writeHeatFluxTot[c]) {
-      std::string tag = name + "_tot";
-      writeScalarVTK(grid, EMf, col, vct, vtkPath(col, tag, cycle), tag,
-                     "Total heat flux " + name, momentswritebuffer, g,
-                     [&](int i, int j, int k, double* v) {
-                       double sum = 0.0;
-                       for (int s = 0; s < ns; s++)
-                         sum += EMf->getHeatFlux(i, j, k, s, c);
-                       v[0] = sum;
-                     });
-    }
+  makeView(xyz_, vectorView_);
+  makeView(MPI_FLOAT, scalarView_);
+  storage_.reset(new float[components * nodes]);
+  float* next = storage_.get();
+  for (auto& dataset : datasets_) {
+    const bool vector = dataset.variable.isVector();
+    dataset.element = vector ? xyz_ : MPI_FLOAT;
+    dataset.view = vector ? vectorView_ : scalarView_;
+    dataset.buffer = next;
+    if (nonblocking_)
+      next += nodes * dataset.variable.components();
   }
 }
 
-/**
- * @brief Write per-species and total J as vector VTK files.
- *
- * Called from IOManager after field writes (needs the vector write buffer).
- */
-void WriteMomentsJVTK(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
-                      VCtopology3D* vct, int cycle,
-                      float**** fieldwritebuffer) {
-  const OutputTagConfig& cfg = col->getOutputConfig();
-  VTKGridInfo g = getVTKGridInfo(grid, col, vct);
-  const int ns = col->getNs();
+VTKWriter::~VTKWriter() {
+  // Destruction may follow MPI_Finalize. Only explicit completion is
+  // collective.
+  for (const auto& dataset : datasets_)
+    if (dataset.file != MPI_FILE_NULL) {
+      dprintf(
+          "Pending VTK writes at shutdown. IOManager::finalize was missed.\n");
+      break;
+    }
+}
 
-  // Per-species J
-  for (int si : cfg.JSpecies) {
-    writeVectorVTK(
-        grid, EMf, col, vct, vtkPath(col, "J" + std::to_string(si), cycle),
-        "J" + std::to_string(si), "Species " + std::to_string(si) + " current",
-        fieldwritebuffer, g, [&](int i, int j, int k, double* v) {
-          v[0] = EMf->getJxs(i, j, k, si);
-          v[1] = EMf->getJys(i, j, k, si);
-          v[2] = EMf->getJzs(i, j, k, si);
+template <int Components, typename Sample>
+void VTKWriter::writeVTK(Dataset& dataset, int cycle, Sample&& sample) {
+  static_assert(Components == 1 || Components == 3);
+  const auto& n = nodes_.local;
+  fillNodesXFastest<Components>(dataset.buffer, n[0], n[1], n[2], sample,
+                                vtkFloat{});
+  prepareFile(dataset, cycle);
+  if (!nonblocking_) {
+    checkOutputMPI(MPI_File_write_all(dataset.file, dataset.buffer, count_,
+                                      dataset.element, MPI_STATUS_IGNORE),
+                   "MPI_File_write_all", dataset.prefix);
+    checkOutputMPI(MPI_File_close(&dataset.file), "MPI_File_close",
+                   dataset.prefix);
+  }
+}
+
+void VTKWriter::prepareFile(Dataset& d, int cycle) {
+  const std::string path = d.prefix + std::to_string(cycle) + ".vtk";
+  checkOutputMPI(MPI_File_open(topology_.getFieldComm(), path.c_str(),
+                               MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL,
+                               &d.file),
+                 "MPI_File_open", path);
+  // A previous run's build header may be longer.
+  checkOutputMPI(MPI_File_set_size(d.file, 0), "MPI_File_set_size", path);
+  // Finish truncating on every rank before rank zero writes the header.
+  checkOutputMPI(MPI_Barrier(topology_.getFieldComm()), "MPI_Barrier", path);
+  const int bytes = static_cast<int>(d.header.size());
+  if (topology_.getCartesian_rank() == 0)
+    checkOutputMPI(MPI_File_write(d.file, d.header.data(), bytes, MPI_BYTE,
+                                  MPI_STATUS_IGNORE),
+                   "MPI_File_write", path);
+  checkOutputMPI(MPI_File_set_view(d.file, bytes, d.element, d.view, "native",
+                                   MPI_INFO_NULL),
+                 "MPI_File_set_view", path);
+}
+
+void VTKWriter::complete() {
+  for (auto& d : datasets_) {
+    if (d.file == MPI_FILE_NULL)
+      continue;
+    checkOutputMPI(MPI_File_write_all_end(d.file, d.buffer, MPI_STATUS_IGNORE),
+                   "MPI_File_write_all_end", d.prefix);
+    // MPI_File_close resets the handle to MPI_FILE_NULL.
+    checkOutputMPI(MPI_File_close(&d.file), "MPI_File_close", d.prefix);
+  }
+}
+
+void VTKWriter::finalize() {
+  complete();
+  for (auto* type : {&vectorView_, &scalarView_, &xyz_})
+    if (*type != MPI_DATATYPE_NULL)
+      checkOutputMPI(MPI_Type_free(type), "MPI_Type_free", "VTK file view");
+}
+
+void VTKWriter::write(int cycle) {
+  complete();
+  for (auto& d : datasets_) {
+    const auto v = d.variable;
+    if (v.isVector()) {
+      const auto xyz = fieldOutput::vectorComponents(fields_, v);
+      if (v.kind == Quantity::B) {
+        const auto ext = fieldOutput::externalB(fields_);
+        writeVTK<3>(d, cycle, [&](int i, int j, int k, double* out) {
+          for (int c = 0; c < 3; ++c)
+            out[c] = xyz[c].get(i, j, k) + ext[c].get(i, j, k);
         });
-  }
-
-  // Total J
-  if (cfg.writeJTot) {
-    writeVectorVTK(grid, EMf, col, vct, vtkPath(col, "J_tot", cycle), "J_tot",
-                   "Total current", fieldwritebuffer, g,
-                   [&](int i, int j, int k, double* v) {
-                     v[0] = EMf->getJx(i, j, k);
-                     v[1] = EMf->getJy(i, j, k);
-                     v[2] = EMf->getJz(i, j, k);
-                   });
-  }
-}
-
-// ─── Non-blocking VTK helpers (shared grid setup) ────────────────────────────
-
-template <typename Sample>
-static void nbcVectorWrite(EMfields3D* EMf, CollectiveIO* col,
-                           VCtopology3D* vct, float**** fieldwritebuffer,
-                           int counter, const VTKGridInfo& g,
-                           const std::string& tag, const std::string& desc,
-                           Sample&& sample, MPI_File* fhArr) {
-  float**** buf = &fieldwritebuffer[counter * g.lz];
-  fillNodesXFastest<3>(buf[0][0][0], g.lx, g.ly, g.lz, sample,
-                       vtkFloat(EMf->isLittleEndian()));
-
-  const std::string header = vtkHeader(desc, g, "VECTORS " + tag + " float\n");
-  const int nelem = static_cast<int>(header.size());
-  MPI_Offset disp = nelem;
-
-  std::string filename = vtkPath(col, tag, 0); // cycle filled below
-  {
-    std::ostringstream ss;
-    ss << col->getSaveDirName() << "/" << col->getSimName() << "_" << tag << "_"
-       << g.cycle << ".vtk";
-    filename = ss.str();
-  }
-
-  openNewVTK(vct->getFieldComm(), filename, &fhArr[counter]);
-
-  if (vct->getCartesian_rank() == 0) {
-    MPI_Status status;
-    MPI_File_write(fhArr[counter], const_cast<char*>(header.data()), nelem,
-                   MPI_BYTE, &status);
-  }
-
-  int ec = MPI_File_set_view(fhArr[counter], disp, EMf->getXYZeType(),
-                             EMf->getProcviewXYZ(), "native", MPI_INFO_NULL);
-  if (ec != MPI_SUCCESS) {
-    char es[100];
-    int len, cls;
-    MPI_Error_class(ec, &cls);
-    MPI_Error_string(cls, es, &len);
-    dprintf("Error in MPI_File_set_view: %s\n", es);
-  }
-
-  ec = MPI_File_write_all_begin(fhArr[counter], buf[0][0][0],
-                                g.lx * g.ly * g.lz, EMf->getXYZeType());
-  if (ec != MPI_SUCCESS) {
-    char es[100];
-    int len, cls;
-    MPI_Error_class(ec, &cls);
-    MPI_Error_string(cls, es, &len);
-    dprintf("Error in MPI_File_iwrite: %s\n", es);
-  }
-}
-
-template <typename Sample>
-static void nbcScalarWrite(EMfields3D* EMf, CollectiveIO* col,
-                           VCtopology3D* vct, float*** momentswritebuffer,
-                           int counter, const VTKGridInfo& g,
-                           const std::string& tag, const std::string& desc,
-                           Sample&& sample, MPI_File* fhArr) {
-  float*** buf = &momentswritebuffer[counter * g.lz];
-  fillNodesXFastest<1>(buf[0][0], g.lx, g.ly, g.lz, sample,
-                       vtkFloat(EMf->isLittleEndian()));
-
-  const std::string header =
-      vtkHeader(desc, g, "SCALARS " + tag + " float\nLOOKUP_TABLE default\n");
-  const int nelem = static_cast<int>(header.size());
-  MPI_Offset disp = nelem;
-
-  std::ostringstream ss;
-  ss << col->getSaveDirName() << "/" << col->getSimName() << "_" << tag << "_"
-     << g.cycle << ".vtk";
-
-  openNewVTK(vct->getFieldComm(), ss.str(), &fhArr[counter]);
-
-  if (vct->getCartesian_rank() == 0) {
-    MPI_Status status;
-    MPI_File_write(fhArr[counter], const_cast<char*>(header.data()), nelem,
-                   MPI_BYTE, &status);
-  }
-
-  int ec = MPI_File_set_view(fhArr[counter], disp, MPI_FLOAT,
-                             EMf->getProcview(), "native", MPI_INFO_NULL);
-  if (ec != MPI_SUCCESS) {
-    char es[100];
-    int len, cls;
-    MPI_Error_class(ec, &cls);
-    MPI_Error_string(cls, es, &len);
-    dprintf("Error in MPI_File_set_view: %s\n", es);
-  }
-
-  ec = MPI_File_write_all_begin(fhArr[counter], buf[0][0], g.lx * g.ly * g.lz,
-                                MPI_FLOAT);
-  if (ec != MPI_SUCCESS) {
-    char es[100];
-    int len, cls;
-    MPI_Error_class(ec, &cls);
-    MPI_Error_string(cls, es, &len);
-    dprintf("Error in MPI_File_iwrite: %s\n", es);
-  }
-}
-
-// ─── WriteFieldsVTKNonblk: B, E, per-species J, J_tot (OutputTagConfig) ──
-
-int WriteFieldsVTKNonblk(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
-                         VCtopology3D* vct, int cycle,
-                         float**** fieldwritebuffer, MPI_Request requestArr[],
-                         MPI_File fhArr[]) {
-  const OutputTagConfig& cfg = col->getOutputConfig();
-  VTKGridInfo g = getVTKGridInfo(grid, col, vct);
-  g.cycle = cycle;
-  int counter = 0;
-
-  if (cfg.writeB) {
-    nbcVectorWrite(
-        EMf, col, vct, fieldwritebuffer, counter, g, "B", "Magnetic Field",
-        [&](int i, int j, int k, double* v) {
-          v[0] = EMf->getBxTot(i, j, k);
-          v[1] = EMf->getByTot(i, j, k);
-          v[2] = EMf->getBzTot(i, j, k);
-        },
-        fhArr);
-    counter++;
-  }
-
-  if (cfg.writeE) {
-    nbcVectorWrite(
-        EMf, col, vct, fieldwritebuffer, counter, g, "E", "Electric Field",
-        [&](int i, int j, int k, double* v) {
-          v[0] = EMf->getEx(i, j, k);
-          v[1] = EMf->getEy(i, j, k);
-          v[2] = EMf->getEz(i, j, k);
-        },
-        fhArr);
-    counter++;
-  }
-
-  for (int si : cfg.JSpecies) {
-    nbcVectorWrite(
-        EMf, col, vct, fieldwritebuffer, counter, g, "J" + std::to_string(si),
-        "Species " + std::to_string(si) + " current",
-        [&](int i, int j, int k, double* v) {
-          v[0] = EMf->getJxs(i, j, k, si);
-          v[1] = EMf->getJys(i, j, k, si);
-          v[2] = EMf->getJzs(i, j, k, si);
-        },
-        fhArr);
-    counter++;
-  }
-
-  if (cfg.writeJTot) {
-    nbcVectorWrite(
-        EMf, col, vct, fieldwritebuffer, counter, g, "J_tot", "Total current",
-        [&](int i, int j, int k, double* v) {
-          v[0] = EMf->getJx(i, j, k);
-          v[1] = EMf->getJy(i, j, k);
-          v[2] = EMf->getJz(i, j, k);
-        },
-        fhArr);
-    counter++;
-  }
-
-  return counter;
-}
-
-// ─── WriteMomentsVTKNonblk: OutputTagConfig, numeric species naming ─────
-
-int WriteMomentsVTKNonblk(Grid3DCU* grid, EMfields3D* EMf, CollectiveIO* col,
-                          VCtopology3D* vct, int cycle,
-                          float*** momentswritebuffer, MPI_Request requestArr[],
-                          MPI_File fhArr[]) {
-  const OutputTagConfig& cfg = col->getOutputConfig();
-  VTKGridInfo g = getVTKGridInfo(grid, col, vct);
-  g.cycle = cycle;
-  const int ns = col->getNs();
-  int counter = 0;
-
-  // Per-species rho
-  for (int si : cfg.rhoSpecies) {
-    nbcScalarWrite(
-        EMf, col, vct, momentswritebuffer, counter, g,
-        "rho" + std::to_string(si),
-        "Species " + std::to_string(si) + " density",
-        [&](int i, int j, int k, double* v) {
-          v[0] = (EMf->getRHOns(i, j, k, si) * kOutputDensityScale);
-        },
-        fhArr);
-    counter++;
-  }
-
-  // Total rho
-  if (cfg.writeRhoTot) {
-    nbcScalarWrite(
-        EMf, col, vct, momentswritebuffer, counter, g, "rho_tot",
-        "Total charge density",
-        [&](int i, int j, int k, double* v) {
-          v[0] = (EMf->getRHOn(i, j, k) * kOutputDensityScale);
-        },
-        fhArr);
-    counter++;
-  }
-
-  // Per-species and total pressure tensor components
-  struct PDesc {
-    const char* name;
-    const std::set<int>& species;
-    bool writeTot;
-    std::function<double(int, int, int, int)> getter;
-  };
-  PDesc pdescs[] = {
-      {"PXX", cfg.PXXSpecies, cfg.writePXXTot,
-       [&](int x, int y, int z, int s) { return EMf->getpXXsn(x, y, z, s); }},
-      {"PXY", cfg.PXYSpecies, cfg.writePXYTot,
-       [&](int x, int y, int z, int s) { return EMf->getpXYsn(x, y, z, s); }},
-      {"PXZ", cfg.PXZSpecies, cfg.writePXZTot,
-       [&](int x, int y, int z, int s) { return EMf->getpXZsn(x, y, z, s); }},
-      {"PYY", cfg.PYYSpecies, cfg.writePYYTot,
-       [&](int x, int y, int z, int s) { return EMf->getpYYsn(x, y, z, s); }},
-      {"PYZ", cfg.PYZSpecies, cfg.writePYZTot,
-       [&](int x, int y, int z, int s) { return EMf->getpYZsn(x, y, z, s); }},
-      {"PZZ", cfg.PZZSpecies, cfg.writePZZTot,
-       [&](int x, int y, int z, int s) { return EMf->getpZZsn(x, y, z, s); }},
-  };
-
-  for (auto& pd : pdescs) {
-    for (int si : pd.species) {
-      std::string tag = std::string(pd.name) + std::to_string(si);
-      nbcScalarWrite(
-          EMf, col, vct, momentswritebuffer, counter, g, tag,
-          "Species " + std::to_string(si) + " pressure " + pd.name,
-          [&](int i, int j, int k, double* v) {
-            v[0] = pd.getter(i, j, k, si);
-          },
-          fhArr);
-      counter++;
-    }
-    if (pd.writeTot) {
-      std::string tag = std::string(pd.name) + "_tot";
-      nbcScalarWrite(
-          EMf, col, vct, momentswritebuffer, counter, g, tag,
-          "Total pressure " + std::string(pd.name),
-          [&](int i, int j, int k, double* v) {
-            double sum = 0.0;
-            for (int s = 0; s < ns; s++)
-              sum += pd.getter(i, j, k, s);
-            v[0] = sum;
-          },
-          fhArr);
-      counter++;
-    }
-  }
-
-  // Per-species and total heat-flux tensor components
-  for (int c = 0; c < HeatFlux::ComponentCount; ++c) {
-    const std::string name = HeatFlux::ComponentNames[c];
-    for (int si : cfg.heatFluxSpecies[c]) {
-      std::string tag = name + std::to_string(si);
-      nbcScalarWrite(
-          EMf, col, vct, momentswritebuffer, counter, g, tag,
-          "Species " + std::to_string(si) + " heat flux " + name,
-          [&](int i, int j, int k, double* v) {
-            v[0] = EMf->getHeatFlux(i, j, k, si, c);
-          },
-          fhArr);
-      counter++;
-    }
-    if (cfg.writeHeatFluxTot[c]) {
-      std::string tag = name + "_tot";
-      nbcScalarWrite(
-          EMf, col, vct, momentswritebuffer, counter, g, tag,
-          "Total heat flux " + name,
-          [&](int i, int j, int k, double* v) {
-            double sum = 0.0;
-            for (int s = 0; s < ns; s++)
-              sum += EMf->getHeatFlux(i, j, k, s, c);
-            v[0] = sum;
-          },
-          fhArr);
-      counter++;
-    }
-  }
-
-  return counter;
-}
-
-// Not used: the VTK writers swap in fillNodesXFastest (vtkFloat)
-void ByteSwap(unsigned char* b, int n) {
-  int i = 0;
-  int j = n - 1;
-  while (i < j) {
-    std::swap(b[i], b[j]);
-    i++, j--;
-  }
-}
-
-void WriteTestPclsVTK(int nspec, Grid3DCU* grid, ParticleSoAHost** testpart,
-                      EMfields3D* EMf, CollectiveIO* col, VCtopology3D* vct,
-                      const string& tag, int cycle, MPI_Request* testpartMPIReq,
-                      MPI_File* fh) {
-  /* the below is nonblocking collective IO
-   * const int nop = testpart[0].getNOP();
-
-  if(cycle>0){
-          MPI_Wait(headerReq, status);
-          MPI_Wait(dataReq, status);
-          MPI_Wait(footReq, status);
-//  		MPI_File_close(&fh);
-//  		int error_code=status->MPI_ERROR;
-//  		if (error_code != MPI_SUCCESS) {
-//  			char error_string[100];
-//  			int length_of_error_string, error_class;
-//
-//  			MPI_Error_class(error_code, &error_class);
-//  			MPI_Error_string(error_class, error_string,
-&length_of_error_string);
-//  			dprintf("MPI_Wait error: %s\n", error_string);
-//  		}
-  }else{
-          pclbuffersize = nop*3*1.2;
-          testpclPos = new float[pclbuffersize];
-  }
-
-  if(nop>pclbuffersize){
-          pclbuffersize = nop*3*1.2;
-          delete testpclPos;
-          testpclPos = new float[pclbuffersize];
-  }
-
-//  	for (int pidx = 0; pidx < nop; pidx++) {
-//  		testpclPos[pidx*3+0]=(float)(testpart[0]).getX(pidx);
-//  		testpclPos[pidx*3+1]=(float)(testpart[0]).getY(pidx);
-//  		testpclPos[pidx*3+2]=(float)(testpart[0]).getZ(pidx);
-//  	}
-
-  //write to parallel vtk pvtu files
-  int  is=0;
-  ostringstream filename;
-  filename << col->getSaveDirName() << "/" << col->getSimName() <<
-"_testparticle"<< testpart[is].get_species_num() << "_cycle" << cycle << ".vtu";
-  MPI_File_open(vct->getComm(),filename.str().c_str(),
-MPI_MODE_CREATE|MPI_MODE_WRONLY, MPI_INFO_NULL, &fh); MPI_File_set_view(fh, 0,
-MPI_BYTE, MPI_BYTE, "native", MPI_INFO_NULL);
-
-    ofstream myfile;
-    myfile.open ("example.vtu");
-    myfile <<  "<?xml version=\"1.0\"?>\n"
-                          "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\"
-byte_order=\"LittleEndian\">\n" "  <UnstructuredGrid>\n" "    <Piece
-NumberOfPoints=\"1\" NumberOfCells=\"1\">\n" "		<Cells>\n" "
-<DataArray type=\"UInt8\" Name=\"connectivity\" format=\"ascii\">0
-1</DataArray>\n" "			<DataArray type=\"UInt8\"
-Name=\"offsets\" 		format=\"ascii\">1</DataArray>\n" "
-<DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">1</DataArray>\n" "
-</Cells>\n" "		<Points>\n" "        	<DataArray type=\"Float32\"
-NumberOfComponents=\"3\" format=\"acscii\">\n" << (testpart[0]).getX(100) <<
-(testpart[0]).getY(100)  << (testpart[0]).getZ(100) << "
-</DataArray>\n" "		</Points>\n" "	</Piece>\n" "
-</UnstructuredGrid>\n"
-                                                                          "</VTKFile>";
-    myfile.close();
-
-  char header[8192];
-  sprintf(header, "<?xml version=\"1.0\"?>\n"
-                                  "<VTKFile type=\"UnstructuredGrid\"
-version=\"0.1\" byte_order=\"%s\">\n" "  <UnstructuredGrid>\n" "    <Piece
-NumberOfPoints=\"%d\" NumberOfCells=\"1\">\n" "		<Cells>\n" "
-<DataArray type=\"UInt8\" Name=\"connectivity\" format=\"ascii\">0
-1</DataArray>\n" "			<DataArray type=\"UInt8\"
-Name=\"offsets\" 		format=\"ascii\">1</DataArray>\n" "
-<DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">1</DataArray>\n" "
-</Cells>\n" "		<Points>\n" "        	<DataArray type=\"Float32\"
-NumberOfComponents=\"3\" format=\"binary\">\n", (EMf->isLittleEndian()
-?"LittleEndian":"BigEndian"),3);
-
-  int nelem = strlen(header);
-  int charsize=sizeof(char);
-  MPI_Offset disp = nelem*charsize;
-
-  //MPI_File_iwrite(fh, header, nelem, MPI_BYTE, headerReq);
-  MPI_File_write(fh, header, nelem, MPI_BYTE, status);
-
-  int err = MPI_File_set_view(fh, disp, MPI_FLOAT, MPI_FLOAT, "native",
-MPI_INFO_NULL); if(err){ dprintf("Error in MPI_File_set_view\n");
-                }
-
-  //dprintf("testpart[is].getNOP() = %d, sizeof(SpeciesParticle)=%d, u = %f, x =
-%f ",testpart[0].getNOP(), sizeof(SpeciesParticle), pcl.get_u(), pcl.get_x());
-  //const SpeciesParticle *pclptr = testpart[is].get_pclptr(0);
-  //const SpeciesParticle * pclptr = (SpeciesParticle * )temppcl;
-  //dprintf("temppcl u = %f, x= %f",pclptr->get_u() , pclptr->get_x());
-//	MPI_Datatype particleType;
-//	MPI_Type_vector
-(10,3,sizeof(SpeciesParticle),MPI_DOUBLE,&particleType);//testpart[0].getNOP()
-//	MPI_Type_commit(&particleType);
-
-  //MPI_File_iwrite(fh, pclptr, 1, particleType, dataReq);
-  testpclPos[0]=1.1;testpclPos[1]=2.1;testpclPos[2]=3.1;
-  testpclPos[3]=1.1;testpclPos[4]=2.1;testpclPos[5]=3.1;
-  testpclPos[6]=1.1;testpclPos[7]=2.1;testpclPos[8]=3.1;
-  MPI_File_write_all(fh, testpclPos, 9, MPI_FLOAT, status);
-   int tcount=0;
-    MPI_Get_count(status, MPI_FLOAT, &tcount);
-    dprintf(" wrote %i MPI_FLOAT",  tcount);
-  int error_code=status->MPI_ERROR;
-  if (error_code != MPI_SUCCESS) {
-          char error_string[100];
-          int length_of_error_string, error_class;
-
-          MPI_Error_class(error_code, &error_class);
-          MPI_Error_string(error_class, error_string, &length_of_error_string);
-          dprintf("MPI_File_write error: %s\n", error_string);
-  }
-
-  char foot[8192];
-  sprintf(foot, "			</DataArray>\n"
-                                          "		</Points>\n"
-                                          "	</Piece>\n"
-                                          "	</UnstructuredGrid>\n"
-                                          "</VTKFile>");
-  //nelem = strlen(foot);
-  //MPI_File_set_view(fh, disp+9, MPI_BYTE, MPI_BYTE, "native", MPI_INFO_NULL);
-  //MPI_File_iwrite(fh, foot, nelem, MPI_BYTE, footReq);
-  //MPI_File_write(fh, foot, nelem, MPI_BYTE, status);
-
-  if(cycle==LastCycle()){
-          MPI_Wait(headerReq, status);
-          MPI_Wait(dataReq, status);
-          MPI_Wait(footReq, status);
-      MPI_File_close(&fh);
-  }
-   * */
-  MPI_Status* status;
-  if (cycle > 0) {
-    dprintf("Previous writing done");
-    MPI_Wait(testpartMPIReq, status);
-    dprintf("Previous writing done");
-    int error_code = status->MPI_ERROR;
-    if (error_code != MPI_SUCCESS) {
-      char error_string[100];
-      int length_of_error_string, error_class;
-
-      MPI_Error_class(error_code, &error_class);
-      MPI_Error_string(error_class, error_string, &length_of_error_string);
-      dprintf("MPI_Wait error: %s\n", error_string);
+      } else {
+        writeVTK<3>(d, cycle, [&](int i, int j, int k, double* out) {
+          for (int c = 0; c < 3; ++c)
+            out[c] = xyz[c].get(i, j, k);
+        });
+      }
+    } else if (v.kind == Quantity::Rho) {
+      const auto rho = fieldOutput::density(fields_, v);
+      writeVTK<1>(d, cycle, [&](int i, int j, int k, double* out) {
+        out[0] = rho.get(i, j, k) * kOutputDensityScale;
+      });
     } else {
-      if (vct->getCartesian_rank() == 0)
-        MPI_File_close(fh);
-      dprintf("Previous writing done");
+      const auto data = fieldOutput::tensor(fields_, v);
+      if (v.species >= 0) {
+        writeVTK<1>(d, cycle, [&](int i, int j, int k, double* out) {
+          out[0] = *data.row(v.species, i, j, k);
+        });
+      } else {
+        writeVTK<1>(d, cycle, [&](int i, int j, int k, double* out) {
+          double sum = 0.0;
+          for (int s = 0; s < ns_; ++s)
+            sum += *data.row(s, i, j, k);
+          out[0] = sum;
+        });
+      }
     }
   }
 
-  // buffering if no full
-  const int timesteps = 10;
-  int nopStep[timesteps];
-
-  // write to parallel vtk pvtu files
-
-  int is = 0;
-
-  char header[12048];
-  sprintf(
-      header,
-      "<?xml version=\"1.0\"?>\n"
-      "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"%s\">\n"
-      "  <UnstructuredGrid>\n"
-      "    <Piece NumberOfPoints=\"%d\" NumberOfCells=\"1\">\n"
-      "		<Cells>\n"
-      "			<DataArray type=\"UInt8\" Name=\"connectivity\" "
-      "format=\"ascii\">0 1</DataArray>\n"
-      "			<DataArray type=\"UInt8\" Name=\"offsets\" 	"
-      "	format=\"ascii\">0</DataArray>\n"
-      "			<DataArray type=\"UInt8\" Name=\"types\"    	"
-      "format=\"ascii\">11</DataArray>\n"
-      "		</Cells>\n"
-      "		<Points>\n"
-      "        	<DataArray type=\"Float32\" NumberOfComponents=\"3\" "
-      "format=\"ascii\">\n"
-      "			</DataArray>\n"
-      "		</Points>\n"
-      "	</Piece>\n"
-      "	</UnstructuredGrid>\n"
-      "</VTKFile>",
-      (EMf->isLittleEndian() ? "LittleEndian" : "BigEndian"),
-      testpart[is]->getNOP());
-
-  int nelem = strlen(header);
-  int charsize = sizeof(char);
-  MPI_Offset disp = nelem * charsize;
-
-  ostringstream filename;
-  filename << col->getSaveDirName() << "/" << col->getSimName()
-           << "_testparticle" << testpart[is]->get_species_num() << "_cycle"
-           << cycle << ".vtu";
-  MPI_File_open(vct->getFieldComm(), filename.str().c_str(),
-                MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, fh);
-
-  MPI_File_set_view(*fh, 0, MPI_BYTE, MPI_BYTE, "native", MPI_INFO_NULL);
-  if (vct->getCartesian_rank() == 0) {
-
-    MPI_File_iwrite(*fh, header, nelem, MPI_BYTE, testpartMPIReq);
-  }
-
-  /*
-   *
-<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">
-<UnstructuredGrid>
-<Piece NumberOfPoints="9" NumberOfCells="1">
-  <Cells>
-  <DataArray type="Int32" Name="connectivity" format="ascii">
-    0 1 2 3 4 5 6 7 8
-  </DataArray>
-          <DataArray type="Int32" Name="offsets" format="ascii">
-           0
-          </DataArray>
-
-          <DataArray type="UInt8" Name="types" format="ascii">
-                  1
-          </DataArray>
-  </Cells>
-
-<PointData Scalars="testpartID">
-  <DataArray type="UInt16" Name="testpartID" format="ascii">
-    0 1 2 3 4 5 6 7 8
-  </DataArray>
-
-  <DataArray type="Float32" Name="testpartVelocity" NumberOfComponents="3"
-format="ascii"> -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
-    -1 -1 -1
-    -1 -1 -1
-  </DataArray>
-</PointData>
-
-<Points>
-  <DataArray type="Float32" NumberOfComponents="3" format="ascii">
-    0 0 0 0 0 1 0 0 2
-    0 1 0 0 1 1 0 1 2
-    0 2 0 0 2 1 0 2 2
-  </DataArray>
-</Points>
-</Piece>
-</UnstructuredGrid>
-</VTKFile>
-   * */
+  // Finish all collective opens and file views before starting the split
+  // writes. Interleaving them can stall later opens behind pending I/O.
+  // Each dataset keeps its own buffer until complete() on the next cycle.
+  if (nonblocking_)
+    for (auto& d : datasets_)
+      checkOutputMPI(
+          MPI_File_write_all_begin(d.file, d.buffer, count_, d.element),
+          "MPI_File_write_all_begin", d.prefix);
 }

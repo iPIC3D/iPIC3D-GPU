@@ -33,14 +33,7 @@ struct RestartRankBox {
   RestartBox3D ownedActiveNodes;
 };
 
-struct RestartNodeCopy {
-  int sourceRank = 0;
-  RestartBox3D global;
-  RestartBox3D sourceLocal;
-  RestartBox3D destinationLocal;
-};
-
-struct RestartCellCopy {
+struct RestartCopy {
   int sourceRank = 0;
   RestartBox3D global;
   RestartBox3D sourceLocal;
@@ -49,6 +42,10 @@ struct RestartCellCopy {
 
 class RestartRemapPlan {
 public:
+  // Run the same compatibility checks for --check and the live remap.
+  static void validateMeshes(const RestartMeshMetadata& source,
+                             const RestartMeshMetadata& destination);
+
   RestartRemapPlan(const RestartMeshMetadata& source,
                    const RestartMeshMetadata& destination, int destinationRank);
 
@@ -56,9 +53,9 @@ public:
   const RestartMeshMetadata& destinationMesh() const { return destination_; }
   const RestartRankBox& destinationBox() const { return destinationBox_; }
 
-  const std::vector<RestartNodeCopy>& nodeCopies() const { return nodeCopies_; }
+  const std::vector<RestartCopy>& nodeCopies() const { return nodeCopies_; }
 
-  const std::vector<RestartCellCopy>& cellCopies() const { return cellCopies_; }
+  const std::vector<RestartCopy>& cellCopies() const { return cellCopies_; }
 
   int destinationRank() const { return destinationRank_; }
 
@@ -67,8 +64,8 @@ private:
   RestartMeshMetadata destination_;
   int destinationRank_ = 0;
   RestartRankBox destinationBox_;
-  std::vector<RestartNodeCopy> nodeCopies_;
-  std::vector<RestartCellCopy> cellCopies_;
+  std::vector<RestartCopy> nodeCopies_;
+  std::vector<RestartCopy> cellCopies_;
 };
 
 RestartRankBox restartRankBoxFor(const RestartMeshMetadata& mesh, int rank);

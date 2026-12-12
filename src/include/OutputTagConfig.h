@@ -2,345 +2,213 @@
 #define OUTPUT_TAG_CONFIG_H
 
 #include "HeatFluxComponents.h"
+#include "OutputBackend.h"
+#include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstdio>
-#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <vector>
 
 /** The factor of the charge densities (rho) in the field output and in the
  *  probes: they are written times 4 pi, with these digits of pi. */
 inline constexpr double kOutputDensityScale = 4 * 3.1415926535897;
 
-/**
- * @brief Parsed FieldOutputTag / MomentsOutputTag: the tokens are split on
- * '+', trimmed and matched exactly; unknown tokens are warned about and
- * ignored.
- *
- * Field tags: B, E; Je, Ji, Je2, Ji3 (current of species 0-3) and rho (total
- * charge density).
- *
- * Moments tags use numeric species indexing:
- *   bare name (rho, J, PXX, ..., P, Q)  → all species
- *   name + digit (rho0, J2, PXX3, Qxyz1) → single species
- *   name_tot (rho_tot, J_tot, PXX_tot, P_tot, Qxyz_tot) → sum over species
- */
-struct OutputTagConfig {
+// The order matches the pressure array accessors in FieldOutput.h.
+inline constexpr std::array<const char*, 6> kPressureNames = {
+    "PXX", "PXY", "PXZ", "PYY", "PYZ", "PZZ"};
 
-  // --- Field flags ---
-  bool writeB = false;
-  bool writeE = false;
+struct MomentSelection {
+  std::set<int> species;
+  bool total = false;
 
-  // --- Per-species moment sets (contain species indices to write) ---
-  std::set<int> rhoSpecies;
-  std::set<int> JSpecies;
-  std::set<int> PXXSpecies;
-  std::set<int> PXYSpecies;
-  std::set<int> PXZSpecies;
-  std::set<int> PYYSpecies;
-  std::set<int> PYZSpecies;
-  std::set<int> PZZSpecies;
-  std::array<std::set<int>, HeatFlux::ComponentCount> heatFluxSpecies;
-
-  // --- Total flags ---
-  bool writeRhoTot = false;
-  bool writeJTot = false;
-  bool writePXXTot = false;
-  bool writePXYTot = false;
-  bool writePXZTot = false;
-  bool writePYYTot = false;
-  bool writePYZTot = false;
-  bool writePZZTot = false;
-  std::array<bool, HeatFlux::ComponentCount> writeHeatFluxTot = {};
-
-  // --- Convenience queries ---
-
-  bool needsAnyField() const {
-    return writeB || writeE || !JSpecies.empty() || writeJTot;
-  }
-
-  bool needsAnyMoments() const {
-    return !rhoSpecies.empty() || !PXXSpecies.empty() || !PXYSpecies.empty() ||
-           !PXZSpecies.empty() || !PYYSpecies.empty() || !PYZSpecies.empty() ||
-           !PZZSpecies.empty() || writeRhoTot || writeJTot || writePXXTot ||
-           writePXYTot || writePXZTot || writePYYTot || writePYZTot ||
-           writePZZTot || needsAnyHeatFlux();
-  }
-
-  bool needsJTotComputation() const { return writeJTot; }
-
-  bool needsAnyPTot() const {
-    return writePXXTot || writePXYTot || writePXZTot || writePYYTot ||
-           writePYZTot || writePZZTot;
-  }
-
-  bool needsAnyHeatFlux() const {
-    for (int c = 0; c < HeatFlux::ComponentCount; ++c) {
-      if (!heatFluxSpecies[c].empty() || writeHeatFluxTot[c])
-        return true;
-    }
-    return false;
-  }
-
-  bool needsAnyHeatFluxTot() const {
-    for (bool doWrite : writeHeatFluxTot)
-      if (doWrite)
-        return true;
-    return false;
-  }
-
-  /** Number of scalar moment writes (rho, pressure and heat flux; J is a
-   * vector). */
-  int countMomentWrites() const {
-    int n = 0;
-    n += (int)rhoSpecies.size();
-    n += (int)PXXSpecies.size();
-    n += (int)PXYSpecies.size();
-    n += (int)PXZSpecies.size();
-    n += (int)PYYSpecies.size();
-    n += (int)PYZSpecies.size();
-    n += (int)PZZSpecies.size();
-    if (writeRhoTot)
-      n++;
-    if (writePXXTot)
-      n++;
-    if (writePXYTot)
-      n++;
-    if (writePXZTot)
-      n++;
-    if (writePYYTot)
-      n++;
-    if (writePYZTot)
-      n++;
-    if (writePZZTot)
-      n++;
-    for (int c = 0; c < HeatFlux::ComponentCount; ++c) {
-      n += (int)heatFluxSpecies[c].size();
-      if (writeHeatFluxTot[c])
-        n++;
-    }
-    return n;
-  }
-
-  /** Number of vector writes for fields (B, E, per-species J, J_tot). */
-  int countFieldWrites() const {
-    int n = 0;
-    if (writeB)
-      n++;
-    if (writeE)
-      n++;
-    n += (int)JSpecies.size();
-    if (writeJTot)
-      n++;
-    return n;
+  bool any() const { return total || !species.empty(); }
+  void selectAll(int ns) {
+    for (int s = 0; s < ns; ++s)
+      species.insert(s);
   }
 };
 
-// ---------- Helper: add all species 0..ns-1 to a set ----------
-inline void addAllSpecies(std::set<int>& s, int ns) {
-  for (int i = 0; i < ns; i++)
-    s.insert(i);
-}
+enum class Quantity { B, E, J, Rho, Pressure, HeatFlux };
 
-// ---------- Helper: add all P components for all species ----------
-inline void addAllPressureSpecies(OutputTagConfig& cfg, int ns) {
-  addAllSpecies(cfg.PXXSpecies, ns);
-  addAllSpecies(cfg.PXYSpecies, ns);
-  addAllSpecies(cfg.PXZSpecies, ns);
-  addAllSpecies(cfg.PYYSpecies, ns);
-  addAllSpecies(cfg.PYZSpecies, ns);
-  addAllSpecies(cfg.PZZSpecies, ns);
-}
+/** A single vector or scalar. Species -1 denotes a field or a total. */
+struct OutputVariable {
+  Quantity kind;
+  int species = -1;
+  int component = 0;
 
-// ---------- Helper: add all P components for one species ----------
-inline void addPressureForSpecies(OutputTagConfig& cfg, int si) {
-  cfg.PXXSpecies.insert(si);
-  cfg.PXYSpecies.insert(si);
-  cfg.PXZSpecies.insert(si);
-  cfg.PYYSpecies.insert(si);
-  cfg.PYZSpecies.insert(si);
-  cfg.PZZSpecies.insert(si);
-}
+  bool isField() const { return kind == Quantity::B || kind == Quantity::E; }
+  bool isVector() const { return isField() || kind == Quantity::J; }
+  std::size_t components() const { return isVector() ? 3 : 1; }
+  std::string suffix(const char* separator = "") const {
+    if (species >= 0)
+      return separator + std::to_string(species);
+    return isField() ? "" : "_tot";
+  }
+  // The checkpoint reader and both dataset writers use these exact paths.
+  std::string componentName(int axis) const {
+    std::string key = name();
+    if (isVector())
+      key += "xyz"[axis];
+    else if (kind == Quantity::Pressure)
+      key[0] = 'p';
+    return key;
+  }
+  std::string serialPath(int axis, int cycle) const {
+    std::string path = isField() ? "/fields/" : "/moments/";
+    if (species >= 0)
+      path += "species_" + std::to_string(species) + "/";
+    path += componentName(axis);
+    if (species < 0 &&
+        (kind == Quantity::Pressure || kind == Quantity::HeatFlux))
+      path += suffix();
+    return path + "/cycle_" + std::to_string(cycle);
+  }
+  std::string adiosName(int axis) const {
+    std::string key = componentName(axis);
+    if (species >= 0) {
+      key += kind == Quantity::Pressure ? "Species" : "sSpecies";
+      key += std::to_string(species);
+    }
+    return key;
+  }
+  const char* name() const {
+    switch (kind) {
+    case Quantity::B:
+      return "B";
+    case Quantity::E:
+      return "E";
+    case Quantity::J:
+      return "J";
+    case Quantity::Rho:
+      return "rho";
+    case Quantity::Pressure:
+      return kPressureNames[component];
+    case Quantity::HeatFlux:
+      return HeatFlux::ComponentNames[component];
+    }
+    return "";
+  }
+};
 
-// ---------- Helper: set all P total flags ----------
-inline void setAllPressureTot(OutputTagConfig& cfg) {
-  cfg.writePXXTot = true;
-  cfg.writePXYTot = true;
-  cfg.writePXZTot = true;
-  cfg.writePYYTot = true;
-  cfg.writePYZTot = true;
-  cfg.writePZZTot = true;
-}
+/** Field and moment tags share selections. Sets deduplicate aliases and keep
+ *  species in the same order on every rank. */
+struct OutputTagConfig {
+  bool writeB = false, writeE = false;
+  MomentSelection rho, current;
+  std::array<MomentSelection, kPressureNames.size()> pressure;
+  std::array<MomentSelection, HeatFlux::ComponentCount> heatFlux;
 
-inline void addAllHeatFluxSpecies(OutputTagConfig& cfg, int ns) {
-  for (auto& species : cfg.heatFluxSpecies)
-    addAllSpecies(species, ns);
-}
+  // A checkpoint always stores the evolved fields and each species' raw
+  // moments, independently of the diagnostic output tags.
+  static OutputTagConfig checkpoint(int ns) {
+    OutputTagConfig cfg;
+    cfg.writeB = cfg.writeE = true;
+    cfg.rho.selectAll(ns);
+    cfg.current.selectAll(ns);
+    for (auto& p : cfg.pressure)
+      p.selectAll(ns);
+    return cfg;
+  }
 
-inline void addHeatFluxForSpecies(OutputTagConfig& cfg, int si) {
-  for (auto& species : cfg.heatFluxSpecies)
-    species.insert(si);
-}
+  bool needsAnyPressure() const {
+    return std::any_of(pressure.begin(), pressure.end(),
+                       [](const auto& p) { return p.any(); });
+  }
+  bool needsAnyHeatFlux() const {
+    return std::any_of(heatFlux.begin(), heatFlux.end(),
+                       [](const auto& q) { return q.any(); });
+  }
+  bool any() const {
+    return writeB || writeE || current.any() || rho.any() ||
+           needsAnyPressure() || needsAnyHeatFlux();
+  }
 
-inline void setAllHeatFluxTot(OutputTagConfig& cfg) {
-  for (auto& doWrite : cfg.writeHeatFluxTot)
-    doWrite = true;
-}
+  // All writers and VTK buffer sizing traverse this exact sequence. A tensor
+  // total sums all species regardless of which individual species are output.
+  template <typename Emit> void forEach(Emit&& emit) const {
+    auto moment = [&](Quantity kind, const MomentSelection& selection,
+                      int component = 0) {
+      for (int s : selection.species)
+        emit(OutputVariable{kind, s, component});
+      if (selection.total)
+        emit(OutputVariable{kind, -1, component});
+    };
+    if (writeB)
+      emit(OutputVariable{Quantity::B});
+    if (writeE)
+      emit(OutputVariable{Quantity::E});
+    moment(Quantity::J, current);
+    moment(Quantity::Rho, rho);
+    for (int c = 0; c < int(pressure.size()); ++c)
+      moment(Quantity::Pressure, pressure[c], c);
+    for (int c = 0; c < int(heatFlux.size()); ++c)
+      moment(Quantity::HeatFlux, heatFlux[c], c);
+  }
+};
 
-inline int heatFluxComponentFromToken(const std::string& token) {
-  for (int c = 0; c < HeatFlux::ComponentCount; ++c)
-    if (token == HeatFlux::ComponentNames[c])
-      return c;
-  return -1;
-}
-
-/**
- * @brief Parse one moments-tag token.
- *
- * @return true if the token was recognised and handled, false otherwise.
+/** Split off the optional species or total suffix once, then apply it to a
+ *  single quantity or a whole tensor. Unknown names are reported by the caller.
  */
 inline bool parseMomentToken(const std::string& tok, int ns,
                              OutputTagConfig& cfg) {
-  // --- Totals (check _tot before bare names) ---
-  if (tok == "rho_tot") {
-    cfg.writeRhoTot = true;
-    return true;
+  std::string_view name(tok);
+  const bool total = name.size() >= 4 && name.substr(name.size() - 4) == "_tot";
+  int species = -1;
+  bool invalid = false;
+  if (total) {
+    name.remove_suffix(4);
+  } else {
+    auto end = name.size();
+    while (end && name[end - 1] >= '0' && name[end - 1] <= '9')
+      --end;
+    if (end < name.size()) {
+      const auto result = std::from_chars(name.data() + end,
+                                          name.data() + name.size(), species);
+      invalid = result.ec != std::errc{} || species >= ns;
+      name = name.substr(0, end);
+    }
   }
-  if (tok == "J_tot") {
-    cfg.writeJTot = true;
-    return true;
-  }
-  if (tok == "P_tot") {
-    setAllPressureTot(cfg);
-    return true;
-  }
-  if (tok == "PXX_tot") {
-    cfg.writePXXTot = true;
-    return true;
-  }
-  if (tok == "PXY_tot") {
-    cfg.writePXYTot = true;
-    return true;
-  }
-  if (tok == "PXZ_tot") {
-    cfg.writePXZTot = true;
-    return true;
-  }
-  if (tok == "PYY_tot") {
-    cfg.writePYYTot = true;
-    return true;
-  }
-  if (tok == "PYZ_tot") {
-    cfg.writePYZTot = true;
-    return true;
-  }
-  if (tok == "PZZ_tot") {
-    cfg.writePZZTot = true;
-    return true;
-  }
-  if (tok == "Q_tot") {
-    setAllHeatFluxTot(cfg);
-    return true;
-  }
-  for (int c = 0; c < HeatFlux::ComponentCount; ++c) {
-    if (tok == std::string(HeatFlux::ComponentNames[c]) + "_tot") {
-      cfg.writeHeatFluxTot[c] = true;
+
+  auto select = [&](MomentSelection& selection) {
+    if (invalid)
+      return;
+    if (total)
+      selection.total = true;
+    else if (species >= 0)
+      selection.species.insert(species);
+    else
+      selection.selectAll(ns);
+  };
+  auto tensor = [&](std::string_view group, const auto& names, auto& entries) {
+    if (name == group) {
+      for (auto& entry : entries)
+        select(entry);
       return true;
     }
-  }
-
-  // --- Bare names (all species) ---
-  if (tok == "rho") {
-    addAllSpecies(cfg.rhoSpecies, ns);
-    return true;
-  }
-  if (tok == "J") {
-    addAllSpecies(cfg.JSpecies, ns);
-    return true;
-  }
-  if (tok == "P") {
-    addAllPressureSpecies(cfg, ns);
-    return true;
-  }
-  if (tok == "PXX") {
-    addAllSpecies(cfg.PXXSpecies, ns);
-    return true;
-  }
-  if (tok == "PXY") {
-    addAllSpecies(cfg.PXYSpecies, ns);
-    return true;
-  }
-  if (tok == "PXZ") {
-    addAllSpecies(cfg.PXZSpecies, ns);
-    return true;
-  }
-  if (tok == "PYY") {
-    addAllSpecies(cfg.PYYSpecies, ns);
-    return true;
-  }
-  if (tok == "PYZ") {
-    addAllSpecies(cfg.PYZSpecies, ns);
-    return true;
-  }
-  if (tok == "PZZ") {
-    addAllSpecies(cfg.PZZSpecies, ns);
-    return true;
-  }
-  if (tok == "Q") {
-    addAllHeatFluxSpecies(cfg, ns);
-    return true;
-  }
-  {
-    const int component = heatFluxComponentFromToken(tok);
-    if (component >= 0) {
-      addAllSpecies(cfg.heatFluxSpecies[component], ns);
-      return true;
-    }
-  }
-
-  // --- Species-indexed: name followed by one or more digits ---
-  static const std::regex re("^(rho|J|PXX|PXY|PXZ|PYY|PYZ|PZZ|P|Qxxx|Qxxy|Qxxz|"
-                             "Qxyy|Qxyz|Qxzz|Qyyy|Qyyz|Qyzz|Qzzz|Q)(\\d+)$");
-  std::smatch m;
-  if (std::regex_match(tok, m, re)) {
-    int si = std::stoi(m[2].str());
-    if (si < 0 || si >= ns) {
-      fprintf(stderr,
-              "WARNING: MomentsOutputTag token '%s' references "
-              "species %d but ns=%d — ignored.\n",
-              tok.c_str(), si, ns);
-      return true; // consumed but invalid
-    }
-    const std::string base = m[1].str();
-    if (base == "rho")
-      cfg.rhoSpecies.insert(si);
-    else if (base == "J")
-      cfg.JSpecies.insert(si);
-    else if (base == "P")
-      addPressureForSpecies(cfg, si);
-    else if (base == "PXX")
-      cfg.PXXSpecies.insert(si);
-    else if (base == "PXY")
-      cfg.PXYSpecies.insert(si);
-    else if (base == "PXZ")
-      cfg.PXZSpecies.insert(si);
-    else if (base == "PYY")
-      cfg.PYYSpecies.insert(si);
-    else if (base == "PYZ")
-      cfg.PYZSpecies.insert(si);
-    else if (base == "PZZ")
-      cfg.PZZSpecies.insert(si);
-    else if (base == "Q")
-      addHeatFluxForSpecies(cfg, si);
-    else {
-      const int component = heatFluxComponentFromToken(base);
-      if (component >= 0)
-        cfg.heatFluxSpecies[component].insert(si);
-    }
-    return true;
-  }
-
-  return false; // not recognised
+    for (size_t c = 0; c < names.size(); ++c)
+      if (name == names[c]) {
+        select(entries[c]);
+        return true;
+      }
+    return false;
+  };
+  if (name == "rho")
+    select(cfg.rho);
+  else if (name == "J")
+    select(cfg.current);
+  else if (!tensor("P", kPressureNames, cfg.pressure) &&
+           !tensor("Q", HeatFlux::ComponentNames, cfg.heatFlux))
+    return false;
+  if (invalid)
+    fprintf(stderr,
+            "WARNING: MomentsOutputTag token '%s' references a species "
+            "outside [0, %d) — ignored.\n",
+            tok.c_str(), ns);
+  return true;
 }
 
 /**
@@ -361,7 +229,7 @@ inline bool parseFieldToken(const std::string& tok, int ns,
 
   // --- species currents (Je, Ji, Je2, Ji3 = species 0-3) ---
   static const char* const speciesCurrentTokens[] = {"Je", "Ji", "Je2", "Ji3"};
-  for (int si = 0; si < 4; si++) {
+  for (int si = 0; si < int(std::size(speciesCurrentTokens)); ++si) {
     if (tok != speciesCurrentTokens[si])
       continue;
     if (si >= ns)
@@ -370,13 +238,13 @@ inline bool parseFieldToken(const std::string& tok, int ns,
               "species %d but ns=%d — ignored.\n",
               tok.c_str(), si, ns);
     else
-      cfg.JSpecies.insert(si);
+      cfg.current.species.insert(si);
     return true; // consumed, valid or not
   }
 
   // --- total charge density ---
   if (tok == "rho") {
-    cfg.writeRhoTot = true;
+    cfg.rho.total = true;
     return true;
   }
 
@@ -400,6 +268,40 @@ inline std::vector<std::string> splitTags(const std::string& s) {
   return tokens;
 }
 
+// Column paths and cell metadata must agree between each writer and reader.
+struct ParticleDatasets {
+  std::string prefix, suffix;
+  const char* offsets;
+  const char* counts;
+
+  // The mandatory X column also gives the particle count on restart.
+  static constexpr const char* hdf5X = "x";
+  static constexpr const char* adiosX = "PositionX";
+  static constexpr const char* dimensions(FileBackend backend) {
+    return backend == FileBackend::ADIOS2 ? "activeCellDims"
+                                          : "/particles/active_cell_dims";
+  }
+
+  static ParticleDatasets checkpoint(FileBackend backend, int species,
+                                     int cycle) {
+    return backend == FileBackend::ADIOS2 ? adios(species)
+                                          : hdf5(species, cycle);
+  }
+
+  static ParticleDatasets hdf5(int species, int cycle, bool test = false) {
+    const char* group =
+        test ? "/testparticles/species_" : "/particles/species_";
+    return {group + std::to_string(species) + "/",
+            "/cycle_" + std::to_string(cycle), "cell_offsets", "cell_counts"};
+  }
+  static ParticleDatasets adios(int species) {
+    return {"part" + std::to_string(species), "", "CellOffsets", "CellCounts"};
+  }
+  std::string path(const char* column) const {
+    return prefix + column + suffix;
+  }
+};
+
 /** The arrays of every particle that the particle output writes: the
  *  tokens position, velocity, q and ID of ParticlesOutputTag. */
 struct ParticleOutputArrays {
@@ -408,6 +310,25 @@ struct ParticleOutputArrays {
   bool any() const { return position || velocity || charge || id; }
   /** Every array: a checkpoint. */
   static ParticleOutputArrays all() { return {true, true, true, true}; }
+
+  // A column is a pointer for output and a destination vector on restart.
+  template <class Columns, class Visit>
+  void forEach(Columns& p, bool trackIDs, Visit visit) const {
+    if (position) {
+      visit(ParticleDatasets::hdf5X, ParticleDatasets::adiosX, p.x);
+      visit("y", "PositionY", p.y);
+      visit("z", "PositionZ", p.z);
+    }
+    if (velocity) {
+      visit("u", "VelocityU", p.u);
+      visit("v", "VelocityV", p.v);
+      visit("w", "VelocityW", p.w);
+    }
+    if (charge)
+      visit("q", "charge", p.q);
+    if (id && trackIDs)
+      visit("ID", "ID", p.id);
+  }
 };
 
 /** The arrays of a ParticlesOutputTag; false, the first token that names
@@ -483,23 +404,17 @@ struct FieldOutputArrays {
   }
 };
 
-/** The arrays that the field output of cfg reads: B is the node B (plus the
- *  external field, kept on the host); a total current needs the species
- *  currents too (the parallel-HDF5 and serial-HDF5 writers sum them,
- *  sumOverSpeciesJ). The heat flux has a copy of its own (ScheduleHeatFlux).
- */
-inline FieldOutputArrays fieldOutputArraysOf(const OutputTagConfig& cfg) {
-  FieldOutputArrays arrays;
-  arrays.E = cfg.writeE;
-  arrays.nodeB = cfg.writeB;
-  arrays.rho = cfg.writeRhoTot;
-  arrays.speciesRho = !cfg.rhoSpecies.empty();
-  arrays.J = cfg.writeJTot;
-  arrays.speciesJ = !cfg.JSpecies.empty() || cfg.writeJTot;
-  arrays.pressure = !cfg.PXXSpecies.empty() || !cfg.PXYSpecies.empty() ||
-                    !cfg.PXZSpecies.empty() || !cfg.PYYSpecies.empty() ||
-                    !cfg.PYZSpecies.empty() || !cfg.PZZSpecies.empty() ||
-                    cfg.needsAnyPTot();
+/** Combine simultaneous consumers. All configured writers consume the GPU
+ *  total. Heat flux has its own transfer (ScheduleHeatFlux). */
+inline FieldOutputArrays fieldOutputArraysOf(const OutputTagConfig& cfg,
+                                             FieldOutputArrays arrays = {}) {
+  arrays.E |= cfg.writeE;
+  arrays.nodeB |= cfg.writeB;
+  arrays.rho |= cfg.rho.total;
+  arrays.speciesRho |= !cfg.rho.species.empty();
+  arrays.J |= cfg.current.total;
+  arrays.speciesJ |= !cfg.current.species.empty();
+  arrays.pressure |= cfg.needsAnyPressure();
   return arrays;
 }
 

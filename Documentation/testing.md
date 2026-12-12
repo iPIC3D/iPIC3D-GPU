@@ -76,15 +76,15 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `halo_self` | 1 | Halo exchange with the same rank and preservation of periodic ghosts by the host boundary functions |
 | `halo_distributed27` | 27 | The same on 27 ranks, registered only when `MPIEXEC_MAX_NUMPROCS` is at least 27 at configure time |
 | `thread_errors` | 2 | An error on any thread ends every rank |
-| `output_host` | 1 | Deferred writes, error handling, analysis records and, when HDF5 is enabled, restart files and topology |
+| `output_host` | 1 | Output tags, backend names, checkpoint paths, deduplication, combined host transfers, deferred writes, error handling, analysis records and, when HDF5 is enabled, restart files and topology |
 | `probes_host` | 1 | The split of the cells among the ranks; cells, weights, boxes and messages of the probes on every rank of several decompositions, stationary and moving along trajectories; an orbit against what the two-body problem keeps and against Kepler's equation; their writer (CPU only) |
 | `probes` | 8 | Stationary and moving probes on the GPU with arrays of the test, their messages (none for stationary ones without averaging) and their check, their files on a restart, and their weights against those of the mover |
-| `solver_config` | 1 | Maxwell and cleaning settings, Krylov workspaces, loading profiles, lattice indexing, IDs, interpolation, pitch and velocity rejection (CPU only, `BENCHMARK_MODE=0`) |
-| `solver_runs_reconnection` | 1, 4 | GEM energy, cleaning, analysis, particle control, restart continuity, deposits, conservation and rank-layout comparisons |
-| `solver_runs_sheath` | 2, 4 | Open-face sheaths, checkpoint validation and remapping across rank layouts |
+| `solver_config` | 1 | Maxwell and cleaning settings, Krylov workspaces, loading profiles, lattice indexing, IDs, interpolation, pitch and velocity rejection, checkpoint selection with malformed manifests, unsupported layouts or missing and empty rank files, and uneven restart remapping (CPU only, `BENCHMARK_MODE=0`) |
+| `solver_runs_reconnection` | 1, 4 | GEM energy, cleaning, analysis, serial HDF5 tensor totals, particle control, restart continuity, deposits, conservation and rank-layout comparisons |
+| `solver_runs_sheath` | 2, 4 | Open-face sheaths, rejection of corrupt particle counts and checkpoint remapping across rank layouts |
 | `solver_runs_outflow` | 1, 2, 4 | Zero-current control, invalid outflow settings, planet charge balance, injection and diagnostics across restarts |
 | `solver_runs_cases_2d` | 4 | 2D initial conditions, particle loading, invalid drift and stationary, moving and orbiting probes |
-| `solver_runs_output` | 4 | 3D initial conditions, probe comparisons with different smoothing and θ, VTK writers, parallel HDF5 fields and serial-HDF5 test particles |
+| `solver_runs_output` | 4 | 3D initial conditions, probe comparisons with different smoothing and θ, final-cycle tensor totals in both VTK modes and parallel HDF5, uneven-grid HDF5 coverage, total current without individual currents, serial HDF5 test particles, preserving disabled output on restart, and rejecting a changed domain length, wrong source rank or oversized particle column |
 
 The Maxwell tests share MPI and GPU startup within each group. The `image-reference`, `oblique-wave`, `inflow-layers` and `conductor-wall` cases run with both values of `HaloOverlap`. To isolate individual cases on a workstation, run the binaries from the build directory.
 

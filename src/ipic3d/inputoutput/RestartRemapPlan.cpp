@@ -1,8 +1,11 @@
 #include "RestartRemapPlan.h"
 
+#include "RankSplit.h"
 #include "debug.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace {
 
@@ -47,53 +50,10 @@ bool isPowerOfTwoMultiple(int destination, int source) {
   return isPowerOfTwo(destination / source);
 }
 
-int ceilDiv(int numerator, int denominator) {
-  return (numerator + denominator - 1) / denominator;
-}
-
-void validateMesh(const RestartMeshMetadata& mesh, const char* label) {
-  if (!mesh.valid) {
-    eprintf("ERROR: restart %s mesh metadata is missing or invalid", label);
-  }
-  if (mesh.nranks != mesh.xlen * mesh.ylen * mesh.zlen) {
-    eprintf("ERROR: restart %s mesh topology is inconsistent", label);
-  }
-  if (mesh.nxc < mesh.xlen || mesh.nyc < mesh.ylen || mesh.nzc < mesh.zlen) {
-    eprintf("ERROR: restart %s mesh has fewer cells than ranks in a direction",
-            label);
-  }
-}
-
-void validateCompatibleMeshes(const RestartMeshMetadata& source,
-                              const RestartMeshMetadata& destination) {
-  validateMesh(source, "source");
-  validateMesh(destination, "destination");
-
-  if (source.nxc != destination.nxc || source.nyc != destination.nyc ||
-      source.nzc != destination.nzc) {
-    eprintf("ERROR: restart remap requires identical global cell counts");
-  }
-
-  if (!isPowerOfTwoMultiple(destination.xlen, source.xlen) ||
-      !isPowerOfTwoMultiple(destination.ylen, source.ylen) ||
-      !isPowerOfTwoMultiple(destination.zlen, source.zlen)) {
-    eprintf("ERROR: restart remap requires destination topology "
-            "XLEN/YLEN/ZLEN to be source topology times 2^p in each direction");
-  }
-
-  if (!source.fieldsStoreActiveNodesOnly ||
-      !source.particlesStoreActiveCellsOnly ||
-      !source.particlesSortedByActiveCell) {
-    eprintf("ERROR: restart remap requires active-node fields and "
-            "active-cell-sorted particle restart data");
-  }
-}
-
 RestartInterval rankCellInterval(int globalCells, int ranks, int coord) {
-  const int regular = ceilDiv(globalCells, ranks);
-  const int begin = coord * regular;
-  const int count =
-      (coord == ranks - 1) ? globalCells - regular * (ranks - 1) : regular;
+  const RankSplit split{globalCells, ranks};
+  const int begin = split.firstCell(coord);
+  const int count = split.cellsOf(coord);
   return makeInterval(begin, begin + count);
 }
 
@@ -107,6 +67,43 @@ std::array<int, 3> coordFromRank(const RestartMeshMetadata& mesh, int rank) {
 }
 
 } // namespace
+
+void RestartRemapPlan::validateMeshes(const RestartMeshMetadata& source,
+                                      const RestartMeshMetadata& destination) {
+  if (!source.valid() || !destination.valid())
+    eprintf("ERROR: invalid restart mesh or rank decomposition");
+
+  if (source.nxc != destination.nxc || source.nyc != destination.nyc ||
+      source.nzc != destination.nzc) {
+    eprintf("ERROR: restart remap requires identical global cell counts");
+  }
+
+  // Older manifests omit physical lengths and spacings. Check each
+  // recorded value against the new deck before restoring any particles.
+  auto matches = [](double stored, double current) {
+    return stored == 0.0 ||
+           (stored > 0.0 &&
+            std::abs(stored - current) <=
+                8 * std::numeric_limits<double>::epsilon() * stored);
+  };
+  if (!matches(source.lx, destination.lx) ||
+      !matches(source.ly, destination.ly) ||
+      !matches(source.lz, destination.lz) ||
+      !matches(source.dx, destination.dx) ||
+      !matches(source.dy, destination.dy) ||
+      !matches(source.dz, destination.dz))
+    eprintf("Restart requires the original domain lengths and cell spacing");
+
+  if (source.ns < destination.ns)
+    eprintf("Restart manifest has fewer species than this run");
+
+  if (!isPowerOfTwoMultiple(destination.xlen, source.xlen) ||
+      !isPowerOfTwoMultiple(destination.ylen, source.ylen) ||
+      !isPowerOfTwoMultiple(destination.zlen, source.zlen)) {
+    eprintf("ERROR: restart remap requires destination topology "
+            "XLEN/YLEN/ZLEN to be source topology times 2^p in each direction");
+  }
+}
 
 RestartRankBox restartRankBoxFor(const RestartMeshMetadata& mesh, int rank) {
   if (rank < 0 || rank >= mesh.nranks) {
@@ -144,38 +141,40 @@ RestartRemapPlan::RestartRemapPlan(const RestartMeshMetadata& source,
                                    int destinationRank)
     : source_(source), destination_(destination),
       destinationRank_(destinationRank) {
-  validateCompatibleMeshes(source_, destination_);
+  validateMeshes(source_, destination_);
 
   destinationBox_ = restartRankBoxFor(destination_, destinationRank_);
 
   nodeCopies_.reserve(8);
   cellCopies_.reserve(8);
 
-  for (int sourceRank = 0; sourceRank < source_.nranks; ++sourceRank) {
-    const RestartRankBox sourceBox = restartRankBoxFor(source_, sourceRank);
-
-    const RestartBox3D nodeGlobal =
-        intersectBox(sourceBox.ownedActiveNodes, destinationBox_.activeNodes);
-    if (!nodeGlobal.empty()) {
-      RestartNodeCopy copy;
-      copy.sourceRank = sourceRank;
-      copy.global = nodeGlobal;
-      copy.sourceLocal = localBox(nodeGlobal, sourceBox.activeNodes);
-      copy.destinationLocal = localBox(nodeGlobal, destinationBox_.activeNodes);
-      nodeCopies_.push_back(copy);
-    }
-
-    const RestartBox3D cellGlobal =
-        intersectBox(sourceBox.activeCells, destinationBox_.activeCells);
-    if (!cellGlobal.empty()) {
-      RestartCellCopy copy;
-      copy.sourceRank = sourceRank;
-      copy.global = cellGlobal;
-      copy.sourceLocal = localBox(cellGlobal, sourceBox.activeCells);
-      copy.destinationLocal = localBox(cellGlobal, destinationBox_.activeCells);
-      cellCopies_.push_back(copy);
-    }
-  }
+  // Only visit source ranks that own a requested node. This range also
+  // covers every requested cell. A shared node belongs to the upper rank.
+  auto owners = [](RankSplit split, RestartInterval nodes) {
+    return RestartInterval{split.coordOf(nodes.begin),
+                           split.coordOf(std::min(nodes.end, split.cells) - 1) +
+                               1};
+  };
+  const auto& nodes = destinationBox_.activeNodes;
+  const auto x = owners({source.nxc, source.xlen}, nodes.x);
+  const auto y = owners({source.nyc, source.ylen}, nodes.y);
+  const auto z = owners({source.nzc, source.zlen}, nodes.z);
+  for (int i = x.begin; i < x.end; ++i)
+    for (int j = y.begin; j < y.end; ++j)
+      for (int k = z.begin; k < z.end; ++k) {
+        const int rank = (i * source.ylen + j) * source.zlen + k;
+        const auto box = restartRankBoxFor(source, rank);
+        auto add = [&](auto& copies, const RestartBox3D& owned,
+                       const RestartBox3D& active, const RestartBox3D& dst) {
+          const auto overlap = intersectBox(owned, dst);
+          if (!overlap.empty())
+            copies.push_back({rank, overlap, localBox(overlap, active),
+                              localBox(overlap, dst)});
+        };
+        add(nodeCopies_, box.ownedActiveNodes, box.activeNodes, nodes);
+        add(cellCopies_, box.activeCells, box.activeCells,
+            destinationBox_.activeCells);
+      }
 
   if (nodeCopies_.empty()) {
     eprintf("ERROR: restart remap generated no active-node reads");

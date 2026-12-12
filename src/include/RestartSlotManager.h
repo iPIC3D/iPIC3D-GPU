@@ -1,40 +1,30 @@
 #ifndef RESTART_SLOT_MANAGER_H
 #define RESTART_SLOT_MANAGER_H
 
+#include "OutputBackend.h"
 #include "RestartMeshMetadata.h"
 
 #include <string>
 
 struct RestartCheckpoint {
+  static constexpr const char* adiosCycleName = "cycle";
+  static constexpr const char* hdf5CycleName = "/last_cycle";
   static constexpr const char* planetChargeName = "planet_carried_charge";
   bool found = false;
   std::string rootDir;
   std::string dataDir;
   std::string slot;
-  std::string backend;
+  const FileBackendInfo* format = nullptr;
   int cycle = -1;
-  int nranks = 0;
   long long generation = 0;
   RestartMeshMetadata mesh;
   /** Build that wrote the checkpoint (BuildInfo.h); empty if not recorded. */
   std::string buildVersion;
   std::string buildSignature;
-};
 
-struct RestartWriteTarget {
-  std::string rootDir;
-  std::string dataDir;
-  std::string slot;
-  std::string backend;
-  int cycle = -1;
-  int rank = 0;
-  int nranks = 1;
-  long long generation = 1;
-  RestartCheckpoint previous;
-  RestartMeshMetadata mesh;
-  /** Build writing the checkpoint (BuildInfo.h). */
-  std::string buildVersion;
-  std::string buildSignature;
+  std::string rankPath(int rank) const {
+    return dataDir + "/" + format->rankFileName(rank);
+  }
 };
 
 /**
@@ -47,34 +37,34 @@ struct RestartWriteTarget {
  * and latest_restart.json.
  *
  * Reading: a slot is usable when its manifest.json belongs to it, names a
- * backend of this build (isBuilt; RestartWriteMethod may have written either),
- * has a valid cycle, rank count and mesh, and a rank file exists for each of
- * its nranks ranks.
+ * backend of this build,
+ * has a valid cycle, rank count and mesh, and each rank has nonempty data
+ * and (for BP5) metadata.
  */
 class RestartSlotManager {
 public:
   /**
-   * @param backend the backend of the checkpoints of this run ("adios2" or
-   *        "hdf5"), of the manifests
-   * @param restartSlot slot ("A" or "B") this run was restarted from, or ""
-   *        for a fresh run; the first checkpoint goes to the other slot.
+   * @param format entry in kFileBackends selected for this run
+   * @param previous checkpoint selected for this run, or null for a fresh run.
    */
-  void init(const std::string& rootDir, const std::string& backend, int rank,
-            int nranks, const RestartMeshMetadata& mesh,
-            const std::string& restartSlot = "");
+  void init(const std::string& rootDir, const FileBackendInfo* format, int rank,
+            const RestartMeshMetadata& mesh, const RestartCheckpoint* previous);
+  FileBackend backend() const {
+    return format_ ? format_->backend : FileBackend::NONE;
+  }
 
   /** Choose the slot and generation of a new checkpoint; rank 0 removes the
    *  slot's manifest. Call on every rank, then barrier before
    *  prepareRankFile(). */
-  RestartWriteTarget beginWrite(int cycle);
-  /** Remove this rank's file, of either backend, from the previous use of
-   *  the slot. */
-  void prepareRankFile(const RestartWriteTarget& target) const;
-  void publishIfRoot(const RestartWriteTarget& target) const;
-  void completeLocal(const RestartWriteTarget& target);
+  RestartCheckpoint beginWrite(int cycle);
+  /** Clear both possible old files and return this rank's new path. */
+  std::string prepareRankFile(const RestartCheckpoint& target) const;
+  /** Publish on rank zero after all ranks finish. Advance the slot locally. */
+  void completeWrite(RestartCheckpoint target);
 
   /**
-   * @brief Select the checkpoint to restart from.
+   * @brief Collectively select the checkpoint to restart from. Rank zero
+   * validates the slot files and broadcasts the selected manifest.
    *
    * requestedSlot "A" or "B" tries that slot, then the other. "" tries the
    * slot latest_restart.json names as latest, then the other; without that
@@ -87,34 +77,15 @@ public:
   static RestartCheckpoint resolve(const std::string& rootDir,
                                    const std::string& requestedSlot,
                                    std::string& report);
-  /**
-   * @brief Load one slot from its manifest.json.
-   * @param checkRankFiles also require every rank file to exist.
-   * @return found == false, with `reason` set, if the slot is not usable.
-   */
-  static RestartCheckpoint loadSlot(const std::string& rootDir,
-                                    const std::string& slot,
-                                    bool checkRankFiles, std::string& reason);
-  static RestartCheckpoint readManifest(const std::string& dataDir);
-
   /** "A"/"a" -> "A", "B"/"b" -> "B", "latest" or "" -> ""; false otherwise. */
   static bool parseSlotName(const std::string& text, std::string& slot);
-  /** Whether this build reads and writes checkpoints of a backend of the
-   *  manifests ("adios2", "hdf5"). */
-  static bool isBuilt(const std::string& backend);
-  /** The backend of a manifest that names none: the first of this build
-   *  (adios2, then hdf5); "" without either. */
-  static std::string defaultBackend();
   static std::string slotDir(const std::string& rootDir,
                              const std::string& slot);
-  static std::string rankFileName(const std::string& backend, int rank);
 
 private:
   std::string rootDir_;
-  std::string backend_;
+  const FileBackendInfo* format_ = nullptr;
   int rank_ = 0;
-  int nranks_ = 1;
-  bool initialized_ = false;
   RestartCheckpoint latest_;
   /** Highest generation found in the restart root; new ones exceed it. */
   long long maxGeneration_ = 0;

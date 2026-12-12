@@ -20,13 +20,12 @@
  */
 
 #include "OutputWrapperFPP.h"
+#include "CheckpointOutput.h"
 #include "EMfields3D.h"
 #include "Grid3DCU.h"
 #include "MPIdata.h"
-#include "OutflowCurrent.h"
 #include "OutputTagConfig.h"
 #include "ParticleSoAHost.h"
-#include "RestartParticleCellMetadata.h"
 #include "RestartSlotManager.h"
 #include "VCtopology3D.h"
 #include "mpi.h"
@@ -85,11 +84,7 @@ void prepareRestartOutputs(const std::string& folder,
       files.push_back(path);
     }
   }
-  const RankTopology mine{
-      {vct->getCoordinates(0), vct->getCoordinates(1), vct->getCoordinates(2)},
-      {vct->getXleft_neighbor(), vct->getXright_neighbor(),
-       vct->getYleft_neighbor(), vct->getYright_neighbor(),
-       vct->getZleft_neighbor(), vct->getZright_neighbor()}};
+  const auto mine = RankTopology::from(*vct);
   std::error_code error;
   const bool ownExists = std::filesystem::exists(ownFile, error);
   bool unreadable = false;
@@ -144,17 +139,17 @@ void prepareRestartOutputs(const std::string& folder,
 
 void OutputWrapperFPP::init_output_files(Collective* col, VCtopology3D* vct,
                                          Grid3DCU* grid, EMfields3D* EMf,
-                                         ParticleSoAHost** part, int ns,
+                                         ParticleSoAHost** part,
                                          ParticleSoAHost** testpart,
-                                         int nstestpart, bool outputFiles,
-                                         bool restartFiles, int firstCycle) {
+                                         bool outputFiles, bool restartFiles,
+                                         int firstCycle) {
 #ifndef NO_HDF5
   // The set-up of the HDF5 library here, on the main thread: the library
   // does it at its first call, with MPI calls in a parallel HDF5, and a
   // rank's first call may otherwise be a deferred write on a writer thread,
   // which may make no MPI call (AsyncOutput.h).
   H5open();
-  cartesian_rank = vct->getCartesian_rank();
+  const int cartesian_rank = vct->getCartesian_rank();
   const auto& saveDir = col->getSaveDirName();
   const auto& restartDir = col->getRestartDirName();
   const bool restarting = col->getRestart_status() != 0;
@@ -163,10 +158,10 @@ void OutputWrapperFPP::init_output_files(Collective* col, VCtopology3D* vct,
   // Initialize the output (simulation results and restart file)
   hdf5_agent.set_simulation_pointers(EMf, grid, vct, col);
 
-  for (int i = 0; i < ns; ++i) {
+  for (int i = 0; i < col->getNs(); ++i) {
     hdf5_agent.set_simulation_pointers_part(part[i]);
   }
-  for (int i = 0; i < nstestpart; ++i) {
+  for (int i = 0; i < col->getNsTestPart(); ++i) {
     hdf5_agent.set_simulation_pointers_part(testpart[i]);
   }
 
@@ -191,7 +186,6 @@ void OutputWrapperFPP::init_output_files(Collective* col, VCtopology3D* vct,
     if (outputFiles)
       writeSettings(saveDir);
     if (restartFiles &&
-        (col->getCallFinalize() || col->getRestartOutputCycle() > 0) &&
         (!outputFiles || !std::filesystem::equivalent(saveDir, restartDir)))
       writeSettings(restartDir);
   }
@@ -227,31 +221,18 @@ void OutputWrapperFPP::append_field_moment_output(const OutputTagConfig& cfg,
 #endif
 }
 
-void OutputWrapperFPP::setRestartParticleCellMetadata(
-    const RestartParticleCellMetadata* metadata) {
+void OutputWrapperFPP::append_restart(const string& filePath,
+                                      const CheckpointOutput& data) {
 #ifndef NO_HDF5
-  hdf5_agent.set_restart_particle_cell_metadata(metadata);
-#endif
-}
-
-void OutputWrapperFPP::append_restart(
-    int cycle, const string& restartDir, double planetCarriedCharge,
-    const SheathCheckpoint& sheath, const std::vector<double>& outflowCurrent) {
-#ifndef NO_HDF5
-  hdf5_agent.open(restartDir + "/restart" + std::to_string(cartesian_rank) +
-                  ".hdf");
-  hdf5_agent.output("proc_topology", cycle);
-  hdf5_agent.output("Eall + Ball + rhos + Jsall + pressure", cycle);
-  hdf5_agent.writeAllParticles(cycle); // the IDs of the species with IDs
-  hdf5_agent.output("particle_cell_metadata", cycle);
-  hdf5_agent.output("last_cycle", cycle);
-  hdf5_agent.write(RestartCheckpoint::planetChargeName, planetCarriedCharge);
-  if (!sheath.layout.empty()) {
-    hdf5_agent.write(kSheathLayoutName, sheath.layout);
-    hdf5_agent.write(kSheathStateName, sheath.state);
-  }
-  if (!outflowCurrent.empty())
-    hdf5_agent.write(kOutflowCurrentName, outflowCurrent);
+  hdf5_agent.open(filePath);
+  hdf5_agent.output("proc_topology + last_cycle", data.cycle);
+  hdf5_agent.writeCheckpointFields(data.cycle);
+  hdf5_agent.writeAllParticles(data.cycle, data.particles);
+  hdf5_agent.write(RestartCheckpoint::planetChargeName, data.planetCharge);
+  data.forEachArray(FileBackend::SHDF5,
+                    [&](const string& name, const auto& array) {
+                      hdf5_agent.write(name, array);
+                    });
   hdf5_agent.close();
 #endif
 }

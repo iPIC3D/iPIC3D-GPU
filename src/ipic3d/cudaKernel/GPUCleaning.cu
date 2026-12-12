@@ -22,8 +22,8 @@ Lap27Op lap27Op(const int nPacked[3], const double invh2[3], const bool flat[3],
   op.ni = nPacked[0];
   op.nj = nPacked[1];
   op.nk = nPacked[2];
-  op.divNk = RowDiv(op.nk);
-  op.divNj = RowDiv(op.nj);
+  op.divNk = FastDiv(op.nk);
+  op.divNj = FastDiv(op.nj);
   for (int a = 0; a < 3; a++) {
     op.invh2[a] = invh2[a];
     op.flat[a] = flat[a];
@@ -318,7 +318,7 @@ __host__ __device__ constexpr bool lap27DeepRows(int FLAT) {
  *    a twin axis: the same value in both node planes. */
 struct Lap27Unpack {
   int count; // ni nj nk
-  RowDiv nk, nj;
+  FastDiv nk, nj;
   int qR, qI, q0;
   int stride[3]; // of the packed rows: nj nk, nk, 1
   int zeroLo[3], copyLo[3], copyHi[3], innerLo[3];
@@ -424,7 +424,7 @@ __global__ void k_solver2PhysLap27(T* __restrict__ f, const T* __restrict__ vec,
  *  it reads vec (strides vI, vJ) instead of f (strides fI, fJ). */
 struct Lap27ImageBox {
   int count;
-  RowDiv nk, nj;
+  FastDiv nk, nj;
   int pR, pI, p0, qR, qI, q0;
   int faceOff[3], deepOff[3];
   unsigned faceN[3], deepN[3];
@@ -464,8 +464,8 @@ bool lap27ImageBox(const Lap27Op& op, int ny, int nz, const PointList& L,
   const int n[3] = {op.ni, op.nj, op.nk}, N[3] = {b.i.n, b.j.n, b.k.n};
   const int off[3] = {b.i.lo - 1, b.j.lo - 1, b.k.lo - 1};
   B.count = L.count();
-  B.nk = RowDiv(N[2]);
-  B.nj = RowDiv(N[1]);
+  B.nk = FastDiv(N[2]);
+  B.nj = FastDiv(N[1]);
   B.pR = op.nk - N[2];
   B.pI = (op.nj - N[1]) * op.nk;
   B.p0 = (off[0] * op.nj + off[1]) * op.nk + off[2];

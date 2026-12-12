@@ -1,5 +1,5 @@
 #include "injectionKernel.cuh"
-#include "ipicmath.h" // subluminal
+#include <cstring>
 
 #ifndef HIPIFLY
 #include <curand_kernel.h>
@@ -7,24 +7,130 @@
 #include <hiprand/hiprand_kernel.h>
 #endif
 
+namespace {
+using namespace iPic3D::loading;
+using RNG = curandStatePhilox4_32_10_t;
+
+// Nonnegative double bit patterns have the same ordering as unsigned integers.
+__device__ unsigned long long driftBits(double sq) {
+  return static_cast<unsigned long long>(__double_as_longlong(sq));
+}
+
+template <Profile P>
+__global__ void initialParticles(const KERNEL_CONSTANT Initial load,
+                                 const KERNEL_CONSTANT Nodes nodes,
+                                 const KERNEL_CONSTANT ParticleSoADevice dst,
+                                 ParticleIDGenerator ids, LoadError* error,
+                                 int first) {
+  const uint32_t out = blockIdx.x * blockDim.x + threadIdx.x;
+  if (out >= dst.getNOP())
+    return;
+  const int p = first + out;
+  const auto& lattice = load.source.lattice;
+  const Site site = lattice.site(p, load.ny, load.nz);
+  const Vector pos = load.position(site);
+  const double rho = nodes.cellDensity(site.cell);
+  auto reject = [&](double sq, bool thermal) {
+    if (thermal)
+      atomicMax(&error->invalidThermal, p + 1);
+    else
+      atomicMax(&error->driftBits, driftBits(sq));
+  };
+  Distribution d;
+  if (!prepareDistribution(P, load, nodes, site, pos.y, d, reject))
+    return;
+  RNG rng;
+  curand_init(load.species, kInitialStream | lattice.slot(site), 0, &rng);
+  // Convert (0,1] to [0,1) for the startup sampler.
+  auto draw = [&] { return 1. - curand_uniform_double(&rng); };
+  const Vector vel = load.velocity(P, d, draw);
+  storeParticle(dst, out, pos, vel, load.chargeFactor * rho, ids,
+                load.base + p);
+}
+
+// Only run on bad input. Resolve a position for the final maximum without
+// racing an index store against a subsequent update of the maximum.
+__global__ void locateDrift(const KERNEL_CONSTANT Initial load,
+                            const KERNEL_CONSTANT Nodes nodes,
+                            LoadError* error) {
+  const int p = blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= load.count)
+    return;
+  const auto site = load.source.lattice.site(p, load.ny, load.nz);
+  const double sq =
+      currentDistribution(load, nodes, site, false).driftSquared();
+  if (driftBits(sq) == error->driftBits)
+    atomicMax(&error->slot, p);
+}
+} // namespace
+
+namespace iPic3D::loading {
+
+void launchInitialLoad(const Initial& load, const Nodes& nodes,
+                       ParticleSoADevice particles, ParticleIDGenerator ids,
+                       LoadError* error, cudaStream_t stream, int first) {
+  if (!particles.getNOP())
+    return;
+  const int blocks = getGridSize(int(particles.getNOP()), DEFAULT_BLOCK_SIZE);
+  // Uniform and double Harris differ only in the sign of the prescribed drift.
+  auto kernel = initialParticles<Profile::Uniform>;
+  if (load.profile == Profile::Current)
+    kernel = initialParticles<Profile::Current>;
+  else if (load.profile == Profile::LocalThermal)
+    kernel = initialParticles<Profile::LocalThermal>;
+  else if (load.profile == Profile::Pitch)
+    kernel = initialParticles<Profile::Pitch>;
+  kernel<<<blocks, DEFAULT_BLOCK_SIZE, 0, stream>>>(load, nodes, particles, ids,
+                                                    error, first);
+  cudaErrChk(cudaGetLastError());
+}
+
+void checkInitialLoad(const Initial& load, const Nodes& nodes,
+                      const ParticleSoAHost& host, LoadError* error,
+                      cudaStream_t stream) {
+  if (!usesCurrent(load.profile)) {
+    cudaErrChk(cudaStreamSynchronize(stream));
+    return;
+  }
+  LoadError result{};
+  auto read = [&] {
+    cudaErrChk(cudaMemcpyAsync(&result, error, sizeof(result),
+                               cudaMemcpyDeviceToHost, stream));
+    cudaErrChk(cudaStreamSynchronize(stream));
+  };
+  read();
+  if (result.driftBits) {
+    locateDrift<<<getGridSize(load.count, DEFAULT_BLOCK_SIZE),
+                  DEFAULT_BLOCK_SIZE, 0, stream>>>(load, nodes, error);
+    cudaErrChk(cudaGetLastError());
+    read();
+  }
+  double sq = 0.;
+  std::memcpy(&sq, &result.driftBits, sizeof(sq));
+  if (result.invalidThermal && !result.driftBits)
+    host.checkLoading(load, INFINITY, result.invalidThermal - 1, true);
+  else
+    host.checkLoading(load, sq, result.slot);
+}
+
+} // namespace iPic3D::loading
+
 /** The GPU injection (see injectionKernel.cuh). */
-__global__ void injectionKernel(ParticleSoADevice* pclsArray,
+__global__ void injectionKernel(const KERNEL_CONSTANT ParticleSoADevice dst,
                                 const KERNEL_CONSTANT injectionParameter param,
                                 uint32_t soaWriteOffset,
                                 unsigned long long rngSeed) {
   const int globalIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  const int blockStart = blockIdx.x * blockDim.x;
-  const int remaining = param.totalInjected - blockStart;
-  const unsigned int blockCount =
-      remaining > blockDim.x ? blockDim.x
-                             : (remaining > 0 ? (unsigned int)remaining : 0u);
-  const bool trackParticleID = pclsArray->tracksParticleID();
-
+  const bool trackParticleID = dst.tracksParticleID();
   __shared__ ParticleIDGenerator::counter_type blockBaseSequence;
-  if (threadIdx.x == 0 && blockCount > 0 && trackParticleID)
-    blockBaseSequence =
-        param.particleIDGenerator.reserveSequenceBlock(blockCount);
-  __syncthreads();
+  if (trackParticleID) {
+    if (threadIdx.x == 0) {
+      const auto remaining = param.totalInjected - blockIdx.x * blockDim.x;
+      blockBaseSequence = param.particleIDGenerator.reserveSequenceBlock(
+          remaining < blockDim.x ? remaining : blockDim.x);
+    }
+    __syncthreads();
+  }
 
   if (globalIdx >= param.totalInjected)
     return;
@@ -42,84 +148,43 @@ __global__ void injectionKernel(ParticleSoADevice* pclsArray,
     }
   }
 
-  // --- 2. Cell and subcell indices ---
-  const int cellIdx = localIdx / param.numParticlesPerCell;
-  const int subcellIdx = localIdx % param.numParticlesPerCell;
-
-  // 3D cell within face range
-  const int nYZ = fr.nY * fr.nZ;
-  const int lix = cellIdx / nYZ;
-  const int ljy = (cellIdx % nYZ) / fr.nZ;
-  const int lkz = cellIdx % fr.nZ;
-
-  const int ix = fr.ixBeg + lix;
-  const int iy = fr.iyBeg + ljy;
-  const int iz = fr.izBeg + lkz;
-
-  // Subcell position within the cell
-  const int npcy = param.numPclPerCellY;
-  const int npcz = param.numPclPerCellZ;
-  const int ii = subcellIdx / (npcy * npcz);
-  const int jj = (subcellIdx % (npcy * npcz)) / npcz;
-  const int kk = subcellIdx % npcz;
-
-  // --- 3. Global cell index and cell corner ---
-  // Local cell 1 is global cell globalCellOff*. The corner is computed from
-  // the global index so that it is bitwise the same for any decomposition.
-  const long long gx = param.globalCellOffX + (ix - 1);
-  const long long gy = param.globalCellOffY + (iy - 1);
-  const long long gz = param.globalCellOffZ + (iz - 1);
-  const double cellLowX = (double)gx * param.gridDx;
-  const double cellLowY = (double)gy * param.gridDy;
-  const double cellLowZ = (double)gz * param.gridDz;
-
-  // --- 4. RNG init (Philox: zero warm-up, O(1) in the stream number) ---
-  // Stream = global particle slot (global cell, subcell): unique in the box
-  // for a given (cycle, species) seed, independent of the rank layout.
-  // Philox puts the stream in the counter's high 64 bits, so its size
-  // does not change the cost; do not switch to XORWOW, whose curand_init
-  // skips ahead by matrix powers.
-  const unsigned long long stream =
-      (unsigned long long)((gx * param.globalNumCellsY + gy) *
-                               param.globalNumCellsZ +
-                           gz) *
-          (unsigned long long)param.numParticlesPerCell +
-      (unsigned long long)subcellIdx;
-  curandStatePhilox4_32_10_t rngState;
-  curand_init(rngSeed, stream, 0, &rngState);
-
-  // --- 5. Generate position + velocity with rejection ---
-  double posX, posY, posZ, velX, velY, velZ;
+  const auto& source = param.source;
+  const auto& lattice = source.lattice;
+  const Site site =
+      lattice.site(localIdx, fr.nY, fr.nZ, {fr.ixBeg, fr.iyBeg, fr.izBeg});
+  const auto g = lattice.global(site.cell);
+  const Vector corner{g.x * lattice.spacing.x, g.y * lattice.spacing.y,
+                      g.z * lattice.spacing.z};
+  RNG rng;
+  curand_init(rngSeed, lattice.slot(site), 0, &rng);
+  // Preserve the inflow normal generator, draw order and joint redraw.
+  Vector pos, vel;
+  bool haveSpare = false;
+  double spare = 0.;
   do {
-    velX =
-        param.thermalVelX * curand_normal_double(&rngState) + param.driftVelX;
-    velY =
-        param.thermalVelY * curand_normal_double(&rngState) + param.driftVelY;
-    velZ =
-        param.thermalVelZ * curand_normal_double(&rngState) + param.driftVelZ;
+    // Philox produces pairs. Carry the unused normal across position draws
+    // so a rejection consumes exactly the same sequence as three scalar calls.
+    const auto pair = curand_normal2_double(&rng);
+    Vector draws;
+    if (haveSpare) {
+      draws = {spare, pair.x, pair.y};
+    } else {
+      const auto next = curand_normal2_double(&rng);
+      draws = {pair.x, pair.y, next.x};
+      spare = next.y;
+    }
+    haveSpare = !haveSpare;
+    vel = source.distribution.velocity(draws);
+    pos = lattice.position(site.sub, corner,
+                           {curand_uniform_double(&rng),
+                            curand_uniform_double(&rng),
+                            curand_uniform_double(&rng)});
+  } while (pos.x < 0. || pos.x > param.domainLengthX || pos.y < 0. ||
+           pos.y > param.domainLengthY || pos.z < 0. ||
+           pos.z > param.domainLengthZ ||
+           !subluminal(vel.squared(), source.cSq));
 
-    posX = (ii + curand_uniform_double(&rngState)) * param.dxPerPcl + cellLowX;
-    posY = (jj + curand_uniform_double(&rngState)) * param.dyPerPcl + cellLowY;
-    posZ = (kk + curand_uniform_double(&rngState)) * param.dzPerPcl + cellLowZ;
-  } while (posX < 0.0 || posX > param.domainLengthX || posY < 0.0 ||
-           posY > param.domainLengthY || posZ < 0.0 ||
-           posZ > param.domainLengthZ ||
-           !subluminal(velX * velX + velY * velY + velZ * velZ,
-                       param.speedOfLightSq));
-
-  // --- 6. Write 8 SoA fields (coalesced, non-overlapping with stayed prefix)
-  // --- The ID field stores the particle identifier.
-  const uint32_t writeIdx = soaWriteOffset + (uint32_t)globalIdx;
-
-  pclsArray->getU()[writeIdx] = velX;
-  pclsArray->getV()[writeIdx] = velY;
-  pclsArray->getW()[writeIdx] = velZ;
-  pclsArray->getQ()[writeIdx] = param.chargePerParticle;
-  pclsArray->getX()[writeIdx] = posX;
-  pclsArray->getY()[writeIdx] = posY;
-  pclsArray->getZ()[writeIdx] = posZ;
-  if (trackParticleID) {
-    pclsArray->getID()[writeIdx] = param.particleIDGenerator.idFromSequence(
-        blockBaseSequence + threadIdx.x);
-  }
+  storeParticle(dst, soaWriteOffset + globalIdx, pos, vel,
+                param.chargePerParticle, param.particleIDGenerator,
+                trackParticleID ? blockBaseSequence + threadIdx.x : 0);
 }

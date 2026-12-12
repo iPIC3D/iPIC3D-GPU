@@ -8,28 +8,21 @@
  *        of a folder. CPU only.
  */
 
+#include "outputHostTest.h"
+
 #include "restartOutputFiles.h"
 
 #include "hdf5.h"
 
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <string>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
-
-int failures = 0;
-
-void check(bool ok, const std::string& what) {
-  std::cout << "Test " << (ok ? "passed" : "failed") << ": " << what << "\n";
-  failures += !ok;
-}
 
 /** A new HDF5 file at path, closed at the end of the scope. */
 struct NewFile {
@@ -179,16 +172,11 @@ void testRankFiles(const fs::path& dir) {
 
 } // namespace
 
-int main() {
-  const fs::path dir = fs::temp_directory_path() /
-                       ("restartOutputFilesTest_" + std::to_string(getpid()));
-  const char* parts[] = {"cycles", "topology", "decomposition", "ranks"};
-  for (const char* part : parts)
+void testRestartOutputFiles(const fs::path& dir) {
+  for (const char* part : {"cycles", "topology", "decomposition", "ranks"})
     fs::create_directories(dir / part);
-  testRemoveCycles(dir / parts[0]);
-  testTopology(dir / parts[1]);
-  testDecomposition(dir / parts[2]);
-  testRankFiles(dir / parts[3]);
-  fs::remove_all(dir);
-  return failures == 0 ? 0 : 1;
+  testRemoveCycles(dir / "cycles");
+  testTopology(dir / "topology");
+  testDecomposition(dir / "decomposition");
+  testRankFiles(dir / "ranks");
 }

@@ -36,6 +36,7 @@
 #include "SolverConfig.h"
 #include "VCtopology3D.h"
 #include "errors.h"
+#include "ipicmath.h"
 #include <mpi.h>
 
 #include "GPUBlas.cuh"
@@ -56,6 +57,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+using iPic3D::FourPI;
 
 // =========================================================================
 //  The reduction of the Krylov solvers

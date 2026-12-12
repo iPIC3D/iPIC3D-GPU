@@ -9,7 +9,7 @@
  * A profile builds one species of a periodic box of uniform plasma on one GPU
  * with the classes of the solver, in the solver's order: the input file
  * (Collective), the topology and the grid, the fields (EMfields3D::init), the
- * Maxwellian particles (ParticleSoAHost::maxwellian) and their device arrays
+ * Maxwellian particles (ParticleSoAHost::loadOnHost) and their device arrays
  * (particleArrayCUDA).  The particles are then sorted by cell with the
  * solver's CellSorter, or shuffled, and the profile times repeated launches of
  * one kernel.

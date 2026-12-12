@@ -16,6 +16,7 @@
 #include "VCtopology3D.h"
 #include "asserts.h"
 #include "debug.h"
+#include "ipicmath.h"
 #include "parallel.h"
 
 #include <algorithm>
@@ -144,17 +145,19 @@ void ParticleCommInjection::applyBCsGlobally(vector_SpeciesParticle& pcls) {
 
 void ParticleCommInjection::openInflowVelocity(double vel[3], int axis,
                                                double inward) {
-  const double vth[] = {hostParticles_.thermalVelocityX_,
-                        hostParticles_.thermalVelocityY_,
-                        hostParticles_.thermalVelocityZ_};
-  const double c = hostParticles_.speedOfLight_;
+  const auto thermal = hostParticles_.source().distribution.thermal;
+  const double vth[] = {thermal.x, thermal.y, thermal.z};
+  std::uniform_real_distribution<double> uniform;
+  auto draw = [&] { return uniform(bcRng_); };
   do {
-    sample_maxwellian(vel[0], vel[1], vel[2], vth[0], vth[1], vth[2], bcRng_);
+    const auto sample = iPic3D::loading::normal(draw);
+    vel[0] = vth[0] * sample.x;
+    vel[1] = vth[1] * sample.y;
+    vel[2] = vth[2] * sample.z;
     // Rayleigh-distributed normal speed for the flux through a thermal wall.
-    vel[axis] =
-        inward * vth[axis] * sqrt(-2.0 * log(sample_clopen_u_double(bcRng_)));
-  } while (
-      !subluminal(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2], c * c));
+    vel[axis] = inward * vth[axis] * iPic3D::loading::maxwellianRadius(draw());
+  } while (!subluminal(iPic3D::speedSquared(vel[0], vel[1], vel[2]),
+                       hostParticles_.source().cSq));
 }
 
 void ParticleCommInjection::applyFaceBC(vector_SpeciesParticle& pcls, int start,
@@ -354,7 +357,12 @@ injectionParameter ParticleCommInjection::makeInjectionParameter() const {
   const auto& h = hostParticles_;
   if (h.tracksParticleID())
     param.particleIDGenerator = h.getParticleIDGenerator();
-  if (h.injectionDensity_ <= 0.)
+  if (h.get_species_num() >= h.getCollective()->getNs())
+    return param;
+  const double density = h.getCollective()->getRHOinject(h.get_species_num());
+  param.source = h.source();
+  const int ppc = param.source.lattice.count.d;
+  if (density <= 0. || !ppc)
     return param;
 
   // Carve each injecting slab from the remaining local interior. This
@@ -377,53 +385,19 @@ injectionParameter ParticleCommInjection::makeInjectionParameter() const {
       lo[a] += size[a];
     }
     const int64_t cells = int64_t(size[0]) * size[1] * size[2];
-    if (cells > (std::numeric_limits<int>::max() - param.totalInjected) /
-                    h.numParticlesPerCell_)
+    if (cells > (std::numeric_limits<int>::max() - param.totalInjected) / ppc)
       eprintf("Particle injection exceeds the supported count on this rank");
     param.faces[f] = {first[0], first[1], first[2],
                       size[1],  size[2],  int(cells)};
-    param.totalInjected += int(cells) * h.numParticlesPerCell_;
+    param.totalInjected += int(cells) * ppc;
   }
   if (param.totalInjected == 0)
     return param;
 
-  // --- Physics ---
-  param.thermalVelX = h.thermalVelocityX_;
-  param.thermalVelY = h.thermalVelocityY_;
-  param.thermalVelZ = h.thermalVelocityZ_;
-  param.driftVelX = h.driftVelocityX_;
-  param.driftVelY = h.driftVelocityY_;
-  param.driftVelZ = h.driftVelocityZ_;
-  param.speedOfLightSq = h.speedOfLight_ * h.speedOfLight_;
-
-  const double FourPI = 16.0 * atan(1.0);
-  param.chargePerParticle =
-      (h.chargeOverMass_ / fabs(h.chargeOverMass_)) *
-      (h.injectionDensity_ / FourPI / h.numParticlesPerCell_) *
-      (1.0 / h.inverseVolume_);
-
-  // --- Subcell grid ---
-  param.dxPerPcl = h.gridSpacingX_ / h.numPclPerCellX_;
-  param.dyPerPcl = h.gridSpacingY_ / h.numPclPerCellY_;
-  param.dzPerPcl = h.gridSpacingZ_ / h.numPclPerCellZ_;
-  param.numPclPerCellY = h.numPclPerCellY_;
-  param.numPclPerCellZ = h.numPclPerCellZ_;
-  param.numParticlesPerCell = h.numParticlesPerCell_;
-
-  // --- Domain bounds ---
+  param.chargePerParticle = h.chargeSign() * (density / iPic3D::FourPI / ppc) *
+                            (1.0 / h.getGrid()->getInvVOL());
   param.domainLengthX = h.domainLengthX_;
   param.domainLengthY = h.domainLengthY_;
   param.domainLengthZ = h.domainLengthZ_;
-
-  // --- Global cell indexing (cell corner = global cell * dx; RNG stream) ---
-  param.globalCellOffX = h.getGrid()->getCellOffsetX();
-  param.globalCellOffY = h.getGrid()->getCellOffsetY();
-  param.globalCellOffZ = h.getGrid()->getCellOffsetZ();
-  param.globalNumCellsY = h.getCollective()->getNyc();
-  param.globalNumCellsZ = h.getCollective()->getNzc();
-
-  param.gridDx = h.gridSpacingX_;
-  param.gridDy = h.gridSpacingY_;
-  param.gridDz = h.gridSpacingZ_;
   return param;
 }

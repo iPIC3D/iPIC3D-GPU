@@ -2,7 +2,7 @@
 #define INJECTION_KERNEL_CUH
 
 #include "BoundaryFaces.h"
-#include "ParticleIDGenerator.cuh"
+#include "ParticleLoading.h"
 #include "cudaTypeDef.cuh"
 #include "particleArrayCUDA.cuh"
 
@@ -13,7 +13,7 @@
  */
 struct InjectionFaceRange {
   int ixBeg, iyBeg, izBeg; // the first cell
-  int nY, nZ;              // cells along y and z
+  FastDiv nY, nZ;          // cells along y and z
   int nCells;              // nX nY nZ, 0 if the face injects nothing
 };
 
@@ -25,32 +25,9 @@ struct InjectionFaceRange {
  */
 struct injectionParameter {
 
-  // --- Physics ---
-  cudaParticleType thermalVelX, thermalVelY, thermalVelZ;
-  cudaParticleType driftVelX, driftVelY, driftVelZ;
+  iPic3D::loading::Source source;
   cudaParticleType chargePerParticle;
-  cudaParticleType speedOfLightSq; // c², for velocity rejection test
-
-  // --- Subcell grid spacing ---
-  cudaParticleType dxPerPcl, dyPerPcl, dzPerPcl;
-  int numPclPerCellY, numPclPerCellZ;
-  int numParticlesPerCell; // = npcelx * npcely * npcelz
-
-  // --- Domain bounds (for position rejection) ---
   cudaParticleType domainLengthX, domainLengthY, domainLengthZ;
-
-  // --- Cell size ---
-  cudaParticleType gridDx, gridDy, gridDz;
-
-  // --- Global cell indexing (RNG stream and cell corners) ---
-  // Global index of local cell 1 per direction (Grid3DCU::getCellOffset*)
-  // and the global cell counts in y and z. The cell corner is
-  // globalCell * gridDx, and a particle's Philox stream is
-  // (globalCell * numParticlesPerCell + subcell), so the injected plasma
-  // depends only on (cycle, species, global cell, subcell): it differs from
-  // rank to rank and does not depend on the decomposition.
-  long long globalCellOffX, globalCellOffY, globalCellOffZ;
-  long long globalNumCellsY, globalNumCellsZ;
 
   // --- the face ranges (Face order) with cumulative particle offsets ---
   InjectionFaceRange faces[kFaces];
@@ -74,16 +51,32 @@ static_assert(std::is_trivially_copyable_v<injectionParameter>,
  *  2. Initializes a Philox RNG state (stateless, no warm-up)
  *  3. Generates position (uniform jitter) and velocity (Maxwellian)
  *  4. Applies rejection sampling (domain bounds + speed-of-light)
- *  5. Writes 8 SoA fields at soaWriteOffset + globalIdx
+ *  5. Writes the selected particle arrays at soaWriteOffset + globalIdx
  *
- * @param pclsArray      Device SoA particle container
+ * @param dst           View of the current particle arrays
  * @param param          Injection parameters (faces, physics, grid)
  * @param soaWriteOffset First SoA index to write (= stayedParticle[i])
  * @param rngSeed        Per-cycle seed for Philox RNG
  */
-__global__ void injectionKernel(ParticleSoADevice* pclsArray,
+__global__ void injectionKernel(const KERNEL_CONSTANT ParticleSoADevice dst,
                                 const KERNEL_CONSTANT injectionParameter param,
                                 uint32_t soaWriteOffset,
                                 unsigned long long rngSeed);
+
+// Enqueue the fresh population, with a small diagnostic record for invalid
+// current-derived distributions. The caller collects errors in species order.
+namespace iPic3D::loading {
+struct LoadError {
+  unsigned long long driftBits;
+  int invalidThermal;
+  int slot;
+};
+void launchInitialLoad(const Initial& load, const Nodes& nodes,
+                       ParticleSoADevice particles, ParticleIDGenerator ids,
+                       LoadError* error, cudaStream_t stream, int first = 0);
+void checkInitialLoad(const Initial& load, const Nodes& nodes,
+                      const ParticleSoAHost& host, LoadError* error,
+                      cudaStream_t stream);
+} // namespace iPic3D::loading
 
 #endif // INJECTION_KERNEL_CUH

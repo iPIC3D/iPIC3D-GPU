@@ -1,6 +1,7 @@
 #ifndef PARTICLE_ARRAY_CUDA_CUH
 #define PARTICLE_ARRAY_CUDA_CUH
 
+#include "OutputTagConfig.h"
 #include "Particle.h"
 #include "ParticleArrayConfig.h"
 #include "ParticleIDGenerator.cuh"
@@ -36,30 +37,65 @@ class particleArrayCUDA final : public ParticleSoADevice {
     return next;
   }
 
+  // One mapping for initial uploads, full or selected output, and test batches.
+  template <class Copy>
+  void particleArrays(ParticleSoAHost& host, const ParticleOutputArrays& arrays,
+                      Copy copy) const {
+    if (!nop)
+      return;
+    if (arrays.velocity) {
+      copy(u, host.getUallMut());
+      copy(v, host.getVallMut());
+      copy(w, host.getWallMut());
+    }
+    if (arrays.charge)
+      copy(q, host.getQallMut());
+    if (arrays.position) {
+      copy(x, host.getXallMut());
+      copy(y, host.getYallMut());
+      copy(z, host.getZallMut());
+    }
+    if (arrays.id && trackParticleID && host.tracksParticleID())
+      copy(id, host.getIDallMut());
+  }
+
 public:
-  particleArrayCUDA(ParticleSoAHost* host, double headroom,
-                    cudaStream_t deviceStream = 0)
+  // The initializer will fill [0, count) directly. No host particle
+  // storage or transfers are needed, including for initially empty species.
+  particleArrayCUDA(uint32_t count, bool tracked, double headroom)
       : particleArrayCUDA() {
-    nop = host->getNOP();
+    nop = count;
     capacity = particleCapacity(nop * headroom);
     if (capacity < nop)
       throw std::length_error("Particle capacity below initial count");
-    trackParticleID = host->tracksParticleID();
-    if (nop == 0)
-      return;
-    auto upload = [&](const auto* field) {
-      return copyField(field, capacity, deviceStream).exchangeAllocation();
-    };
-    u = upload(host->getUall());
-    v = upload(host->getVall());
-    w = upload(host->getWall());
-    q = upload(host->getQall());
-    x = upload(host->getXall());
-    y = upload(host->getYall());
-    z = upload(host->getZall());
-    if (trackParticleID)
-      id = upload(host->getParticleIDall());
-    cudaErrChk(cudaStreamSynchronize(deviceStream));
+    trackParticleID = tracked;
+    for (auto** array : {&u, &v, &w, &q, &x, &y, &z})
+      *array = DeviceArray<cudaParticleType>(capacity).exchangeAllocation();
+    if (tracked)
+      id = DeviceArray<cudaPclType_ID>(capacity).exchangeAllocation();
+  }
+
+  // Checkpoints and the compatibility loader own a complete host snapshot.
+  particleArrayCUDA(ParticleSoAHost* host, double headroom,
+                    cudaStream_t deviceStream = 0)
+      : particleArrayCUDA(host->getNOP(), host->tracksParticleID(), headroom) {
+    particleArrays(
+        *host, ParticleOutputArrays::all(), [&](auto* dst, const auto* src) {
+          cudaErrChk(cudaMemcpyAsync(dst, src, nop * sizeof(*dst),
+                                     cudaMemcpyHostToDevice, deviceStream));
+        });
+    if (nop)
+      cudaErrChk(cudaStreamSynchronize(deviceStream));
+  }
+
+  void copyParticleArraysToHostAsync(ParticleSoAHost& host,
+                                     const ParticleOutputArrays& arrays,
+                                     cudaStream_t stream,
+                                     int offset = 0) const {
+    particleArrays(host, arrays, [&](const auto* src, auto* dst) {
+      cudaErrChk(cudaMemcpyAsync(dst + offset, src, nop * sizeof(*src),
+                                 cudaMemcpyDeviceToHost, stream));
+    });
   }
 
   particleArrayCUDA(const particleArrayCUDA&) = delete;
@@ -70,7 +106,7 @@ public:
         (void)cudaFree(field);
   }
 
-  /** Copy the pinned metadata after the initial upload. */
+  /** Publish the final device pointers and population count. */
   ParticleSoADevice* copyToDevice(cudaStream_t stream) {
     DeviceArray<ParticleSoADevice> device(1);
     copyToDeviceAsync(device.devPtr(), stream);

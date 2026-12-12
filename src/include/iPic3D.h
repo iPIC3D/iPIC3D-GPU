@@ -108,12 +108,6 @@ public:
    */
   int Init(int argc, char** argv);
   /**
-   * @brief Allocate and initialize all CUDA-side solver resources.
-   *
-   * @return Zero on success; non-zero on failure.
-   */
-  int initCUDA();
-  /**
    * @brief Release all CUDA-side solver resources.
    *
    * @return Zero on success; non-zero on failure.
@@ -264,6 +258,11 @@ public:
   int LastCycle();
 
 private:
+  // Plans exist only during Init. Physical species precede test species.
+  std::vector<loading::Initial> prepareParticleLoads();
+  void initCUDA(const std::vector<loading::Initial>& loads);
+  void loadDeviceParticles(const std::vector<loading::Initial>& loads);
+
   // All ranks participate in restart and reporting. Only face owners update
   // the ledger and the per-species factors consumed by the next mover.
   void initOutflowCurrent();

@@ -3,6 +3,7 @@
 #include "Collective.h"
 #include "Grid3DCU.h"
 #include "VCtopology3D.h"
+#include "ipicmath.h"
 
 #include <cassert>
 #include <cmath>
@@ -18,7 +19,6 @@ ExosphereIonization::ExosphereIonization(const Collective* collective,
     : collective(collective), grid(grid), topology(topology),
       numPlanetarySpecies(collective->getNumPlanetarySpecies()),
       firstPlanetarySpeciesIndex(collective->getNumSolarWindSpecies()),
-      fourPi(16.0 * std::atan(1.0)),
       particlesPerCellSW(collective->getNpcel(0)) {
   const int n = std::max(numPlanetarySpecies, 1);
 
@@ -192,7 +192,8 @@ ExosphereIonization::sampleIonizedParticles(int speciesIndex,
   //   q = sign(q/m) * VOL / (npcel_sw * 4π * weightFactor)
   const double chargeSign = (chargeToMassRatio > 0.0) ? 1.0 : -1.0;
   const double chargePerParticle =
-      chargeSign * cellVolume / (particlesPerCellSW * fourPi * weightFactor);
+      chargeSign * cellVolume /
+      (particlesPerCellSW * iPic3D::FourPI * weightFactor);
 
   // Injection rate constant (everything in N_inject that doesn't depend on
   // position):

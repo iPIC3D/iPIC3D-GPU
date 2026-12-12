@@ -17,6 +17,8 @@
  *        cells or particles; nothing written past the last particle.
  */
 
+#include "particleKernelTest.h"
+
 #include "cudaTypeDef.cuh"
 #include "particleOutputSelect.cuh"
 
@@ -570,7 +572,7 @@ void testManyCells() {
 
 } // namespace
 
-int main() {
+int testParticleOutputSelect() {
   try {
     testLimit();
     testEmpty();

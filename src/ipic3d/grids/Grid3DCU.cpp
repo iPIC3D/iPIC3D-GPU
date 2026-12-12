@@ -24,6 +24,7 @@
 #include "Collective.h"
 #include "Com3DNonblk.h"
 #include "MPIdata.h"
+#include "NodeInterpolation.h"
 #include "RankSplit.h"
 #include "debug.h"
 #include "ipicmath.h"
@@ -1082,30 +1083,10 @@ void Grid3DCU::interpC2N(arr3_double vecFieldN,
 /** interpolate on central points from nodes */
 void Grid3DCU::interpN2C(arr3_double vecFieldC,
                          const_arr3_double vecFieldN) const {
+  const auto* nodes = vecFieldN.get_arr();
 #pragma omp parallel for collapse(2)
   for (int i = 1; i < nxc - 1; i++)
     for (int j = 1; j < nyc - 1; j++)
       for (int k = 1; k < nzc - 1; k++)
-        vecFieldC[i][j][k] =
-            .125 *
-            (vecFieldN[i][j][k] + vecFieldN[i + 1][j][k] +
-             vecFieldN[i][j + 1][k] + vecFieldN[i][j][k + 1] +
-             vecFieldN[i + 1][j + 1][k] + vecFieldN[i + 1][j][k + 1] +
-             vecFieldN[i][j + 1][k + 1] + vecFieldN[i + 1][j + 1][k + 1]);
-}
-
-/** interpolate on central points from nodes */
-void Grid3DCU::interpN2C(arr4_double vecFieldC, int ns,
-                         const_arr4_double vecFieldN) const {
-#pragma omp parallel for collapse(2)
-  for (int i = 1; i < nxc - 1; i++)
-    for (int j = 1; j < nyc - 1; j++)
-      for (int k = 1; k < nzc - 1; k++)
-        vecFieldC[ns][i][j][k] =
-            .125 *
-            (vecFieldN[ns][i][j][k] + vecFieldN[ns][i + 1][j][k] +
-             vecFieldN[ns][i][j + 1][k] + vecFieldN[ns][i][j][k + 1] +
-             vecFieldN[ns][i + 1][j + 1][k] + vecFieldN[ns][i + 1][j][k + 1] +
-             vecFieldN[ns][i][j + 1][k + 1] +
-             vecFieldN[ns][i + 1][j + 1][k + 1]);
+        vecFieldC[i][j][k] = interpN2CAt(nodes, i, j, k, nyn, nzn);
 }

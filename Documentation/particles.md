@@ -6,7 +6,11 @@ Species keys are in [Input file](input-file.md#species), and face behaviour in [
 
 ## Loading
 
-On a fresh start, each species is loaded on a regular sub-grid of `npcelx`, `npcely`, `npcelz` particles per cell, with Maxwellian velocities about the density and drift its [case](cases.md) sets. A drawn velocity at or above c is drawn again, as in the [open-inflow injection](boundary-conditions.md#open-inflow-faces).
+Fresh runs default to `ParticleInitialization = device`. The GPU places particles at the centres of the `npcelx × npcely × npcelz` subcells in each local cell. It computes the charge from the mean of the eight nodal densities and samples the [case](cases.md) velocity distribution. Maxwellian draws at or above c are repeated. The first deposit and any cycle-zero output use the finished arrays.
+
+Set `ParticleInitialization = host` to reproduce the previous per-cell MT19937-64 sequence. The device sampler uses Philox keyed by species and global particle slot. Thermal velocities and test-particle gyrophases therefore change when switching modes. The run report records the selected sampler. Physical particles read from a checkpoint keep their saved state in either mode.
+
+[Open-face refill](boundary-conditions.md#open-inflow-faces) still runs on the GPU. Thermal re-entry during MPI exchange and [exosphere ionisation](#exosphere-ionisation) still run on the host. See [device particle loading](device-particle-loading.md) for the sampling, ID and memory rules.
 
 ## Mover
 
@@ -96,5 +100,7 @@ Quasi-neutrality comes from the input. List the planetary species in pairs (the 
 ## Test particles
 
 `nsTestPart` species are loaded at startup after the `ns` species, with the kinetic energy `energy` in units of m c² (γ = 1 + `energy`), the pitch angle `pitch_angle` (radians) relative to z (B is assumed along z), a random gyrophase, and the charge following the density of species 0. `TestPartOutputCycle` writes them, see [Output](output.md#test-particles).
+
+In device mode, the solver generates up to 1,048,576 test particles at a time and copies each batch back for host output.
 
 > **Limitation.** The time loop does not advance test particles: every output holds their initial state. Serial-HDF5 checkpoints write them, but a restart does not read them back: it loads them again from the input.

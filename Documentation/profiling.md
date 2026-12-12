@@ -194,7 +194,7 @@ Keep normal calls such as `MPI_Allreduce` and `cudaStreamSynchronize` in solver 
 
 | Group | Regions |
 |---|---|
-| Run | `Program` (`Startup`, `CycleLoop`, `Finalization` with `TIME_RANKS`), `Init` (`InitInput`, `InitSelectDevice`, `InitFields`, `InitParticles`, `InitOutput`, `InitDevice`), `InitialMoments`, `SteadyState`, `Cycle` *(cycle)*, `Finalize` (with `FinalizeOutput`, `FinalizeDevice`) |
+| Run | `Program` (`Startup`, `CycleLoop`, `Finalization` with `TIME_RANKS`), `Init` (`InitInput`, `InitSelectDevice`, `InitFields`, `InitParticles`, `InitOutput`, `InitDevice` with `LoadParticles` for fresh device loads), `InitialMoments`, `SteadyState`, `Cycle` *(cycle)*, `Finalize` (with `FinalizeOutput`, `FinalizeDevice`) |
 | Cycle stages | `ParticleCountLog`, `AnalysisPrepare`, `HeatFlux`, `AnalysisStart`, `FieldSolveE`, `ProbeSample`, `AnalysisWait`, `MoverLaunch`, `Output`, `ProbeSync`, `ParticleExchange`, `FieldSolveB`, `MomentsAwait`, `ProbeCollect`, `OutputCopy` |
 | Field solver | `PoissonCorrection`, `MaxwellSource`, `MaxwellSolve` with `EigenvalueEstimate` (Chebyshev bounds) and `KrylovIteration` *(iteration)*, `CleaningIteration` *(iteration)* of the ∇·E and ∇·B cleaning solves, `KrylovReduce` (stream wait and `MPI_Allreduce` of the dot products of every solve), `MaxwellImage`, `CleaningImage`, `Preconditioner`, `SmoothE`, `FinishE`, `Faraday`, `DivBCleaning`, `HaloExchange`, `HaloBegin`, `HaloEnd` |
 | Moments | `MomentKernelsWait`, `MomentHalo`, `DerivedMoments`, `HatFunctions` |

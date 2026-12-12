@@ -16,7 +16,9 @@ struct RankSplit {
   int ranks; // along the axis
 
   /** The cells of every rank but the last. */
-  constexpr int regularCells() const { return (cells + ranks - 1) / ranks; }
+  constexpr int regularCells() const {
+    return cells / ranks + (cells % ranks != 0);
+  }
   /** The first global cell of the rank at a coordinate of the
    *  decomposition. */
   constexpr int firstCell(int coord) const { return coord * regularCells(); }

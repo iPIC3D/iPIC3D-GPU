@@ -29,8 +29,9 @@
  *   test particles  the test species of a deck are written.
  *
  * Usage: solverRunsTest <iPIC3D> <launch.sh> <share/inputfiles> <HDF5 0|1>
- *                       <parallel HDF5 0|1> <ADIOS2 0|1>
- * The runs are in ./solver_runs_work, removed when every check passes.
+ *                       <parallel HDF5 0|1> <ADIOS2 0|1> [group]
+ * Without a group, run all checks. Each group keeps its own work directory
+ * on failure so another CTest can run without deleting its logs.
  */
 
 #include "probeReference.h"
@@ -50,6 +51,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -926,21 +928,17 @@ enum class SheathRestartCase { Settled, MixedAges, NonFinite };
 
 /** Merge the two pieces of an X-face patch without advancing a cycle.
  *  The old four-plane input deliberately has a stale cached potential. */
-void testSheathCheckpointRemap(const Build& build, const Keys& setup,
+void testSheathCheckpointRemap(const Build& build, const Keys& keys,
+                               const fs::path& checkpoint,
                                SheathRestartCase scenario) {
   const bool mixed = scenario == SheathRestartCase::MixedAges;
   const bool nonFinite = scenario == SheathRestartCase::NonFinite;
   const fs::path dir = build.work / (mixed       ? "sheath_mixed_ages"
                                      : nonFinite ? "sheath_nonfinite"
                                                  : "sheath_checkpoint_remap");
-  const Keys keys = setup + Keys{{"OpenFaceSheath", "1 0 0 0 0 0"},
-                                 {"RestartWriteMethod", "shdf5"},
-                                 {"nzc", "26"},
-                                 {"RestartOutputCycle", "100"},
-                                 {"CallFinalize", "1"},
-                                 {"ncycles", "0"}};
-  if (!runSolver(build, dir, kExosphere, keys, 2))
-    return;
+  fs::create_directories(dir);
+  // Each scenario rewrites the legacy records in place.
+  fs::copy(checkpoint / "data", dir / "data", fs::copy_options::recursive);
   fs::path source;
   for (const auto& entry : fs::recursive_directory_iterator(dir / "data"))
     if (entry.path().filename() == "restart1.hdf")
@@ -1033,6 +1031,22 @@ void testSheathCheckpointRemap(const Build& build, const Keys& setup,
   }
   check(false, "missing remapped sheath checkpoint");
 }
+
+void testSheathCheckpoints(const Build& build, const Keys& setup) {
+  const fs::path checkpoint = build.work / "sheath_checkpoint";
+  const Keys keys = setup + Keys{{"OpenFaceSheath", "1 0 0 0 0 0"},
+                                 {"RestartWriteMethod", "shdf5"},
+                                 {"nzc", "26"},
+                                 {"RestartOutputCycle", "100"},
+                                 {"CallFinalize", "1"},
+                                 {"ncycles", "0"}};
+  if (!runSolver(build, checkpoint, kExosphere, keys, 2))
+    return;
+  for (auto scenario :
+       {SheathRestartCase::Settled, SheathRestartCase::MixedAges,
+        SheathRestartCase::NonFinite})
+    testSheathCheckpointRemap(build, keys, checkpoint, scenario);
+}
 #endif
 
 /** The sheath of the open-inflow faces on ranks that cut its faces, past the
@@ -1096,10 +1110,7 @@ void testOpenFaceSheath(const Build& build) {
           "a restart warns where the checkpoint has no sheath of a face");
   }
 #ifdef TEST_SHDF5
-  for (auto scenario :
-       {SheathRestartCase::Settled, SheathRestartCase::MixedAges,
-        SheathRestartCase::NonFinite})
-    testSheathCheckpointRemap(build, keys, scenario);
+  testSheathCheckpoints(build, keys);
 #endif
   const fs::path cold = build.work / "open_face_sheath_cold";
   if (runSolver(build, cold, kExosphere,
@@ -1386,22 +1397,17 @@ void testMagnetosphere(const Build& build) {
   }
 }
 
-void testFieldWriters(const Build& build) {
-  std::cout << "field writers\n";
-  std::vector<std::pair<std::string, std::string>> writers = {
-      {"pvtk", ".vtk"}, {"nbcvtk", ".vtk"}};
-  if (build.phdf5)
-    writers.push_back({"phdf5", ".h5"});
-  for (const auto& [method, suffix] : writers) {
-    const fs::path dir = build.work / ("writer_" + method);
-    const Keys keys = gemKeys(2, 2, 3) + kQuiet +
-                      Keys{{"FieldWriteMethod", method},
-                           {"FieldOutputCycle", "2"},
-                           {"FieldOutputTag", "B+E"},
-                           {"MomentsOutputTag", "rho+P_tot"}};
-    if (runSolver(build, dir, kGem2D, keys, kRanks))
-      check(holdsFile(dir / "data", suffix), method + " field files");
-  }
+void testParallelHdf5(const Build& build) {
+  if (!build.phdf5)
+    return;
+  const fs::path dir = build.work / "writer_phdf5";
+  const Keys keys = gemKeys(2, 2, 3) + kQuiet +
+                    Keys{{"FieldWriteMethod", "phdf5"},
+                         {"FieldOutputCycle", "2"},
+                         {"FieldOutputTag", "B+E"},
+                         {"MomentsOutputTag", "rho+P_tot"}};
+  if (runSolver(build, dir, kGem2D, keys, kRanks))
+    check(holdsFile(dir / "data", ".h5"), "phdf5 field files");
 }
 
 /**
@@ -1415,22 +1421,28 @@ void testFieldWriters(const Build& build) {
  * the stationary one is: interpolated, the two have the same values.
  */
 void runWithProbe(const Build& build, const std::string& name,
-                  const std::string& deck, const Keys& setup, bool average) {
+                  const std::string& deck, const Keys& setup, bool average,
+                  const char* vtkWriter = nullptr) {
   const fs::path dir = build.work / name;
   const std::string text = deckText(build.decks / deck, setup);
   const std::array<int, 3> halfWidth = {average ? 2 : 0, average ? 1 : 0, 0};
   std::string widths;
   for (const int width : halfWidth)
     widths += std::to_string(width) + " ";
-  const Keys output = {{"FieldOutputCycle", "1"},
-                       {"FieldOutputTag", "B+E"},
-                       {"MomentsOutputTag", "rho+J+P"},
-                       {"PoissonCorrection", "yes"},
-                       {"PoissonCorrectionCycle", "2"}};
+  const Keys output = {
+      {"FieldOutputCycle", "1"},
+      {"FieldWriteMethod", vtkWriter ? vtkWriter : "pvtk"},
+      {"FieldOutputTag", "B+E"},
+      {"MomentsOutputTag", vtkWriter ? "rho+J+P+P_tot" : "rho+J+P"},
+      {"PoissonCorrection", "yes"},
+      {"PoissonCorrectionCycle", "2"}};
   writeTrajectory(dir, text);
   if (!runSolver(build, dir, deck, setup + output + probeKeys(text, widths),
                  kRanks))
     return;
+  if (vtkWriter)
+    check(holdsFile(dir / "data", "_PXX_tot_2.vtk"),
+          std::string(vtkWriter) + " field files");
   check(readConserved(dir).finite(), name + ": diagnostics finite");
   const int ns = std::stoi(deckValue(text, "ns"));
   const int cycles = std::stoi(deckValue(text, "ncycles"));
@@ -1500,15 +1512,12 @@ void runWithProbe(const Build& build, const std::string& name,
                  "where they meet");
 }
 
-void testCases(const Build& build) {
-  std::cout << "cases\n";
+void testCases2D(const Build& build) {
+  std::cout << "2D cases\n";
   const Keys tiny2D = gemKeys(2, 2, 3) + kQuiet;
-  const Keys tiny3D =
-      kQuiet + Keys{{"nxc", "16"},   {"nyc", "16"}, {"nzc", "16"},
-                    {"XLEN", "2"},   {"YLEN", "2"}, {"ZLEN", "1"},
-                    {"ncycles", "3"}};
   const std::vector<std::pair<std::string, std::pair<std::string, Keys>>> runs =
       {{"GEMnoPert", {kGem2D, tiny2D + Keys{{"Case", "GEMnoPert"}}}},
+       {"GEMhost", {kGem2D, tiny2D + Keys{{"ParticleInitialization", "host"}}}},
        {"GEMDoubleHarris",
         {kGem2D, tiny2D + Keys{{"Case", "GEMDoubleHarris"}}}},
        {"GEMHarris", {kGem2D, tiny2D + Keys{{"Case", "GEMHarris"}}}},
@@ -1519,8 +1528,6 @@ void testCases(const Build& build) {
         {"magneticReconnection/testForceFree2D.inp",
          tiny2D +
              Keys{{"npcelx", "2 2"}, {"npcely", "2 2"}, {"npcelz", "2 2"}}}},
-       {"NullPoints", {"NullPoints.inp", tiny3D}},
-       {"TaylorGreen", {"turbulence/TaylorGreen.inp", tiny3D}},
        {"Dipole2D",
         {"magnetosphere/testMagnetosphere2Dsmall.inp",
          kQuiet + Keys{{"nxc", "32"},
@@ -1528,8 +1535,7 @@ void testCases(const Build& build) {
                        {"XLEN", "2"},
                        {"YLEN", "2"},
                        {"ZLEN", "1"},
-                       {"ncycles", "3"}}}},
-       {"Dipole", {"magnetosphere/testMagnetosphere3Dsmall.inp", tiny3D}}};
+                       {"ncycles", "3"}}}}};
   // CIC and averages in turn
   bool average = false;
   for (const auto& [name, run] : runs) {
@@ -1551,22 +1557,33 @@ void testCases(const Build& build) {
             "species 0: the initial state needs a drift speed of 2 c at (");
 }
 
+void testCases3D(const Build& build) {
+  std::cout << "3D cases\n";
+  const Keys tiny3D =
+      kQuiet + Keys{{"nxc", "16"},   {"nyc", "16"}, {"nzc", "16"},
+                    {"XLEN", "2"},   {"YLEN", "2"}, {"ZLEN", "1"},
+                    {"ncycles", "3"}};
+  runWithProbe(build, "case_NullPoints", "NullPoints.inp", tiny3D, false);
+  runWithProbe(build, "case_TaylorGreen", "turbulence/TaylorGreen.inp", tiny3D,
+               true);
+  runWithProbe(build, "case_Dipole",
+               "magnetosphere/testMagnetosphere3Dsmall.inp", tiny3D, true);
+}
+
 /** The E that the probes read: with theta = 1 the solver swaps it at each step
  *  with the E of the mover, the smoothed one if smoothing is on (as in the
  *  decks of the cases, with an even number of passes) and else that of the
  *  solve; below 1 it does not. */
 void testProbes(const Build& build) {
   std::cout << "probes\n";
-  const std::vector<std::pair<std::string, Keys>> setups = {
-      {"probes_smoothing_off", {{"Smooth", "1.0"}}},
-      {"probes_odd_smoothing", {{"SmoothNiter", "5"}}},
-      {"probes_theta", {{"th", "0.5"}}}};
-  bool average = false;
-  for (const auto& [name, keys] : setups) {
-    runWithProbe(build, name, kGem2D, gemKeys(2, 2, 4) + kQuiet + keys,
-                 average);
-    average = !average;
-  }
+  const Keys setup = gemKeys(2, 2, 4) + kQuiet;
+  // Validate both VTK writers against the probe samples in the same runs.
+  runWithProbe(build, "probes_smoothing_off", kGem2D,
+               setup + Keys{{"Smooth", "1.0"}}, false, "pvtk");
+  runWithProbe(build, "probes_odd_smoothing", kGem2D,
+               setup + Keys{{"SmoothNiter", "5"}}, true, "nbcvtk");
+  runWithProbe(build, "probes_theta", kGem2D, setup + Keys{{"th", "0.5"}},
+               false);
 }
 
 void testParticlesOfTestSpecies(const Build& build) {
@@ -1583,37 +1600,51 @@ void testParticlesOfTestSpecies(const Build& build) {
     check(holdsFile(dir / "data", "proc0.hdf"), "test particles written");
 }
 
+const struct {
+  const char* name;
+  std::initializer_list<void (*)(const Build&)> tests;
+} groups[] = {
+    {"reconnection",
+     {testReconnection, testRestart, testDeposit, testDecomposition}},
+    {"sheath", {testOpenFaceSheath}},
+    {"outflow", {testOutflowZeroCurrent, testMagnetosphere}},
+    {"cases_2d", {testCases2D}},
+    {"output",
+     {testCases3D, testProbes, testParallelHdf5, testParticlesOfTestSpecies}},
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 7) {
+  if (argc != 7 && argc != 8) {
     std::cerr << "usage: solverRunsTest <iPIC3D> <launch.sh> <share/inputfiles>"
-                 " <HDF5 0|1> <parallel HDF5 0|1> <ADIOS2 0|1>\n";
+                 " <HDF5 0|1> <parallel HDF5 0|1> <ADIOS2 0|1> [group]\n";
     return 2;
   }
   try {
-    const Build build = {argv[1],
-                         argv[2],
-                         argv[3],
-                         fs::absolute("solver_runs_work"),
-                         std::string(argv[4]) == "1",
-                         std::string(argv[5]) == "1",
-                         std::string(argv[6]) == "1"};
+    Build build = {argv[1],
+                   argv[2],
+                   argv[3],
+                   {},
+                   std::string(argv[4]) == "1",
+                   std::string(argv[5]) == "1",
+                   std::string(argv[6]) == "1"};
     setenv("OMP_NUM_THREADS", kThreads, 0);
-    fs::remove_all(build.work);
-    testReconnection(build);
-    testRestart(build);
-    testDeposit(build);
-    testDecomposition(build);
-    testOpenFaceSheath(build);
-    testOutflowZeroCurrent(build);
-    testMagnetosphere(build);
-    testFieldWriters(build);
-    testCases(build);
-    testProbes(build);
-    testParticlesOfTestSpecies(build);
-    if (failures == 0)
+    for (const auto& [name, tests] : groups) {
+      if (argc == 8 && std::strcmp(argv[7], name) != 0)
+        continue;
+      build.work = fs::absolute("solver_runs_work") / name;
       fs::remove_all(build.work);
+      const int before = failures;
+      for (const auto test : tests)
+        test(build);
+      if (failures == before)
+        fs::remove_all(build.work);
+    }
+    if (build.work.empty()) {
+      std::cerr << "solverRunsTest: unknown group " << argv[7] << "\n";
+      return 2;
+    }
   } catch (const std::exception& error) {
     std::cerr << "solverRunsTest: " << error.what() << "\n";
     return 1;

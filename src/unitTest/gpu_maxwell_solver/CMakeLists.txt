@@ -94,20 +94,17 @@ endif()
 enable_testing()
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../unitTestLaunch.cmake)
-# maxwell_<name>: one case of the test on GPU_MAXWELL_MPI_PROCS ranks
-function(add_solver_test name test_case timeout)
-  add_unit_test(maxwell_${name} TARGET gpuMaxwellSolverTest TIMEOUT ${timeout}
-                RANKS ${GPU_MAXWELL_MPI_PROCS} GPU ARGS --case ${test_case})
+# Cases in the same MPI job share MPI, device selection and CUDA/HIP startup.
+function(add_solver_test name timeout)
+  set(args)
+  foreach(case IN LISTS ARGN)
+    list(APPEND args --case ${case})
+  endforeach()
+  add_unit_test(${name} TARGET gpuMaxwellSolverTest TIMEOUT ${timeout}
+                RANKS ${GPU_MAXWELL_MPI_PROCS} GPU ARGS ${args})
 endfunction()
 
-add_solver_test(image image-reference 90)
-add_solver_test(manufactured manufactured 90)
-add_solver_test(wave oblique-wave 300)
-add_solver_test(inflow inflow-layers 90)
-add_solver_test(conductor_wall conductor-wall 120)
-add_solver_test(closed_box closed-box 90)
-add_solver_test(conductor_modes conductor-modes 120)
-add_solver_test(ghost_fill ghost-fill 90)
-
-add_unit_test(particle_faces TARGET gpuMaxwellSolverTest TIMEOUT 60
-              RANKS ${GPU_MAXWELL_MPI_PROCS} GPU ARGS --case particle-faces)
+add_solver_test(maxwell_solver 300 image-reference manufactured oblique-wave)
+add_solver_test(maxwell_boundaries 180 inflow-layers conductor-wall closed-box ghost-fill)
+add_solver_test(maxwell_conductor_modes 120 conductor-modes)
+add_solver_test(particle_faces 60 particle-faces)

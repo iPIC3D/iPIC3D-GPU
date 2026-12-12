@@ -172,7 +172,6 @@ private:
 
   // ── Pre-computed constants (set once in constructor, read-only thereafter)
   // ──
-  double fourPi;          ///< 4π  (computed once)
   int particlesPerCellSW; ///< npcel[0] for the reference solar wind species
 };
 

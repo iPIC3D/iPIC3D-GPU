@@ -32,6 +32,7 @@
 #include "VCtopology3D.h"
 #include "asserts.h"
 #include "debug.h"
+#include "ipicmath.h"
 #include "ompdefs.h"
 #include "string.h"
 #include <algorithm>
@@ -98,11 +99,11 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
       //
       // species-specific quantities
       //
-      rhons(ns, nxn, nyn, nzn), rhocs(ns, nxc, nyc, nzc),
-      Jxs(ns, nxn, nyn, nzn), Jys(ns, nxn, nyn, nzn), Jzs(ns, nxn, nyn, nzn),
-      pXXsn(ns, nxn, nyn, nzn), pXYsn(ns, nxn, nyn, nzn),
-      pXZsn(ns, nxn, nyn, nzn), pYYsn(ns, nxn, nyn, nzn),
-      pYZsn(ns, nxn, nyn, nzn), pZZsn(ns, nxn, nyn, nzn),
+      rhons(ns, nxn, nyn, nzn), Jxs(ns, nxn, nyn, nzn), Jys(ns, nxn, nyn, nzn),
+      Jzs(ns, nxn, nyn, nzn), pXXsn(ns, nxn, nyn, nzn),
+      pXYsn(ns, nxn, nyn, nzn), pXZsn(ns, nxn, nyn, nzn),
+      pYYsn(ns, nxn, nyn, nzn), pYZsn(ns, nxn, nyn, nzn),
+      pZZsn(ns, nxn, nyn, nzn),
 
       // array allocation: central points
       //
@@ -189,7 +190,6 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
     else
       DriftSpecies[i] = false;
   }
-  FourPI = 16 * atan(1.0);
   /*! Restart */
   restart1 = col->getRestart_status();
 
@@ -755,9 +755,6 @@ void EMfields3D::init() {
     grid->interpN2C(Bxc, Bxn);
     grid->interpN2C(Byc, Byn);
     grid->interpN2C(Bzc, Bzn);
-
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else { // READING FROM RESTART
     col->read_field_restart(vct, grid, Bxn, Byn, Bzn, Ex, Ey, Ez, &rhons, ns);
 
@@ -782,9 +779,6 @@ void EMfields3D::init() {
     grid->interpN2C(Bxc, Bxn);
     grid->interpN2C(Byc, Byn);
     grid->interpN2C(Bzc, Bzn);
-
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   }
 }
 
@@ -809,9 +803,6 @@ void EMfields3D::initEM_rotate(double B, double theta) {
   grid->interpN2C(Bxc, Bxn);
   grid->interpN2C(Byc, Byn);
   grid->interpN2C(Bzc, Bzn);
-
-  for (int is = 0; is < ns; is++)
-    grid->interpN2C(rhocs, is, rhons);
 }
 
 /*!Add a periodic perturbation cos(kx x + ky y + phase) to the densities of
@@ -837,9 +828,6 @@ void EMfields3D::AddPerturbationRho(double deltaBoB, double kx, double ky,
       rhons[1][i][j][0] += ni_mod * cos(kx * grid->getXN(i, j, 0) +
                                         ky * grid->getYN(i, j, 0) + ni_phase);
     }
-
-  for (int is = 0; is < ns; is++)
-    grid->interpN2C(rhocs, is, rhons);
 }
 
 /*!Add a periodic perturbation cos(kx x + ky y + phase) to E and B; deltaBoB
@@ -984,8 +972,6 @@ void EMfields3D::initGEM() {
           // guide field
           Bzc[i][j][k] = B0z;
         }
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -1162,9 +1148,6 @@ void EMfields3D::initGEMHarris() {
           Bzn[i][j][k] = B0z;
         }
     nodesToCentres(Bxn, Byn, Bzn, Bxc, Byc, Bzc);
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
-
     // --- current initialization ---
     // Without Ampere, Jxs/Jys/Jzs stay at zero and particle init uses each
     // species' uniform u0/v0/w0 as drift velocities.
@@ -1408,9 +1391,6 @@ void EMfields3D::initNullPoints() {
           Jys[0][i][j][k] = c * tempYN[i][j][k] / FourPI;
           Jzs[0][i][j][k] = c * tempZN[i][j][k] / FourPI;
         }
-
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -1489,9 +1469,6 @@ void EMfields3D::initTaylorGreen() {
                          sin(2. * M_PI * grid->getYC(i, j, k) / Ly) *
                          cos(2. * M_PI * grid->getZC(i, j, k) / Lz);
         }
-
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -1566,8 +1543,6 @@ void EMfields3D::initOriginalGEM() {
                                    cos(M_PI * yM / Ly);
           Bzc[i][j][k] = B0z;
         }
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -1649,8 +1624,6 @@ void EMfields3D::initGEMDoubleHarris() {
     grid->interpN2C(Bxc, Bxn);
     grid->interpN2C(Byc, Byn);
     grid->interpN2C(Bzc, Bzn);
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -1748,8 +1721,6 @@ void EMfields3D::initDoublePeriodicHarrisWithGaussianHumpPerturbation() {
           // guide field
           Bzc[i][j][k] = B0z;
         }
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -1826,8 +1797,6 @@ void EMfields3D::initHumpPerturbation() {
           Bzc[i][j][k] =
               B0z * (0.5 * sech_xMd * sech_xMd * sech_yMd * sech_yMd + 1.0);
         }
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -1931,8 +1900,6 @@ void EMfields3D::initGEMDipoleLikeTailNoPert() {
                 Byc[i][j][k]);
           Bzc[i][j][k] = B0z;
         }
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -1999,8 +1966,6 @@ void EMfields3D::initGEMnoPert() {
           // guide field
           Bzc[i][j][k] = B0z;
         }
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -2134,8 +2099,6 @@ void EMfields3D::initRandomField() {
     grid->interpN2C(Bxc, Bxn);
     grid->interpN2C(Byc, Byn);
     grid->interpN2C(Bzc, Bzn);
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -2207,9 +2170,6 @@ void EMfields3D::initForceFree() {
           Bzc[i][j][k] = B0z / cosh((grid->getYC(i, j, k) - Ly / 2) / delta);
         }
 
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
-
     // J = (c/4pi) curl(B) of the sheet and its perturbation, split among the
     // species by u0/v0/w0
     initSpeciesCurrents(true);
@@ -2264,8 +2224,6 @@ void EMfields3D::initBEAM(double x_center, double y_center, double z_center,
           Byc[i][j][k] = 0.0;
           Bzc[i][j][k] = 0.0;
         }
-    for (int is = 0; is < ns; is++)
-      grid->interpN2C(rhocs, is, rhons);
   } else {
     init(); // use the fields from restart file
   }
@@ -2359,9 +2317,6 @@ void EMfields3D::initDipole() {
   grid->interpN2C(Bzc, Bzn);
   dprintf("1 Bzc[1][15][0]=%f", Bzc[1][15][0]);
 
-  for (int is = 0; is < ns; is++)
-    grid->interpN2C(rhocs, is, rhons);
-
   if (restart1 != 0) { // EM initialization from RESTART
     init();            // use the fields from restart file
   }
@@ -2454,9 +2409,6 @@ void EMfields3D::initDipole2D() {
   grid->interpN2C(Byc, Byn);
   grid->interpN2C(Bzc, Bzn);
 
-  for (int is = 0; is < ns; is++)
-    grid->interpN2C(rhocs, is, rhons);
-
   if (restart1 != 0) { // EM initialization from RESTART
     init();            // use the fields from restart file
   }
@@ -2473,6 +2425,7 @@ void EMfields3D::initBATSRUS() {
   cout << "         Initialize from BATSRUS          " << endl;
   cout << "------------------------------------------" << endl;
 
+  array4_double rhocs(ns, nxc, nyc, nzc);
   // loop over species and cell centers: fill in charge density
   for (int is = 0; is < ns; is++)
     for (int i = 0; i < nxc; i++)

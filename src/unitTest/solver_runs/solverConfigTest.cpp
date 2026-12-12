@@ -1,10 +1,10 @@
-#include "SolverConfig.h"
+#include "solverConfigTest.h"
 #include "Collective.h"
 #include "ConfigFile.h"
 #include "MPIdata.h"
+#include "SolverConfig.h"
 #include <cstdio>
 
-namespace {
 void check(bool ok, const char* message) {
   if (!ok) {
     std::fprintf(stderr, "solver_config failed: %s\n", message);
@@ -12,9 +12,8 @@ void check(bool ok, const char* message) {
   }
 }
 
+namespace {
 void testConfig(ConfigFile input) {
-  for (const char* key : {"XLEN", "YLEN", "ZLEN"})
-    input.add(key, 1);
   for (const char* key :
        {"SolverType", "GMRESRestartLength", "GMRESMaxRestarts",
         "DivCleaningRestartLength", "DivCleaningMaxRestarts"})
@@ -83,6 +82,10 @@ void testConfig(ConfigFile input) {
 int main(int argc, char** argv) {
   MPIdata::init(&argc, &argv);
   check(argc == 2, "expected one input deck");
-  testConfig(ConfigFile(argv[1]));
+  ConfigFile input(argv[1]);
+  for (const char* key : {"XLEN", "YLEN", "ZLEN"})
+    input.add(key, 1);
+  testConfig(input);
+  testParticleLoading(input);
   MPIdata::finalize_mpi();
 }

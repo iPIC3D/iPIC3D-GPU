@@ -12,13 +12,13 @@
  *        synchronous mode; the destructor waiting for the writers. CPU only.
  */
 
+#include "outputHostTest.h"
+
 #include "AsyncOutput.h"
 
 #include <algorithm>
 #include <chrono>
-#include <exception>
 #include <future>
-#include <iostream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -34,13 +34,6 @@ constexpr HostBuffers kParticles = 1u << 0, kFields = 1u << 1;
 constexpr std::chrono::milliseconds kGateDelay(50);
 /** Polls that a finish done only by a blocking call would take. */
 constexpr int kNeverPolled = 1000000;
-
-int failures = 0;
-
-void check(bool ok, const std::string& what) {
-  std::cout << "Test " << (ok ? "passed" : "failed") << ": " << what << "\n";
-  failures += !ok;
-}
 
 /** What the jobs of a test did: their ids in the order written and
  *  completed, and whether a write ran on the main thread or a finish off it.
@@ -271,17 +264,11 @@ void testDestructor() {
 
 } // namespace
 
-int main() {
-  try {
-    testOrder();
-    testBackpressure();
-    testFinish();
-    testError();
-    testSynchronous();
-    testDestructor();
-  } catch (const std::exception& error) {
-    std::cerr << "asyncOutputTest failed: " << error.what() << "\n";
-    failures++;
-  }
-  return failures == 0 ? 0 : 1;
+void testAsyncOutput() {
+  testOrder();
+  testBackpressure();
+  testFinish();
+  testError();
+  testSynchronous();
+  testDestructor();
 }

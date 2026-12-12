@@ -129,10 +129,10 @@ __device__ __forceinline__ void rowOf(const PoissonLocalOperator& op, int p,
  *  copy face plane), and the face planes of identity rows (fLo, fHi); -1 for
  *  none.  A flat axis has no face rows (lap27Op). */
 struct Lap27Step {
-  int n;         // rows
-  RowDiv nk, nj; // op.divNk, op.divNj
-  int sx, sy;    // row strides along i, j (sy = nk.d: reading nk.d
-                 // instead adds instructions to the step kernels)
+  int n;          // rows
+  FastDiv nk, nj; // op.divNk, op.divNj
+  int sx, sy;     // row strides along i, j (sy = nk.d: reading nk.d
+                  // instead adds instructions to the step kernels)
   int zLo[3], zHi[3];
   int cLo[3], cHi[3];
   int fLo[3], fHi[3];

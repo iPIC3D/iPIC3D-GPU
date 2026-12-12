@@ -267,18 +267,10 @@ public:
 
   // densities per species:
   //
-  double getRHOcs(int X, int Y, int Z, int is) const {
-    return rhocs.get(is, X, Y, Z);
-  }
   double getRHOns(int X, int Y, int Z, int is) const {
     return rhons.get(is, X, Y, Z);
   }
   arr4_double getRHOns() { return rhons; }
-  arr4_double getRHOcs() { return rhocs; }
-  // per-species 3D slice accessors
-  arr3_double getRHOcs(int is) {
-    return arr3_double(rhocs.fetch_arr4()[is], nxc, nyc, nzc);
-  }
   arr3_double getRHOns(int is) {
     return arr3_double(rhons.fetch_arr4()[is], nxn, nyn, nzn);
   }
@@ -1021,8 +1013,6 @@ private:
   const VirtualTopology3D& _vct;
   /*! light speed */
   double c;
-  /* 4*PI for normalization */
-  double FourPI;
   /*! time step */
   double dt;
   /*! decentering parameter */
@@ -1127,10 +1117,6 @@ private:
   pinned_array3_double rhon;
   /*! SPECIES: charge density for each species, defined on nodes */
   pinned_array4_double rhons;
-  /*! SPECIES: charge density for each species, defined on central points of the
-   * cell */
-  array4_double rhocs;
-
   // current density defined on nodes
   //
   pinned_array3_double Jx;

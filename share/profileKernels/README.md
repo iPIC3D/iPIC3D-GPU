@@ -30,12 +30,12 @@ that folder (`build/`, `results/`, ignored by git).
 
 ## What a profile runs
 
-A profile builds one species of a periodic box of uniform plasma with the
-solver's own code, in the solver's order:
+A profile builds one species in a periodic box of uniform plasma. It uses
+the solver's host loader to retain a reference for charge checks and shuffling.
 
 - the input file `profileKernels.inp` (`Collective`), the topology and the grid;
 - the fields (`EMfields3D::init`) and the Maxwellian particles
-  (`ParticleSoAHost::maxwellian`), moved to the device arrays
+  (`ParticleSoAHost::loadOnHost`), moved to the device arrays
   (`particleArrayCUDA`);
 - the sort by cell (`CellSorter::sort`), or a random permutation;
 - for the mover, the device fields packed as in the solver

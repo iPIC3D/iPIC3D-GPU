@@ -7,7 +7,7 @@
  * All species metadata is extracted from Collective, Grid, and VCtopology3D.
  *
  * Provides:
- *  - Particle generation (maxwellian, restart, pitch_angle_energy, etc.)
+ *  - Startup metadata, restart and optional legacy host loading
  *  - Diagnostics (getLocalKinetic, getMaxVelocity,
  * getVelocityDistribution)
  *  - Cell-sorted reorder (serial + parallel)
@@ -27,12 +27,12 @@
 #include <vector>
 
 #include "Alloc.h" // array3_int
-#include "ParticleIDGenerator.cuh"
+#include "ParticleLoading.h"
 #include "aligned_vector.h" // vector_cudaParticleType_registered (pinned Larray)
 #include "cudaTypeDef.cuh"  // cudaParticleType, cudaCommonType
 #include "ipicdefs.h"       // DVECWIDTH
 #include "ipicfwd.h"        // Grid, Field, CollectiveIO, VirtualTopology3D
-#include "ipicmath.h"       // roundup_to_multiple, sample_maxwellian
+#include "ipicmath.h"       // roundup_to_multiple
 
 // Forward declarations
 class moverParameter;
@@ -68,7 +68,7 @@ public:
   ParticleSoAHost(int speciesNum, CollectiveIO* col, VirtualTopology3D* vct,
                   Grid* grid);
 
-  ~ParticleSoAHost();
+  ~ParticleSoAHost() = default;
 
   /** Non-copyable (pinned memory). */
   ParticleSoAHost(const ParticleSoAHost&) = delete;
@@ -129,9 +129,9 @@ public:
 
   // ===== Grid / domain geometry accessors =====
 
-  double get_dx() const { return gridSpacingX_; }
-  double get_dy() const { return gridSpacingY_; }
-  double get_dz() const { return gridSpacingZ_; }
+  double get_dx() const { return source_.lattice.spacing.x; }
+  double get_dy() const { return source_.lattice.spacing.y; }
+  double get_dz() const { return source_.lattice.spacing.z; }
   double get_invdx() const { return invGridSpacingX_; }
   double get_invdy() const { return invGridSpacingY_; }
   double get_invdz() const { return invGridSpacingZ_; }
@@ -144,65 +144,22 @@ public:
   /** Resize all SoA vectors to hold exactly @p numParticles.
    *  Capacity is padded to DVECWIDTH alignment. */
   void prepareSoAForNOP(int numParticles) {
-    const int padded = roundup_to_multiple(numParticles, DVECWIDTH);
-    u.reserve(padded);
-    v.reserve(padded);
-    w.reserve(padded);
-    q.reserve(padded);
-    x.reserve(padded);
-    y.reserve(padded);
-    z.reserve(padded);
-    if (trackParticleID_)
-      id.reserve(padded);
-    u.resize(numParticles);
-    v.resize(numParticles);
-    w.resize(numParticles);
-    q.resize(numParticles);
-    x.resize(numParticles);
-    y.resize(numParticles);
-    z.resize(numParticles);
-    if (trackParticleID_)
-      id.resize(numParticles);
-    else
-      id.resize(0);
+    reserveSpace(numParticles);
+    for (auto* a : {&u, &v, &w, &q, &x, &y, &z})
+      a->resize(numParticles);
+    id.resize(trackParticleID_ ? numParticles : 0);
   }
 
   void reserveSpace(int numParticles) {
     const int padded = roundup_to_multiple(numParticles, DVECWIDTH);
-    u.reserve(padded);
-    v.reserve(padded);
-    w.reserve(padded);
-    q.reserve(padded);
-    x.reserve(padded);
-    y.reserve(padded);
-    z.reserve(padded);
+    for (auto* a : {&u, &v, &w, &q, &x, &y, &z})
+      a->reserve(padded);
     if (trackParticleID_)
       id.reserve(padded);
   }
 
-  void clearParticles() {
-    u.resize(0);
-    v.resize(0);
-    w.resize(0);
-    q.resize(0);
-    x.resize(0);
-    y.resize(0);
-    z.resize(0);
-    id.resize(0);
-  }
-
-  /** Pad capacities to DVECWIDTH for vectorized access. */
-  void padCapacities() {
-    u.reserve(roundup_to_multiple(u.size(), DVECWIDTH));
-    v.reserve(roundup_to_multiple(v.size(), DVECWIDTH));
-    w.reserve(roundup_to_multiple(w.size(), DVECWIDTH));
-    q.reserve(roundup_to_multiple(q.size(), DVECWIDTH));
-    x.reserve(roundup_to_multiple(x.size(), DVECWIDTH));
-    y.reserve(roundup_to_multiple(y.size(), DVECWIDTH));
-    z.reserve(roundup_to_multiple(z.size(), DVECWIDTH));
-    if (trackParticleID_)
-      id.reserve(roundup_to_multiple(id.size(), DVECWIDTH));
-  }
+  void clearParticles() { prepareSoAForNOP(0); }
+  void padCapacities() { reserveSpace(getNOP()); }
 
   // ===== Particle creation =====
 
@@ -210,15 +167,8 @@ public:
   void create_new_particle(double velocityX, double velocityY, double velocityZ,
                            double charge, double positionX, double positionY,
                            double positionZ) {
-    u.push_back(velocityX);
-    v.push_back(velocityY);
-    w.push_back(velocityZ);
-    q.push_back(charge);
-    x.push_back(positionX);
-    y.push_back(positionY);
-    z.push_back(positionZ);
-    if (trackParticleID_)
-      id.push_back(particleIDGenerator_.generateHostID());
+    add_new_particle(velocityX, velocityY, velocityZ, charge, positionX,
+                     positionY, positionZ, generateParticleID());
   }
 
   /** Push a single particle with an explicit ID. */
@@ -238,36 +188,10 @@ public:
 
   /** Swap-remove particle at index. O(1). */
   void delete_particle(int particleIndex) {
-    const int lastIndex = getNOP() - 1;
-    if (particleIndex != lastIndex) {
-      u[particleIndex] = u[lastIndex];
-      v[particleIndex] = v[lastIndex];
-      w[particleIndex] = w[lastIndex];
-      q[particleIndex] = q[lastIndex];
-      x[particleIndex] = x[lastIndex];
-      y[particleIndex] = y[lastIndex];
-      z[particleIndex] = z[lastIndex];
-      if (trackParticleID_)
-        id[particleIndex] = id[lastIndex];
-    }
-    u.pop_back();
-    v.pop_back();
-    w.pop_back();
-    q.pop_back();
-    x.pop_back();
-    y.pop_back();
-    z.pop_back();
+    for (auto* a : {&u, &v, &w, &q, &x, &y, &z})
+      a->delete_element(particleIndex);
     if (trackParticleID_)
-      id.pop_back();
-  }
-
-  /** Reserve remaining particle-ID space (call after initial fill). */
-  void reserve_remaining_particle_IDs() {
-    if (!trackParticleID_)
-      return;
-    const int nop = getNOP();
-    particleIDGenerator_.seedFromExistingIDs(
-        nop > 0 ? getParticleIDall() : nullptr, nop, mpiComm_);
+      id.delete_element(particleIndex);
   }
 
   void initializeParticleIDDeviceCounter(cudaStream_t stream = 0) {
@@ -301,45 +225,13 @@ public:
     return particleIDGenerator_.handle();
   }
 
-  // ===== Particle initialisation (implemented in ParticleSoAHost.cpp) =====
+  const iPic3D::loading::Source& source() const { return source_; }
+  /** Call once per fresh species, before initializing the device ID counter. */
+  iPic3D::loading::Initial planInitialLoad(iPic3D::loading::Profile profile);
+  void loadOnHost(const iPic3D::loading::Initial& load, Field& fields);
+  void checkLoading(const iPic3D::loading::Initial& load, double invalidSq,
+                    int slot, bool invalidThermal = false) const;
 
-  /**
-   * @brief Populate the species with the default Maxwellian initialization.
-   *
-   * @param EMf Field object providing the species density (rhocs).
-   */
-  void maxwellian(Field* EMf);
-  /**
-   * @brief Populate with the local drift J_s / (sign(q) rho_s) of the
-   * species currents set by the field initialisation (NullPoints,
-   * TaylorGreen, ForceFree, GEMHarris with currentFromAmpere), J_s and
-   * rho_s interpolated from the cell's nodes to each particle position.
-   *
-   * @param EMf Field object used to sample local current-driven drifts.
-   * @param varyingThermal Take the thermal speed sqrt(p_ii,s / rho_s) from
-   * the thermal pressure p_ii,s = rho_s vth_i^2 of the field initialisation
-   * (GEMHarris spatiallyVaryingThermal) instead of uth/vth/wth.
-   */
-  void maxwellianFromSpeciesCurrents(Field* EMf, bool varyingThermal = false);
-  /**
-   * @brief Populate the double-Harris configuration.
-   *
-   * @param EMf Field object used to sample the equilibrium.
-   */
-  void maxwellianDoubleHarris(Field* EMf);
-  /**
-   * @brief Populate the hump-perturbation configuration.
-   *
-   * @param EMf Field object used to sample the equilibrium.
-   */
-  void maxwellianHumpPerturbation(Field* EMf);
-  /**
-   * @brief Initialize test particles from pitch angle and energy.
-   *
-   * @param EMf Field object providing the species-0 density for the particle
-   * charge (B is assumed along z).
-   */
-  void pitch_angle_energy(Field* EMf);
   /** @brief Load particle data for this species from a restart file. */
   void restartLoad();
 
@@ -414,6 +306,8 @@ public:
   LarrayRegistered<cudaPclType_ID> id;
 
 private:
+  // Used only by nonempty loaders and inflows, validated by Collective.
+  double chargeSign() const { return chargeOverMass_ < 0. ? -1. : 1.; }
   double domainLength(int a) const {
     return a == 0 ? domainLengthX_ : a == 1 ? domainLengthY_ : domainLengthZ_;
   }
@@ -421,7 +315,6 @@ private:
   // ===== Species identity =====
   int speciesNumber_ = 0;
   double chargeOverMass_ = 0.0; // qom
-  bool isTestParticle_ = false;
   bool trackParticleID_ = false;
 
   // ===== Borrowed references (NOT owned, NOT freed) =====
@@ -430,44 +323,9 @@ private:
   const Grid* grid_ = nullptr;
   MPI_Comm mpiComm_ = MPI_COMM_NULL;
 
-  /** Seed of the initial-loading generator of the local cell (i, j, k), ghosts
-   *  included: distinct for every species and global cell, so the loaded
-   *  particles depend neither on the domain decomposition nor on the number
-   *  of OpenMP threads. */
-  uint64_t loadingSeed(int i, int j, int k) const;
-
-  /** Stops all ranks if a drift reaches c. Pass the largest invalid squared
-   *  drift speed on this rank (zero if none) and its position, or the squared
-   *  uniform drift speed with no position. */
-  void requireSubluminalDrift(double maxDriftSq,
-                              const double* pos = nullptr) const;
-  /** requireSubluminalDrift for the uniform drift (u0, v0, w0). */
-  void requireSubluminalDrift() const {
-    requireSubluminalDrift(driftVelocityX_ * driftVelocityX_ +
-                           driftVelocityY_ * driftVelocityY_ +
-                           driftVelocityZ_ * driftVelocityZ_);
-  }
-
-  // ===== Species parameters (extracted from Collective in constructor) =====
-  int numParticlesPerCell_ = 0;   // npcel
-  int numPclPerCellX_ = 0;        // npcelx
-  int numPclPerCellY_ = 0;        // npcely
-  int numPclPerCellZ_ = 0;        // npcelz
-  double thermalVelocityX_ = 0.0; // uth
-  double thermalVelocityY_ = 0.0; // vth
-  double thermalVelocityZ_ = 0.0; // wth
-  double driftVelocityX_ = 0.0;   // u0
-  double driftVelocityY_ = 0.0;   // v0
-  double driftVelocityZ_ = 0.0;   // w0
-
-  // ===== Test particle parameters =====
-  double pitchAngle_ = 0.0;
-  double energy_ = 0.0;
+  iPic3D::loading::Source source_{};
 
   // ===== Grid / domain geometry =====
-  double gridSpacingX_ = 0.0;    // dx
-  double gridSpacingY_ = 0.0;    // dy
-  double gridSpacingZ_ = 0.0;    // dz
   double invGridSpacingX_ = 0.0; // 1/dx
   double invGridSpacingY_ = 0.0; // 1/dy
   double invGridSpacingZ_ = 0.0; // 1/dz
@@ -480,27 +338,14 @@ private:
   double subdomainYend_ = 0.0;
   double subdomainZstart_ = 0.0;
   double subdomainZend_ = 0.0;
-  double inverseVolume_ = 0.0; // invVOL
-  int numCellsX_ = 0;          // nxc
-  int numCellsY_ = 0;          // nyc
-  int numCellsZ_ = 0;          // nzc
-  int numNodesX_ = 0;          // nxn
-  int numNodesY_ = 0;          // nyn
-  int numNodesZ_ = 0;          // nzn
+  int numCellsX_ = 0; // nxc
+  int numCellsY_ = 0; // nyc
+  int numCellsZ_ = 0; // nzc
 
   // ===== Physics / mover parameters (read by moverParameter via friend) =====
-  double timeStep_ = 0.0;       // dt
-  double speedOfLight_ = 0.0;   // c
-  int numMoverIterations_ = 0;  // NiterMover
-  double reconThickness_ = 0.0; // delta
-
-  // ===== Injection / open BC parameters =====
-  double injectionDensity_ = 0.0; // Ninj
-
-  // ===== Sorting arrays =====
-  array3_int* numParticlesInBucket_ = nullptr;
-  array3_int* numParticlesInBucketNow_ = nullptr;
-  array3_int* bucketOffset_ = nullptr;
+  double timeStep_ = 0.0;      // dt
+  double speedOfLight_ = 0.0;  // c
+  int numMoverIterations_ = 0; // NiterMover
 
   // ===== Unique particle-ID generator =====
   ParticleIDGeneratorState particleIDGenerator_;

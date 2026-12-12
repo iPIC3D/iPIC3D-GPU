@@ -119,9 +119,6 @@ public:
   void interpC2N(arr3_double vecFieldN, const_arr3_double vecFieldC) const;
   /** interpolate on central points from nodes */
   void interpN2C(arr3_double vecFieldC, const_arr3_double vecFieldN) const;
-  /** interpolate on central points from nodes */
-  void interpN2C(arr4_double vecFieldC, int ns,
-                 const_arr4_double vecFieldN) const;
 
 private:
   void init_derived_parameters();

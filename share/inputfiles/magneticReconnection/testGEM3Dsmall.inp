@@ -95,6 +95,7 @@ u0 = 0.0     0.0      0.0  0.0          # x drift speeds [required]
 v0 = 0.0     0.0      0.0  0.0          # y drift speeds [required]
 w0 = 0.0065  -0.0325  0.0  0.0          # z drift speeds [required]
 
+# ParticleInitialization = device      # device (default) or host for legacy draws
 TrackParticleID = 1  1  1  1            # Per-species ID mask [default: all 0]
 
 SortingCycle = 1                        # GPU cell-sort interval; 0 disables [default: 0]

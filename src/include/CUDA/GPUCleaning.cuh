@@ -39,36 +39,10 @@
 #include <type_traits>
 #include <vector>
 
-/** Division by d >= 1 fixed at launch, for 0 <= n < 2^31: n / d =
- *  (umulhi(n, mul) + n) >> shift, the round-up reciprocal 2^(32+shift) / d
- *  with its 33rd bit implicit (Granlund-Montgomery).  Unlike FastDiv
- *  (GPUPointLaunch.cuh), d = 1 needs no select (mul 1, shift 0), and the
- *  sum is one IMAD.HI. */
-struct RowDiv {
-  int d;
-  unsigned mul, shift;
-  RowDiv(int divisor = 1) : d(divisor) {
-    unsigned l = 0; // ceil(log2(d))
-    while ((1u << l) < static_cast<unsigned>(d))
-      l++;
-    mul = static_cast<unsigned>((std::uint64_t(1) << (32 + l)) / d + 1);
-    shift = l;
-  }
-  __host__ __device__ __forceinline__ int div(int n) const {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const unsigned hi = __umulhi(static_cast<unsigned>(n), mul);
-#else
-    const unsigned hi = static_cast<unsigned>(
-        (std::uint64_t(static_cast<unsigned>(n)) * mul) >> 32);
-#endif
-    return static_cast<int>((hi + static_cast<unsigned>(n)) >> shift);
-  }
-};
-
 /** The 27-point operator of a cleaning solve on its packed rows. */
 struct Lap27Op {
   int ni, nj, nk;
-  RowDiv divNk, divNj;       // packed row -> (i, j, k) (lap27RowOf)
+  FastDiv divNk, divNj;      // packed row -> (i, j, k) (lap27RowOf)
   cudaSolverType w[2][2][2]; // weight of the offset (a, b, c) by a, b, c != 0
   cudaSolverType invh2[3];   // 1 / h² per axis
   cudaSolverType diag;       // value of the identity rows (of -L)
@@ -297,8 +271,8 @@ __device__ __forceinline__ T lap27(const V& v, const Lap27Op& op) {
 /** The packed row p: r = p / nk (its (i, j) line) and x = (i, j, k), with
  *  no division along a flat axis of FLAT (its single row 0). */
 template <int FLAT>
-__device__ __forceinline__ void lap27RowOf(int p, const RowDiv& nk,
-                                           const RowDiv& nj, int& r, int x[3]) {
+__device__ __forceinline__ void
+lap27RowOf(int p, const FastDiv& nk, const FastDiv& nj, int& r, int x[3]) {
   if constexpr (lap27Flat(FLAT, 2))
     r = p;
   else if constexpr (lap27Flat(FLAT, 0) && lap27Flat(FLAT, 1))

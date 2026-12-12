@@ -21,6 +21,12 @@ inline double roundedCapacity(double requested) {
   return std::ceil(requested / quantum) * quantum;
 }
 
+// Test species stay on the host. Generate at most one batch on the device.
+inline constexpr int testBatchCount(int count) {
+  constexpr int limit = 1 << 20;
+  return count < limit ? count : limit;
+}
+
 // Initial exchange and planet-record capacities, as fractions of local particles.
 inline constexpr double AUX_BUFFER_FRACTION = 0.1;
 inline constexpr double PLANET_BUFFER_FRACTION = 0.05;

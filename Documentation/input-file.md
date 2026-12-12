@@ -67,6 +67,8 @@ A 2D run uses one periodic cell along the flat axis, such as `nyc = 1`, `PERIODI
 | `pitch_angle`, `energy` | `nsTestPart` | Test-particle loading |
 | `NeutralSurfaceDensity`, `ExosphericScaleHeight`, `PhotoionizationFrequency`, `MacroParticleWeightRatio` | `ns_planetary` | [Exosphere](particles.md#exosphere-ionisation) parameters |
 
+`ParticleInitialization` selects the [fresh particle loader](particles.md#loading). It accepts `device` (default, Philox) or `host` (legacy MT19937-64). It applies to newly generated physical and test species. It leaves runtime sources and physical checkpoint data unchanged.
+
 `TrackParticleID` turns on [particle IDs](particles.md#particle-ids), off by default. It takes one flag for all species, or flags in species order (`ns + nsTestPart`): missing species stay off and extra values are ignored.
 
 The run stops at startup, naming the key, for:
@@ -78,11 +80,7 @@ The run stops at startup, naming the key, for:
 - a negative `npcel*`, `rhoINIT` or `rhoINJECT`;
 - a species with `rhoINIT` or `rhoINJECT` above 0 but `npcelx * npcely * npcelz = 0`. A species with neither density may load none, as planetary species do.
 
-A `qom` of 0 is allowed with a warning, but the charge sign qom/|qom| and the mass q/qom divide by it:
-
-- its particles, or the charge held fixed for it on a planet or on the open faces of a `TaylorGreen` restart, make the field solve non-finite at the first cycle, which stops the run;
-- with neither, its bulk-flow energy in `ConservedQuantities.txt` is `nan`;
-- a test-particle species with `qom` 0 gets a `nan` charge, which only the serial-HDF5 checkpoints hold.
+A nonempty fresh species and a species injected through open faces require nonzero `qom`. The loader uses its sign for charge. An empty or restored physical species with zero `qom` still triggers a warning because charge and mass diagnostics can become nonfinite. Test particles with a positive count require nonnegative `energy`. The parser also rejects counts exceeding the local index or allocation limits.
 
 ## Fields and boundaries
 

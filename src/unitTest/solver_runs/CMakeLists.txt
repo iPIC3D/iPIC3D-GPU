@@ -23,21 +23,23 @@ add_dependencies(solverRunsTest iPIC3D)
 
 enable_testing()
 
-# Exercise the real input parser and workspace sizing without a GPU.
-add_executable(solverConfigTest solverConfigTest.cpp)
+# Both host checks use the same deck and a single MPI initialization.
+add_executable(solverConfigTest solverConfigTest.cpp particleLoadingTest.cpp)
 target_link_libraries(solverConfigTest PRIVATE iPIC3Dlib MPI::MPI_CXX)
 add_unit_test(solver_config TARGET solverConfigTest TIMEOUT 30 RANKS 1
               ARGS ${CMAKE_CURRENT_SOURCE_DIR}/../../../share/inputfiles/magneticReconnection/testGEM3Dsmall.inp)
 
-# The test itself only starts the runs and reads their files: each run goes
-# through launch.sh, a job step inside a Slurm allocation
+# Keep dependent runs (e.g. creating and reading a checkpoint) together.
+# The driver starts each MPI job through launch.sh, including on Slurm.
 unit_test_environment(launch_environment)
-add_test(NAME solver_runs
-         COMMAND solverRunsTest $<TARGET_FILE:iPIC3D>
-                 ${CMAKE_CURRENT_SOURCE_DIR}/../launch.sh
-                 ${CMAKE_CURRENT_SOURCE_DIR}/../../../share/inputfiles
-                 $<BOOL:${USE_HDF5}> $<BOOL:${USE_PHDF5}> $<BOOL:${USE_ADIOS2}>)
-set_tests_properties(solver_runs PROPERTIES TIMEOUT 900
-                                            PROCESSORS 4
-                                            RESOURCE_LOCK ipic3d_gpu
-                                            ENVIRONMENT "${launch_environment}")
+foreach(group IN ITEMS reconnection sheath outflow cases_2d output)
+  add_test(NAME solver_runs_${group}
+           COMMAND solverRunsTest $<TARGET_FILE:iPIC3D>
+                   ${CMAKE_CURRENT_SOURCE_DIR}/../launch.sh
+                   ${CMAKE_CURRENT_SOURCE_DIR}/../../../share/inputfiles
+                   $<BOOL:${USE_HDF5}> $<BOOL:${USE_PHDF5}> $<BOOL:${USE_ADIOS2}>
+                   ${group})
+  set_tests_properties(solver_runs_${group} PROPERTIES
+                       TIMEOUT 120 PROCESSORS 4 RESOURCE_LOCK ipic3d_gpu
+                       ENVIRONMENT "${launch_environment}")
+endforeach()

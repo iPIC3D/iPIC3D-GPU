@@ -33,14 +33,14 @@
  *                       gives back its particles
  */
 
+#include "particleKernelTest.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <iterator>
 #include <random>
 #include <set>
-#include <string>
-#include <utility>
 #include <vector>
 
 #include "particleControlKernel.cuh"
@@ -741,28 +741,11 @@ int testSplitMerge() {
 
 } // namespace
 
-int main(int argc, char** argv) {
-  const std::pair<const char*, int (*)()> cases[] = {
-      {"merge-conservation", testMergeConservation},
-      {"merge-host", testMergeHost},
-      {"merge-frame", testMergeFrame},
-      {"merge-nodes", testMergeNodes},
-      {"split", testSplit},
-      {"split-merge", testSplitMerge}};
-  std::string only;
-  for (int i = 1; i + 1 < argc; i++)
-    if (std::string(argv[i]) == "--case")
-      only = argv[i + 1];
-  int bad = 0, ran = 0;
-  for (const auto& c : cases)
-    if (only.empty() || only == c.first) {
-      bad += c.second();
-      ran++;
-    }
-  if (ran == 0) {
-    std::printf("unknown case %s\n", only.c_str());
-    return 2;
-  }
-  std::printf("%s\n", bad == 0 ? "PASSED" : "FAILED");
-  return bad == 0 ? 0 : 1;
+void testParticleControl(ParticleTests& tests) {
+  tests.run("merge-conservation", testMergeConservation);
+  tests.run("merge-host", testMergeHost);
+  tests.run("merge-frame", testMergeFrame);
+  tests.run("merge-nodes", testMergeNodes);
+  tests.run("split", testSplit);
+  tests.run("split-merge", testSplitMerge);
 }

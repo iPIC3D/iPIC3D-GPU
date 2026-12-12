@@ -93,6 +93,7 @@ private:
   /** Reads the on/off option key into value, which holds its default: 0 or
    *  1 (read<bool> takes any other word for true). */
   void readSwitch(const ConfigFile& config, const char* key, bool& value) const;
+  std::array<int, 3> largestRankCells() const;
   /** Reads and checks the data-analysis options (after ns, qom, the cells
    *  and XLEN, YLEN, ZLEN). */
   void readDataAnalysisInput(const ConfigFile& config);
@@ -245,7 +246,21 @@ public:
   int getNcycles() const { return (ncycles); }
   int getNs() const { return (ns); }
   int getNsTestPart() const { return (nstestpart); }
-  int getNpcel(int nspecies) const { return (npcel[nspecies]); }
+  bool loadParticlesOnDevice() const { return deviceLoading_; }
+  bool loadPhysicalParticlesOnDevice() const {
+    return deviceLoading_ && !RESTART1;
+  }
+  const char* particleInitialization() const {
+    return deviceLoading_ ? deviceLoader : hostLoader;
+  }
+  const char* particleSampler() const {
+    return deviceLoading_ ? "Philox-slot-v1" : "MT19937-cell-v1";
+  }
+  int maxInitialParticles(int species) const;
+  int getNpcel(int s) const {
+    // The parser checks the product. A zero z extent can mask a large x*y.
+    return npcelz[s] ? npcelx[s] * npcely[s] * npcelz[s] : 0;
+  }
   int getNpcelx(int nspecies) const { return (npcelx[nspecies]); }
   int getNpcely(int nspecies) const { return (npcely[nspecies]); }
   int getNpcelz(int nspecies) const { return (npcelz[nspecies]); }
@@ -494,8 +509,6 @@ private:
   string ParaviewScriptPath;
   /*! light speed */
   double c;
-  /*! 4 pi */
-  double fourpi;
   /*! time step */
   double dt;
   //
@@ -595,10 +608,11 @@ private:
   int ns;
   /*! number of test particle species */
   int nstestpart;
+  static constexpr const char* deviceLoader = "device";
+  static constexpr const char* hostLoader = "host";
+  bool deviceLoading_ = true;
   /*! Per-species particle ID tracking mask. Includes test-particle species. */
   std::vector<unsigned char> TrackParticleID;
-  /*! number of particles per cell */
-  std::unique_ptr<int[]> npcel;
   /*! number of particles per cell - X direction */
   std::unique_ptr<int[]> npcelx;
   /*! number of particles per cell - Y direction */

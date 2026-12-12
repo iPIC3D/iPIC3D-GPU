@@ -11,8 +11,8 @@ iPIC3D-GPU is an implicit particle-in-cell code. The field solver, particle move
 | `src/ipic3d/iPIC3D.cpp` | `main` and the time loop |
 | `src/ipic3d/main/` | `c_Solver` (`iPIC3Dlib.cu`), input parsing (`Collective.cpp`), build record |
 | `src/ipic3d/fields/` | `EMfields3D` (case initialisers, GPU solver in `EMfields3DGPU.cpp`), `FieldBoundary` |
-| `src/ipic3d/cudaKernel/` | GPU kernels: mover, moments, sort, injection, planet, particle control, Krylov BLAS, stencils, halo exchange, cleaning |
-| `src/ipic3d/particles/` | `ParticleSoAHost` (host particle arrays, loaders), `ParticleCommInjection` (MPI exchange, injection), `ExosphereIonization` |
+| `src/ipic3d/cudaKernel/` | GPU kernels: particle loading, mover, moments, sort, injection, planet, particle control, Krylov BLAS, stencils, halo exchange, cleaning |
+| `src/ipic3d/particles/` | `ParticleSoAHost` (species metadata, host snapshots, compatibility loader), `ParticleCommInjection` (MPI exchange, injection), `ExosphereIonization` |
 | `src/ipic3d/dataAnalysis/` | Velocity histograms, GMM pipeline, macrocell spectra |
 | `src/ipic3d/inputoutput/` | `IOManager`, writers, `AsyncOutput` (deferred output), restart reader and slots, [`Probes`](#probes) |
 | `src/ipic3d/communication/`, `grids/` | Cartesian MPI topology and grid |
@@ -36,7 +36,13 @@ Each rank holds a box of the grid with one ghost layer per side. `RankSplit` def
 
 ## Time loop
 
-Before the loop, `Init` reads the input, builds the topology, selects the GPU, initialises fields and particles, and `CalculateMoments` deposits the first moments. Each cycle then runs:
+Before the loop, `Init` reads the input, builds the topology, selects the GPU and initialises fields. [Particle startup](device-particle-loading.md#ownership-and-startup-order) then proceeds in three steps.
+
+1. `prepareParticleLoads` restores checkpoint populations or plans fresh loads, reserves IDs and sizes communication buffers. The optional host loader also fills its arrays here.
+2. `initCUDA` allocates device storage, uploads any host populations and transfers nodal moments. `loadDeviceParticles` uses those moments for fresh device loads and completes each species stream.
+3. `Init` prepares any output due at the first cycle. `CalculateMoments` can then reuse the nodal arrays for deposition.
+
+The following steps run each cycle.
 
 | Step | Call | Work |
 |---|---|---|

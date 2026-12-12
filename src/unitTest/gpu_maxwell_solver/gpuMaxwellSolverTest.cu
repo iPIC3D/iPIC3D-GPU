@@ -1,6 +1,6 @@
 /**
  * The field solver on 8 ranks.  mpirun -n 8 ./gpuMaxwellSolverTest --case all
- * runs every case, --case <name> one of them:
+ * runs every case. Repeat --case <name> to run a subset in one MPI job.
  *
  *   image-reference (x-right open and lateral, which keeps its operator
  *     rows; conductor walls on the non-periodic y and z faces; outflow faces
@@ -98,6 +98,11 @@
  */
 
 #include <mpi.h>
+#ifdef HIPIFLY
+#include <hiprand/hiprand_kernel.h>
+#else
+#include <curand_kernel.h>
+#endif
 
 #include "Collective.h"
 #include "ConfigFile.h"
@@ -116,6 +121,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -206,11 +212,6 @@ constexpr double kModeWallMin = 0.98;
 constexpr double kModeWallMax = 1.02;
 constexpr double kModeDivMax = 1.0e-9;
 constexpr double kModeEnergyDev = 1.0e-9;
-
-struct TestSelection {
-  bool runAll = true;
-  TestCase singleCase = TestCase::ImageReference;
-};
 
 struct FieldBounds {
   size_t iBegin;
@@ -611,23 +612,33 @@ int runInterpolationRangeComplementRegression(int rank) {
   return check.failures;
 }
 
-TestSelection parseCase(int argc, char** argv) {
-  for (int i = 1; i + 1 < argc; i++) {
+std::bitset<kCases.size()> selectedCases(int argc, char** argv) {
+  std::bitset<kCases.size()> selected;
+  for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--case") != 0)
       continue;
-    const char* value = argv[i + 1];
-    if (std::strcmp(value, "all") == 0)
-      return {};
-    for (const NamedCase& c : kCases)
-      if (std::strcmp(value, c.name) == 0)
-        return {false, c.id};
-    std::string known = "all";
-    for (const NamedCase& c : kCases)
-      known += std::string(", ") + c.name;
-    throw std::runtime_error(std::string("unknown --case '") + value +
-                             "'; expected " + known);
+    if (++i == argc)
+      throw std::runtime_error("--case requires a name");
+    const std::string name = argv[i];
+    if (name == "all") {
+      selected.set();
+      continue;
+    }
+    const auto it =
+        std::find_if(kCases.begin(), kCases.end(),
+                     [&](const NamedCase& c) { return name == c.name; });
+    if (it == kCases.end()) {
+      std::string known = "all";
+      for (const NamedCase& c : kCases)
+        known += std::string(", ") + c.name;
+      throw std::runtime_error("unknown --case '" + name + "'; expected " +
+                               known);
+    }
+    selected.set(it - kCases.begin());
   }
-  return {};
+  if (selected.none())
+    selected.set();
+  return selected;
 }
 
 void reportCaseResult(const char* name, int failures) {
@@ -3194,6 +3205,183 @@ int checkPeriodicWrap(ConfigFile config) {
   return bad;
 }
 
+// Independent reference for the original scalar Philox draw order. A hot
+// distribution exercises retries with and without a cached fourth normal.
+__global__ void checkScalarRefill(ParticleSoADevice particles, int* errors) {
+  const int p = blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= particles.getNOP())
+    return;
+  curandStatePhilox4_32_10_t rng;
+  curand_init(13, p, 0, &rng);
+  double u, v, w, x, y, z;
+  do {
+    u = .75 * curand_normal_double(&rng);
+    v = .75 * curand_normal_double(&rng);
+    w = .75 * curand_normal_double(&rng);
+    x = curand_uniform_double(&rng);
+    y = curand_uniform_double(&rng);
+    z = p + curand_uniform_double(&rng);
+  } while (u * u + v * v + w * w >= 1.);
+  if (particles.u[p] != u || particles.v[p] != v || particles.w[p] != w ||
+      particles.x[p] != x || particles.y[p] != y || particles.z[p] != z)
+    atomicAdd(errors, 1);
+}
+
+int checkHotRefill() {
+  constexpr int n = DEFAULT_BLOCK_SIZE + 1;
+  injectionParameter param{};
+  param.source.lattice = {{1, 1, 1}, {}, 1, 1, n, {1, 1, 1}, {1, 1, 1}};
+  param.source.distribution.thermal = {.75, .75, .75};
+  param.source.cSq = 1.;
+  param.domainLengthX = param.domainLengthY = 1.;
+  param.domainLengthZ = n;
+  param.totalInjected = n;
+  param.faces[0] = {1, 1, 1, 1, n, n};
+  for (int i = 1; i < kFaces; ++i)
+    param.pclOffset[i] = n;
+  particleArrayCUDA particles(n, false, 1.);
+  auto errors = DeviceArray<int>::zeroed(1);
+  injectionKernel<<<2, DEFAULT_BLOCK_SIZE>>>(particles, param, 0, 13);
+  cudaErrChk(cudaGetLastError());
+  checkScalarRefill<<<2, DEFAULT_BLOCK_SIZE>>>(particles, errors.devPtr());
+  cudaErrChk(cudaGetLastError());
+  int bad;
+  errors.copyToHost(&bad);
+  return bad;
+}
+
+// All ranks must resume at the same sequence even if only one repaired IDs.
+int checkRestoredIDs(VCtopology3D& vct) {
+  const int rank = vct.getCartesian_rank();
+  const auto comm = vct.getParticleComm();
+  ParticleIDGeneratorState state;
+  state.initialize(rank, vct.getNprocs(), 0, 2);
+  cudaPclType_ID ids[]{0, PARTICLE_ID_INVALID, PARTICLE_ID_INVALID};
+  // The only valid ID is zero. The other ranks have no particles.
+  state.restoreIDs(ids, rank == 0 ? 3 : 0, comm);
+  int bad = ids[0] != 0 || state.reserveHostSequenceBlock(0) != 3;
+  if (rank == 0)
+    bad +=
+        ids[1] != state.idFromSequence(1) || ids[2] != state.idFromSequence(2);
+
+  // A checkpoint with no IDs starts at sequence zero.
+  state.initialize(rank, vct.getNprocs(), 1, 2);
+  ids[0] = PARTICLE_ID_INVALID;
+  state.restoreIDs(ids, 1, comm);
+  bad += ids[0] != state.idFromSequence(0) ||
+         state.generateHostID() != state.idFromSequence(1);
+  return bad;
+}
+
+// Use the uneven face decomposition for both initialization and refill.
+// Each cell belongs to exactly one inflow face in this fixture.
+int checkFreshLoad(ConfigFile config, VCtopology3D& vct, Grid3DCU& grid) {
+  namespace load = iPic3D::loading;
+  config.add("TrackParticleID", "1 0");
+  config.add("npcelx", "4 2");
+  config.add("npcely", "5 2");
+  config.add("npcelz", "4 2");
+  config.add("w0", .125);
+  config.add("pitch_angle", .4);
+  config.add("Case", "GEMDoubleHarris");
+  Collective col(config);
+  ParticleSoAHost species(0, &col, &vct, &grid);
+  auto plan = species.planInitialLoad(load::profile(col, 0));
+  const int count = plan.count;
+  int bad = species.getNOP() != 0 || !count;
+  species.initializeParticleIDDeviceCounter();
+  const auto ids = species.getParticleIDGenerator();
+  EMfields3D fields(&col, &grid, &vct);
+  const int n = grid.getNXN() * grid.getNYN() * grid.getNZN();
+  auto rho = fields.getRHOns(0);
+  for (int i = 0; i < grid.getNXN(); ++i)
+    for (int j = 0; j < grid.getNYN(); ++j)
+      for (int k = 0; k < grid.getNZN(); ++k)
+        rho[i][j][k] = 1. + i + .25 * j + .125 * k;
+  DeviceArray<double> density(n);
+  density.copyFromHost(rho.get_arr());
+  auto zero = DeviceArray<double>::zeroed(n);
+  const auto* z = zero.devPtr();
+  load::Nodes nodes{density.devPtr(), z, z, z, z, z, z, grid.getNYN(),
+                    grid.getNZN()};
+  particleArrayCUDA particles(count, true, 2.);
+  auto errors = DeviceArray<load::LoadError>::zeroed(1);
+  load::launchInitialLoad(plan, nodes, particles, ids, errors.devPtr(), 0);
+  load::checkInitialLoad(plan, nodes, species, errors.devPtr(), 0);
+  // A cold sheet has the same result with either sampler.
+  ParticleSoAHost reference(0, &col, &vct, &grid);
+  reference.loadOnHost(reference.planInitialLoad(plan.profile), fields);
+  const auto compare = [&](const double* device, const double* expected) {
+    const auto values = toHost(device, count, 0);
+    for (int i = 0; i < count; ++i)
+      bad += !(std::abs(values[i] - expected[i]) < 1e-12);
+  };
+  compare(particles.x, reference.getXall());
+  compare(particles.y, reference.getYall());
+  compare(particles.z, reference.getZall());
+  compare(particles.q, reference.getQall());
+  compare(particles.w, reference.getWall());
+
+  ParticleCommInjection exchange(species);
+  const auto refill = exchange.makeInjectionParameter();
+  if (refill.totalInjected != count)
+    return bad + 1;
+  injectionKernel<<<getGridSize(count, DEFAULT_BLOCK_SIZE),
+                    DEFAULT_BLOCK_SIZE>>>(particles, refill, count, 0);
+  cudaErrChk(cudaGetLastError());
+  std::vector<cudaPclType_ID> values(2 * count);
+  cudaErrChk(cudaMemcpy(values.data(), particles.id,
+                        values.size() * sizeof(values[0]),
+                        cudaMemcpyDeviceToHost));
+  std::sort(values.begin() + count, values.end());
+  const auto q = toHost(particles.q, 2 * count, 0);
+  for (int i = 0; i < count; ++i) {
+    bad +=
+        values[i] != reference.getParticleIDall()[i] ||
+        values[i + count] != ids.idFromSequence(col.maxInitialParticles(0) + i);
+    bad += q[i] != reference.getQall()[i] ||
+           q[count + i] != refill.chargePerParticle;
+  }
+
+  // With qom < 0 and Jx = rho / 8, the mean is -1/8. Only x is hot.
+  plan.profile = load::Profile::LocalThermal;
+  std::vector<double> current(n), pressure(n);
+  for (int i = 0; i < n; ++i) {
+    current[i] = .125 * rho.get_arr()[i];
+    pressure[i] = .01 * rho.get_arr()[i];
+  }
+  DeviceArray<double> jx(n), pxx(n);
+  jx.copyFromHost(current.data());
+  pxx.copyFromHost(pressure.data());
+  nodes.jx = jx.devPtr();
+  nodes.pxx = pxx.devPtr();
+  load::launchInitialLoad(plan, nodes, particles, ids, errors.devPtr(), 0);
+  load::checkInitialLoad(plan, nodes, species, errors.devPtr(), 0);
+  const auto u = toHost(particles.u, count, 0),
+             w = toHost(particles.w, count, 0);
+  double sum = 0., squares = 0.;
+  for (int i = 0; i < count; ++i) {
+    bad += !(std::abs(u[i]) < col.getC()) || w[i] != 0.;
+    sum += u[i] + .125;
+    squares += (u[i] + .125) * (u[i] + .125);
+  }
+  bad += std::abs(sum / count) > .015 || std::abs(squares / count - .01) > .003;
+
+  // A batch must reproduce the corresponding slots of the complete launch.
+  ParticleSoAHost tracer(1, &col, &vct, &grid);
+  const auto pitch = tracer.planInitialLoad(load::profile(col, 1));
+  particleArrayCUDA full(pitch.count, false, 1.);
+  const int first = pitch.count / 3;
+  particleArrayCUDA tail(pitch.count - first, false, 1.);
+  load::launchInitialLoad(pitch, nodes, full, {}, nullptr, 0);
+  load::launchInitialLoad(pitch, nodes, tail, {}, nullptr, 0, first);
+  const auto all = toHost(full.u, full.nop, 0),
+             part = toHost(tail.u, tail.nop, 0);
+  bad += full.id != nullptr ||
+         !std::equal(part.begin(), part.end(), all.begin() + first);
+  return bad;
+}
+
 // A one-cell last rank cuts the X-right band across an MPI interface.
 // Both Y bands overlap. Check ownership cell by cell, including the corners.
 int checkParticleFaces(TestInput input) {
@@ -3229,12 +3417,15 @@ int checkParticleFaces(TestInput input) {
             nz = grid.getNZC() - 2;
   std::vector<int> visits(nx * ny * nz);
   int bad = checkOutflowPush(config, vct, grid) + checkPeriodicWrap(config);
+  bad += checkHotRefill();
+  bad += checkRestoredIDs(vct);
+  bad += checkFreshLoad(config, vct, grid);
   for (int f = 0; f < kFaces; ++f) {
     const auto& r = injection.faces[f];
     for (int cell = 0; cell < r.nCells; ++cell) {
-      const int i = r.ixBeg - 1 + cell / (r.nY * r.nZ);
-      const int j = r.iyBeg - 1 + (cell / r.nZ) % r.nY;
-      const int k = r.izBeg - 1 + cell % r.nZ;
+      const int i = r.ixBeg - 1 + cell / (r.nY.d * r.nZ.d);
+      const int j = r.iyBeg - 1 + (cell / r.nZ.d) % r.nY.d;
+      const int k = r.izBeg - 1 + cell % r.nZ.d;
       if (i < 0 || i >= nx || j < 0 || j >= ny || k < 0 || k >= nz) {
         ++bad;
         continue;
@@ -3495,17 +3686,18 @@ int main(int argc, char** argv) {
 
     Parameters::init_parameters();
 
-    const TestSelection selection = parseCase(argc, argv);
+    const auto selected = selectedCases(argc, argv);
     int failures = 0;
-    for (const NamedCase& c : kCases) {
-      if (!selection.runAll && selection.singleCase != c.id)
+    for (size_t i = 0; i < kCases.size(); ++i) {
+      if (!selected[i])
         continue;
+      const NamedCase& c = kCases[i];
       const int caseFailures = runCaseInModes(c.id, rank, nprocs, input);
       failures += caseFailures;
       if (rank == 0)
         reportCaseResult(c.name, caseFailures);
     }
-    if (rank == 0 && selection.runAll && failures == 0)
+    if (rank == 0 && selected.all() && failures == 0)
       std::cout << "gpuMaxwellSolverTest all PASS\n";
     exitCode = failures == 0 ? 0 : 1;
   } catch (const std::exception& ex) {

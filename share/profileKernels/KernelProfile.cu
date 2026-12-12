@@ -306,11 +306,7 @@ void KernelProfile::buildHost(int argc, char** argv, const char* extraOption,
   npcel_ = {col_->getNpcelx(s), col_->getNpcely(s), col_->getNpcelz(s)};
 
   // the memory of the whole profile, before the particles are made
-  const std::uint64_t n = std::uint64_t(col_->getNxc()) * col_->getNyc() *
-                          col_->getNzc() * npcel_[0] * npcel_[1] * npcel_[2];
-  if (n > std::uint64_t(INT_MAX))
-    fail(std::to_string(n) + " particles: ParticleSoAHost holds at most " +
-         std::to_string(INT_MAX));
+  const std::uint64_t n = col_->maxInitialParticles(s);
   const std::size_t sortBytes = order_ == Order::CellSorted ? kSortBytes : 0;
   requireDeviceMemory(n * (kParticleBytes + sortBytes + extraBytesPerParticle),
                       "the particles of this profile");
@@ -327,7 +323,10 @@ void KernelProfile::buildHost(int argc, char** argv, const char* extraOption,
   fields_->init();
   particlesHost_ =
       std::make_unique<ParticleSoAHost>(s, col_.get(), vct_.get(), grid_.get());
-  particlesHost_->maxwellian(fields_.get());
+  // Profiles shuffle a host snapshot and check charges against it.
+  const auto plan =
+      particlesHost_->planInitialLoad(iPic3D::loading::Profile::Uniform);
+  particlesHost_->loadOnHost(plan, *fields_);
 }
 
 void KernelProfile::buildDevice() {

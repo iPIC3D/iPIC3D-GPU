@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -534,77 +535,10 @@ int c_Solver::Init(int argc, char** argv) {
     break;
   }
 
-  // ======= Allocate particlesHost[]: lightweight SoA host mirrors =======
+  // Restore checkpoints or plan fresh loads. Device generation waits for
+  // the nodal moments uploaded in initCUDA.
   phase.start(profiling::Region::InitParticles);
-  particlesHost = new ParticleSoAHost*[ns];
-  for (int i = 0; i < ns; i++) {
-    particlesHost[i] = new ParticleSoAHost(i, col, vct, grid);
-
-    if (col->getRestart_status() != 0) { // restart
-      particlesHost[i]->restartLoad();
-    }
-    // Fresh start: maxwellian methods below call prepareSoAForNOP() internally
-  }
-
-  // Initial condition for PARTICLES (skipped when restarting)
-  if (restart_status == 0) {
-    for (int i = 0; i < ns; i++) {
-      switch (col->getCaseType()) {
-#ifdef BATSRUS
-      case CaseType::Batsrus:
-        eprintf("BATSRUS not supported on ParticleSoAHost");
-        break;
-#endif
-      case CaseType::ForceFree:
-      case CaseType::NullPoints:
-      case CaseType::TaylorGreen:
-        particlesHost[i]->maxwellianFromSpeciesCurrents(EMf);
-        break;
-      case CaseType::GEMDoubleHarris:
-        particlesHost[i]->maxwellianDoubleHarris(EMf);
-        break;
-      case CaseType::HumpPert:
-        particlesHost[i]->maxwellianHumpPerturbation(EMf);
-        break;
-      case CaseType::GEMHarris:
-        if (col->getCurrentFromAmpere())
-          particlesHost[i]->maxwellianFromSpeciesCurrents(
-              EMf, col->getSpatiallyVaryingThermal());
-        else
-          particlesHost[i]->maxwellian(EMf);
-        break;
-      default:
-        particlesHost[i]->maxwellian(EMf);
-        break;
-      }
-    }
-  }
-
-  for (int i = 0; i < ns; i++)
-    particlesHost[i]->reserve_remaining_particle_IDs();
-
-  // ======= Allocate test particles, if configured =======
-  nstestpart = col->getNsTestPart();
-
-  // ======= Allocate particlesCommInj[]: MPI exchange + injection engine
-  // =======
-  particlesCommInj = new ParticleCommInjection*[ns];
-  for (int i = 0; i < ns; i++) {
-    particlesCommInj[i] = new ParticleCommInjection(*particlesHost[i]);
-    particlesCommInj[i]->reserveCommBuffer(static_cast<int>(
-        particlesHost[i]->getNOP() * ParticleArrayConfig::AUX_BUFFER_FRACTION));
-  }
-
-  if (nstestpart > 0) {
-    testpart = new ParticleSoAHost*[nstestpart];
-    for (int i = 0; i < nstestpart; i++) {
-      testpart[i] = new ParticleSoAHost(
-          i + ns, col, vct,
-          grid); // species id for test particles is increased by ns
-      testpart[i]->pitch_angle_energy(EMf);
-      testpart[i]->reserve_remaining_particle_IDs();
-    }
-  }
+  const auto loads = prepareParticleLoads();
 
   // ======= Initialize modular I/O manager =======
   phase.start(profiling::Region::InitOutput);
@@ -661,8 +595,7 @@ int c_Solver::Init(int argc, char** argv) {
 #endif
   phase.stop();
 
-  if (initCUDA() != 0)
-    return 1;
+  initCUDA(loads);
 #if IPIC3D_COMPILE_DISK_OUTPUT
   if (Parameters::get_doWriteOutput() || restart_cycle > 0 ||
       col->getCallFinalize())
@@ -843,14 +776,114 @@ static void preparePlanetTable(const std::string& path,
   replaceTextFile(path, header + "\n");
 }
 
+// A restored physical species uses its actual checkpoint count. Fresh
+// species reserve their ID ranges before any runtime device counters exist.
+// The host mirror stays empty when generation is deferred to the GPU.
+std::vector<loading::Initial> c_Solver::prepareParticleLoads() {
+  nstestpart = col->getNsTestPart();
+  particlesHost = new ParticleSoAHost* [ns] {};
+  if (nstestpart)
+    testpart = new ParticleSoAHost* [nstestpart] {};
+  std::vector<loading::Initial> loads(ns + nstestpart);
+  for (int s = 0; s < ns + nstestpart; ++s) {
+    auto* host = new ParticleSoAHost(s, col, vct, grid);
+    if (s < ns)
+      particlesHost[s] = host;
+    else
+      testpart[s - ns] = host;
+
+    if (s < ns && restart_status != 0) {
+      host->restartLoad();
+      loads[s].count = host->getNOP();
+    } else {
+      loads[s] = host->planInitialLoad(loading::profile(*col, s));
+      if (!col->loadParticlesOnDevice())
+        host->loadOnHost(loads[s], *EMf);
+    }
+  }
+
+  particlesCommInj = new ParticleCommInjection* [ns] {};
+  for (int i = 0; i < ns; i++) {
+    particlesCommInj[i] = new ParticleCommInjection(*particlesHost[i]);
+    particlesCommInj[i]->reserveCommBuffer(static_cast<int>(
+        loads[i].count * ParticleArrayConfig::AUX_BUFFER_FRACTION));
+  }
+  return loads;
+}
+
+namespace {
+
+// Test particles still live on the host. Limit the temporary device storage
+// while using the same global slots and ID sequences as a single launch.
+void loadTestParticles(const loading::Initial& load,
+                       const loading::Nodes& nodes, ParticleSoAHost& host,
+                       cudaStream_t stream) {
+  if (!load.count)
+    return;
+  host.prepareSoAForNOP(load.count);
+  const int capacity = ParticleArrayConfig::testBatchCount(load.count);
+  particleArrayCUDA batch(capacity, host.tracksParticleID(), 1.);
+  for (int first = 0; first < load.count;) {
+    const int count = std::min(capacity, load.count - first);
+    batch.setNOP(count);
+    loading::launchInitialLoad(load, nodes, batch,
+                               host.getParticleIDGenerator(), nullptr, stream,
+                               first);
+    batch.copyParticleArraysToHostAsync(host, ParticleOutputArrays::all(),
+                                        stream, first);
+    first += count;
+  }
+  cudaErrChk(cudaStreamSynchronize(stream));
+}
+
+} // namespace
+
+// gpuSolverSyncH2D has completed the nodal moment uploads. Finish every
+// species stream before cycle-zero output or the first moment deposit.
+void c_Solver::loadDeviceParticles(const std::vector<loading::Initial>& loads) {
+  profiling::Range loadingRange(profiling::Region::LoadParticles);
+  const auto nodes = [&](int s) {
+    return loading::Nodes{EMf->gpuRhons().speciesPtr(s),
+                          EMf->gpuJxs().speciesPtr(s),
+                          EMf->gpuJys().speciesPtr(s),
+                          EMf->gpuJzs().speciesPtr(s),
+                          EMf->gpuPXXsn().speciesPtr(s),
+                          EMf->gpuPYYsn().speciesPtr(s),
+                          EMf->gpuPZZsn().speciesPtr(s),
+                          grid->getNYN(),
+                          grid->getNZN()};
+  };
+  if (col->loadPhysicalParticlesOnDevice()) {
+    // Prescribed drifts were checked during planning. Only interpolated
+    // distributions need a diagnostic record from the kernel.
+    const bool spatial =
+        std::any_of(loads.begin(), loads.begin() + ns, [](const auto& load) {
+          return loading::usesCurrent(load.profile);
+        });
+    auto errors = DeviceArray<loading::LoadError>::zeroed(spatial ? ns : 0);
+    auto error = [&](int s) { return spatial ? errors.devPtr() + s : nullptr; };
+    for (int s = 0; s < ns; ++s)
+      loading::launchInitialLoad(loads[s], nodes(s), *pclsArrayHostPtr[s],
+                                 particlesHost[s]->getParticleIDGenerator(),
+                                 error(s), streams[s]);
+    // Enter MPI diagnostics in the same species order on every rank.
+    for (int s = 0; s < ns; ++s)
+      loading::checkInitialLoad(loads[s], nodes(s), *particlesHost[s], error(s),
+                                streams[s]);
+  }
+  for (int t = 0; t < nstestpart; ++t)
+    loadTestParticles(loads[ns + t], nodes(0), *testpart[t], streams[0]);
+}
+
 /**
  * @brief Allocate and initialize all GPU-side solver resources.
  *
  * This includes stream creation, particle/moment/device metadata allocation,
  * pinned host registrations, sorting buffers, and planet-boundary workspaces.
  */
-int c_Solver::initCUDA() {
+void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
   profiling::Range range(profiling::Region::InitDevice);
+  const bool freshDeviceLoad = col->loadPhysicalParticlesOnDevice();
   const bool heatFluxRequested = Parameters::get_doWriteOutput() &&
                                  !col->field_output_is_off() &&
                                  col->getOutputConfig().needsAnyHeatFlux();
@@ -909,9 +942,13 @@ int c_Solver::initCUDA() {
     fillers_.resize(ns);
 
     for (int i = 0; i < ns; i++) {
-      // particleArrayCUDA performs the initial SoA H2D copy in its constructor
-      pclsArrayHostPtr[i] = newHostPinnedObject<particleArrayCUDA>(
-          particlesHost[i], ParticleArrayConfig::HEADROOM, streams[i]);
+      if (freshDeviceLoad)
+        pclsArrayHostPtr[i] = newHostPinnedObject<particleArrayCUDA>(
+            loads[i].count, particlesHost[i]->tracksParticleID(),
+            ParticleArrayConfig::HEADROOM);
+      else
+        pclsArrayHostPtr[i] = newHostPinnedObject<particleArrayCUDA>(
+            particlesHost[i], ParticleArrayConfig::HEADROOM, streams[i]);
       pclsArrayCUDAPtr[i] = pclsArrayHostPtr[i]->copyToDevice(streams[i]);
 
       departures_[i].reserveDiscard(pclsArrayHostPtr[i]->getCapacity());
@@ -936,6 +973,7 @@ int c_Solver::initCUDA() {
   moverCounters_ = DeviceArray<MoverCounters>::zeroed(ns);
   moverBoundaries_ = MoverBoundaries::build(*col, *grid);
   moverParams.reserve(ns);
+  injectionParams.reserve(ns);
   for (int i = 0; i < ns; i++) {
     moverParams.emplace_back(moverBoundaries_, particlesHost[i],
                              pclsArrayCUDAPtr[i], departureCounts_[i].devPtr(),
@@ -984,6 +1022,10 @@ int c_Solver::initCUDA() {
   // Allocate GPU solver field arrays and perform initial H2D sync.
   EMf->gpuSolverAllocate();
   EMf->gpuSolverSyncH2D(EMf->gpuSolverStream());
+
+  if (freshDeviceLoad || (nstestpart && col->loadParticlesOnDevice()))
+    loadDeviceParticles(loads);
+
   cudaErrChk(
       cudaEventCreateWithFlags(&solverDoneEvent, cudaEventDisableTiming));
 
@@ -1155,8 +1197,6 @@ int c_Solver::initCUDA() {
 
   if (MPIdata::get_rank() == 0)
     std::cout << "CUDA Init finished" << std::endl;
-
-  return 0;
 }
 
 /**
@@ -2141,12 +2181,6 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
   // Pre-expand the SoA for stayed + injected + estimated MPI incoming, set
   // NOP, and launch the GPU injection kernels, which write the SoA tail.
 
-  // Per-species injection count (0 unless this rank owns an open-inflow face
-  // and the species has rhoINJECT > 0).
-  // Declared at function scope so Phase 3G can also use it.
-  std::vector<int> injectedBCS(ns, 0);
-  for (int i = 0; i < ns; i++)
-    injectedBCS[i] = injectionParams[i].totalInjected;
   {
     profiling::Range injection(profiling::Region::ParticleInjection);
 
@@ -2157,36 +2191,24 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
         cudaErrChk(cudaStreamSynchronize(streams[i]));
       }
 
-      // Estimate: stayed + injected + exiting-as-proxy-for-incoming.
-      const uint32_t estimatedMPI = particlesCommInj[i]->getCommNOP();
-      const uint32_t estimatedTotal =
-          (uint32_t)stayedParticle[i] + injectedBCS[i] + estimatedMPI;
+      const auto& param = injectionParams[i];
+      auto& particles = *pclsArrayHostPtr[i];
+      const uint32_t stayed = stayedParticle[i];
+      const uint32_t count = stayed + param.totalInjected;
+      if (count > INT_MAX)
+        eprintf("Particle count exceeds the supported range after refill");
 
-      // Grow the SoA and its departure flags before launching injection.
-      reserveParticleCapacity(i, estimatedTotal);
-
-      // Set host NOP to stayed + injected (injection count is known).
-      // MPI particles will be appended on top in Phase 3G.
-      pclsArrayHostPtr[i]->setNOP(stayedParticle[i] + injectedBCS[i]);
-    }
-
-    // ======= Launch GPU injection kernels (async on per-species stream)
-    // =======
-    for (int i = 0; i < ns; i++) {
-      if (injectedBCS[i] > 0) {
-        // Per-cycle seed: deterministic but different each cycle+species.
-        unsigned long long rngSeed =
-            (unsigned long long)cycle * 6364136223846793005ULL +
-            (unsigned long long)i;
-
-        // Sync host metadata to device (SoA pointers may have changed after
-        // expand).
-        pclsArrayHostPtr[i]->copyToDeviceAsync(pclsArrayCUDAPtr[i], streams[i]);
-
-        injectionKernel<<<getGridSize(injectedBCS[i], DEFAULT_BLOCK_SIZE),
-                          DEFAULT_BLOCK_SIZE, 0, streams[i]>>>(
-            pclsArrayCUDAPtr[i], injectionParams[i],
-            (uint32_t)stayedParticle[i], rngSeed);
+      // Exiting particles estimate the extra capacity needed by MPI arrivals.
+      reserveParticleCapacity(i, count + particlesCommInj[i]->getCommNOP());
+      particles.setNOP(count);
+      if (param.totalInjected) {
+        // Expansion may rotate pointers. Pass the current view directly and
+        // publish the device descriptor once, after sorting and MPI append.
+        const auto seed = cycle * 6364136223846793005ULL + i;
+        injectionKernel<<<getGridSize(param.totalInjected, DEFAULT_BLOCK_SIZE),
+                          DEFAULT_BLOCK_SIZE, 0, streams[i]>>>(particles, param,
+                                                               stayed, seed);
+        cudaErrChk(cudaGetLastError());
       }
     }
   }
@@ -2203,7 +2225,7 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
     for (int i = 0; i < ns; i++) {
       cellSorters[i].enqueueSortAsync(
           pclsArrayHostPtr[i], gridCUDA,
-          stayedParticle[i] + injectedBCS[i], // sort stayed + injected
+          pclsArrayHostPtr[i]->getNOP(), // stayed and refilled
           streams[i]);
     }
   }
@@ -2270,15 +2292,17 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
     profiling::Range append(profiling::Region::ParticleAppend, i);
 
     // Total particles = stayed + GPU-injected + MPI incoming.
-    const int sortedCount = stayedParticle[i] + injectedBCS[i];
-    auto newPclNum = sortedCount + particlesCommInj[i]->getCommNOP();
+    const int sortedCount = pclsArrayHostPtr[i]->getNOP();
+    const int incomingCount = particlesCommInj[i]->getCommNOP();
+    if (incomingCount > INT_MAX - sortedCount)
+      eprintf("Particle count exceeds the supported range after MPI append");
+    const int newPclNum = sortedCount + incomingCount;
 
     // Expand SoA arrays if needed.
     // Safe point: Phase 3F guarantees no kernels are using these buffers.
     reserveParticleCapacity(i, newPclNum);
 
     // Copy incoming AoS particles to the device staging buffer.
-    const int incomingCount = particlesCommInj[i]->getCommNOP();
     if (incomingCount > 0) {
       exchangeRecords_[i].reserveDiscard(incomingCount,
                                          ParticleArrayConfig::RESIZE_FACTOR);
@@ -3033,31 +3057,10 @@ void c_Solver::copyParticlesToHostAsync(
     const ParticleOutputArrays& arrays = host[i];
     if (!arrays.any())
       continue;
-    const uint32_t nop = pclsArrayHostPtr[i]->getNOP();
-    // Resize the host SoA vectors to receive the current particle count.
     ParticleSoAHost& to = *particlesHost[i];
-    particleArrayCUDA& from = *pclsArrayHostPtr[i];
-    to.prepareSoAForNOP(nop);
-    if (nop == 0)
-      continue;
-    auto copy = [&](auto* dst, const auto* src) {
-      cudaErrChk(cudaMemcpyAsync(dst, src, nop * sizeof(*src),
-                                 cudaMemcpyDefault, outputStream));
-    };
-    if (arrays.velocity) {
-      copy(to.getUallMut(), from.getU());
-      copy(to.getVallMut(), from.getV());
-      copy(to.getWallMut(), from.getW());
-    }
-    if (arrays.charge)
-      copy(to.getQallMut(), from.getQ());
-    if (arrays.position) {
-      copy(to.getXallMut(), from.getX());
-      copy(to.getYallMut(), from.getY());
-      copy(to.getZallMut(), from.getZ());
-    }
-    if (arrays.id && to.tracksParticleID())
-      copy(to.getIDallMut(), from.getID());
+    const auto& from = *pclsArrayHostPtr[i];
+    to.prepareSoAForNOP(from.getNOP());
+    from.copyParticleArraysToHostAsync(to, arrays, outputStream);
   }
 }
 

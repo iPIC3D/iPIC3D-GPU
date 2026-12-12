@@ -94,40 +94,31 @@ public:
     syncDeviceCounter(stream);
   }
 
-  void seedFromExistingIDs(const cudaPclType_ID* ids, int count, MPI_Comm comm,
-                           cudaStream_t stream = 0) {
-    int localHasIDs = 0;
-    cudaPclType_ID localMax = 0;
+  /** Restore the counter and replace missing checkpoint IDs in particle order.
+   *  Every rank advances by the largest number of repairs on any rank. */
+  void restoreIDs(cudaPclType_ID* ids, int count, MPI_Comm comm) {
+    // Valid IDs exclude UINT64_MAX, so max(id + 1) distinguishes an empty
+    // checkpoint from one containing just ID zero.
+    std::uint64_t local[2]{}, global[2];
     for (int i = 0; i < count; ++i) {
-      const cudaPclType_ID id = ids[i];
-      if (id != PARTICLE_ID_INVALID) {
-        localHasIDs = 1;
-        localMax = std::max(localMax, id);
-      }
+      if (ids[i] == PARTICLE_ID_INVALID)
+        ++local[1];
+      else
+        local[0] = std::max(local[0], ids[i] + 1);
     }
+    MPI_Allreduce(local, global, 2, MPI_UINT64_T, MPI_MAX, comm);
 
-    int globalHasIDs = 0;
-    MPI_Allreduce(&localHasIDs, &globalHasIDs, 1, MPI_INT, MPI_MAX, comm);
-
-    cudaPclType_ID globalMax = 0;
-    MPI_Allreduce(&localMax, &globalMax, 1, MPI_UINT64_T, MPI_MAX, comm);
-
-    counter_type nextSequence = 0;
-    if (globalHasIDs) {
-      const cudaPclType_ID rankSequence =
-          (globalMax - static_cast<cudaPclType_ID>(speciesIndex_)) /
-          static_cast<cudaPclType_ID>(speciesCount_);
-      nextSequence = static_cast<counter_type>(
-                         rankSequence / static_cast<cudaPclType_ID>(mpiSize_)) +
-                     1;
-      if (nextSequence > sequenceCapacity())
-        throw std::runtime_error(
-            "Particle ID generator exceeded uint64 ID range");
+    if (global[0]) {
+      const auto maxID = global[0] - 1;
+      const counter_type next =
+          (maxID - speciesIndex_) / speciesCount_ / mpiSize_ + 1;
+      hostNextSequence() = std::max(hostNextSequence(), next);
     }
-
-    hostNextSequence() = std::max(hostNextSequence(), nextSequence);
-    if (deviceNextSequence_ != nullptr)
-      syncDeviceCounter(stream);
+    auto sequence = reserveHostSequenceBlock(global[1]);
+    if (local[1])
+      for (int i = 0; i < count; ++i)
+        if (ids[i] == PARTICLE_ID_INVALID)
+          ids[i] = idFromSequence(sequence++);
   }
 
   counter_type reserveHostSequenceBlock(counter_type count,

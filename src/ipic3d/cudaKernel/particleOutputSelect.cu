@@ -6,6 +6,7 @@
  */
 
 #include "cudaReduction.cuh"
+#include "ipicmath.h"
 #include "particleOutputSelect.cuh"
 
 #include <cstdint>
@@ -32,13 +33,7 @@ static_assert(kSelectScanBlock % kFractionThreads == 0 &&
                   kFractionThreads % WARP_SIZE == 0,
               "whole rounds of whole warps");
 
-/** The splitmix64 finalizer: a bijection of 64-bit values that spreads
- *  every input bit over the output. */
-__device__ __forceinline__ std::uint64_t mix64(std::uint64_t z) {
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
-}
+using iPic3D::mix64;
 
 /** The key of particle i: of its ID (distinct IDs, distinct keys), else of
  *  the bits of its coordinates. */

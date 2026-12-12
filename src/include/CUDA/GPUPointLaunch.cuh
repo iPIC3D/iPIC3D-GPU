@@ -29,6 +29,7 @@
  * no warp operations, so results do not depend on the warp width.
  */
 
+#include "FastDiv.cuh"
 #include "cudaTypeDef.cuh"
 
 #include <cstdint>
@@ -99,35 +100,6 @@ inline PointLaunch pointLaunch(const PointBox& b) {
   return pointLaunch(b.i.n, b.j.n, b.k.n);
 }
 
-/** Division by a positive int d with a precomputed reciprocal: for
- *  0 <= n < 2^31, n / d = umulhi(n, mul) >> shift (d = 1: n itself). */
-struct FastDiv {
-  int d;
-  unsigned mul, shift;
-  FastDiv(int divisor = 1) : d(divisor), mul(0), shift(0) {
-    if (d > 1) {
-      int log2 = 0; // ceil(log2(d))
-      while ((1u << log2) < static_cast<unsigned>(d))
-        log2++;
-      const unsigned p = 31 + log2;
-      mul = static_cast<unsigned>(((std::uint64_t(1) << p) + d - 1) / d);
-      shift = p - 32;
-    }
-  }
-  /** n / d from the reciprocal (mul, shift) of d. */
-  __host__ __device__ static int divide(int n, int d, unsigned mul,
-                                        unsigned shift) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const unsigned hi = __umulhi(static_cast<unsigned>(n), mul);
-#else
-    const unsigned hi = static_cast<unsigned>(
-        (std::uint64_t(static_cast<unsigned>(n)) * mul) >> 32);
-#endif
-    return d > 1 ? static_cast<int>(hi >> shift) : n;
-  }
-  __host__ __device__ int div(int n) const { return divide(n, d, mul, shift); }
-};
-
 /** The points of up to three boxes, numbered one box after the other and,
  *  inside a box, k fastest, then j, then i: one 1D launch covers them all. */
 struct PointList {
@@ -156,9 +128,9 @@ struct PointList {
     const int q = p - pick(0, first[1], first[2]); // first[0] = 0
     const int dk = pick(nk[0].d, nk[1].d, nk[2].d);
     const int dj = pick(nj[0].d, nj[1].d, nj[2].d);
-    const int r = FastDiv::divide(q, dk, pick(nk[0].mul, nk[1].mul, nk[2].mul),
+    const int r = FastDiv::divide(q, pick(nk[0].mul, nk[1].mul, nk[2].mul),
                                   pick(nk[0].shift, nk[1].shift, nk[2].shift));
-    const int ti = FastDiv::divide(r, dj, pick(nj[0].mul, nj[1].mul, nj[2].mul),
+    const int ti = FastDiv::divide(r, pick(nj[0].mul, nj[1].mul, nj[2].mul),
                                    pick(nj[0].shift, nj[1].shift, nj[2].shift));
     i = span(box[0].i, box[1].i, box[2].i, ti);
     j = span(box[0].j, box[1].j, box[2].j, r - ti * dj);

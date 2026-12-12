@@ -15,6 +15,8 @@
  *        bitmaps. CPU only.
  */
 
+#include "outputHostTest.h"
+
 #include "DataAnalysisInput.h"
 #include "gmmRecords.h"
 #include "outputPrepare.h"
@@ -23,10 +25,8 @@
 #include <csignal>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <iterator>
 #include <memory>
 #include <numeric>
@@ -35,7 +35,6 @@
 #include <vector>
 
 #include <sys/resource.h>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -50,13 +49,6 @@ constexpr int kRecordCycles[] = {0, 10, 20, 30};
 constexpr std::size_t kFailedRecordBytes = kRecordHeaderBytes + 12;
 /** The components of the test fits of a GMM record. */
 constexpr int kTestComponents = 3;
-
-int failures = 0;
-
-void check(bool ok, const std::string& what) {
-  std::cout << "Test " << (ok ? "passed" : "failed") << ": " << what << "\n";
-  failures += !ok;
-}
 
 std::string read(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
@@ -479,23 +471,13 @@ void testBinIndex() {
 
 } // namespace
 
-int main() {
-  const fs::path dir = fs::temp_directory_path() /
-                       ("analysisRecordsTest_" + std::to_string(getpid()));
-  const char* parts[] = {"aside", "binary", "failed", "gmm"};
-  for (const char* part : parts)
+void testAnalysisRecords(const fs::path& dir) {
+  for (const char* part : {"aside", "binary", "failed", "gmm"})
     fs::create_directories(dir / part);
-  try {
-    testKeepAside(dir / parts[0]);
-    testRecordFile(dir / parts[1]);
-    testFailedFlush(dir / parts[2]);
-    testDescribe();
-    testGMMRecord(dir / parts[3]);
-    testBinIndex();
-  } catch (const std::exception& error) {
-    std::cerr << "analysisRecordsTest failed: " << error.what() << "\n";
-    failures++;
-  }
-  fs::remove_all(dir);
-  return failures == 0 ? 0 : 1;
+  testKeepAside(dir / "aside");
+  testRecordFile(dir / "binary");
+  testFailedFlush(dir / "failed");
+  testDescribe();
+  testGMMRecord(dir / "gmm");
+  testBinIndex();
 }

@@ -314,10 +314,17 @@ void Collective::ReadInput(const ConfigFile& config) {
     RestartReadDirName = RestartDirName;
     ns = config.read<int>("ns");
     nstestpart = config.read<int>("nsTestPart", 0);
-    requireInput(ns >= 1 && nstestpart >= 0,
-                 "ns must be at least 1 and nsTestPart at least 0, not %d "
+    requireInput(ns >= 1 && nstestpart >= 0 && nstestpart <= INT_MAX - ns,
+                 "ns must be at least 1, nsTestPart at least 0 and their sum "
+                 "must fit in an int, got %d "
                  "and %d",
                  ns, nstestpart);
+    const auto loading =
+        config.read<string>("ParticleInitialization", deviceLoader);
+    requireInput(loading == deviceLoader || loading == hostLoader,
+                 "ParticleInitialization must be device or host, got '%s'",
+                 loading.c_str());
+    deviceLoading_ = loading == deviceLoader;
     TrackParticleID = parseTrackParticleIDMask(config, ns + nstestpart);
     NpMaxNpRatio = config.read<double>("NpMaxNpRatio", 1.5);
     assert_ge(NpMaxNpRatio, 1.);
@@ -570,9 +577,11 @@ void Collective::ReadInput(const ConfigFile& config) {
 
   restart_status = 0;
   last_cycle = -1;
-  c = config.read<double>("c", 1.0);
+  c = readFiniteReal("c", 1.0);
   // the Gaussian equations divide by c
   requireInput(c > 0.0, "the speed of light c must be positive, not %g", c);
+  requireInput(c * c > 0. && std::isfinite(c * c),
+               "c squared must be finite and positive");
 
 #ifdef BATSRUS
   // set grid size and resolution based on the initial file from fluid code
@@ -601,7 +610,7 @@ void Collective::ReadInput(const ConfigFile& config) {
                  "%s and %s must be positive, not %d and %d", cellKey, rankKey,
                  cells, ranks);
     const RankSplit split{cells, ranks};
-    requireInput(split.cellsOf(ranks - 1) >= 1,
+    requireInput(1LL * (ranks - 1) * split.regularCells() < cells,
                  "%s = %d over %s = %d ranks of %d cells each leaves the last "
                  "rank no cells; choose values that leave it at least one, "
                  "for example with %s dividing %s",
@@ -727,9 +736,13 @@ void Collective::ReadInput(const ConfigFile& config) {
   readExactList("npcely", ns + nstestpart, all, npcely);
   readExactList("npcelz", ns + nstestpart, all, npcelz);
   readExactList("qom", ns + nstestpart, all, qom);
-  // a species with density loads and injects npcelx npcely npcelz particles
-  // per cell (planetary species start empty: no density, no particles); a
-  // qom of 0 is warned of (Print)
+  // The largest rank has the regular extent on each axis. Cell and
+  // particle indices in the stencils, sorter and exchange are signed ints.
+  const auto [nx, ny, nz] = largestRankCells();
+  requireInput(nx + 3LL <= INT_MAX / (ny + 3LL) / (nz + 3LL),
+               "local node count exceeds the supported index range");
+  // A zero per-cell count is allowed for species that start empty.
+  // Nonempty fresh species also need a charge sign (checked below).
   for (int is = 0; is < ns + nstestpart; is++) {
     requireInput(npcelx[is] >= 0 && npcely[is] >= 0 && npcelz[is] >= 0,
                  "npcelx, npcely and npcelz of species %d must be at least 0, "
@@ -739,6 +752,25 @@ void Collective::ReadInput(const ConfigFile& config) {
                      npcelx[is] <= INT_MAX / npcely[is] / npcelz[is],
                  "particles per cell of species %d exceed the supported count",
                  is);
+    const int ppc = getNpcel(is);
+    if (!ppc)
+      continue;
+    // Leave room for host vector alignment before converting to int.
+    requireInput(
+        ppc <= (INT_MAX - std::max(8, int(DVECWIDTH))) / nx / ny / nz &&
+            ParticleArrayConfig::roundedCapacity(
+                maxInitialParticles(is) * ParticleArrayConfig::HEADROOM) <=
+                UINT32_MAX,
+        "initial particle count of species %d exceeds the supported count per "
+        "rank",
+        is);
+    if (!RESTART1 || is >= ns)
+      requireInput(qom[is] != 0.,
+                   "particle loading needs nonzero qom for species %d", is);
+    if (is >= ns)
+      requireInput(energy[is - ns] >= 0.,
+                   "test-particle energy must be nonnegative for species %d",
+                   is);
   }
   for (int is = 0; is < ns; is++) {
     requireInput(rhoINIT[is] >= 0.0 && rhoINJECT[is] >= 0.0,
@@ -746,7 +778,7 @@ void Collective::ReadInput(const ConfigFile& config) {
                  "not %g and %g",
                  is, rhoINIT[is], rhoINJECT[is]);
     requireInput((rhoINIT[is] == 0.0 && rhoINJECT[is] == 0.0) ||
-                     (npcelx[is] > 0 && npcely[is] > 0 && npcelz[is] > 0),
+                     getNpcel(is) > 0,
                  "species %d has rhoINIT = %g and rhoINJECT = %g but "
                  "npcelx * npcely * npcelz = 0: it would load or inject no "
                  "particles",
@@ -755,7 +787,7 @@ void Collective::ReadInput(const ConfigFile& config) {
   // the exosphere sizes its particles by those per cell of species 0
   // (ExosphereIonization)
   requireInput(!enableExosphereInjection || numPlanetarySpecies == 0 ||
-                   (npcelx[0] > 0 && npcely[0] > 0 && npcelz[0] > 0),
+                   getNpcel(0) > 0,
                "AddExosphereInjection = 1 sizes the injected particles by "
                "npcelx * npcely * npcelz of species 0, which is 0: it would "
                "inject none");
@@ -791,7 +823,7 @@ void Collective::ReadInput(const ConfigFile& config) {
       const double v = vth[is] == 0. ? v0[is] : 0.;
       const double w = wth[is] == 0. ? w0[is] : 0.;
       requireInput(
-          subluminal(u * u + v * v + w * w, c * c),
+          subluminal(iPic3D::speedSquared(u, v, w), c * c),
           "open inflow cannot sample a velocity below c for species %d", is);
     }
   }
@@ -1066,9 +1098,7 @@ void Collective::readDataAnalysisInput(const ConfigFile& config) {
   // species too
   readSwitch(config, "VelocitySpectra", in.velocitySpectra);
   const char* axes[3] = {"Nx", "Ny", "Nz"};
-  const int cells[3] = {RankSplit{nxc, XLEN}.regularCells(),
-                        RankSplit{nyc, YLEN}.regularCells(),
-                        RankSplit{nzc, ZLEN}.regularCells()};
+  const auto cells = largestRankCells();
   for (int a = 0; a < 3; a++) {
     const std::string commonKey = std::string("Macrocell") + axes[a];
     const int common = config.read<int>(commonKey, 0);
@@ -1404,70 +1434,34 @@ Collective::Collective(const ConfigFile& config, const std::string& input_name,
 }
 
 void Collective::init_derived_parameters() {
-  /*! fourpi = 4 greek pi */
-  fourpi = 16.0 * atan(1.0);
   /*! dx = space step - X direction */
   dx = Lx / (double)nxc;
   /*! dy = space step - Y direction */
   dy = Ly / (double)nyc;
   /*! dz = space step - Z direction */
   dz = Lz / (double)nzc;
-  /*! npcel = number of particles per cell */
-  npcel = std::make_unique<int[]>(ns + nstestpart);
-  /*! np = number of particles of different species */
-  // np = new int[ns];
-  /*! npMax = maximum number of particles of different species */
-  // npMax = new int[ns];
 
-  /* quantities per process */
-
-  // check that procs divides grid
-  // (this restriction should be removed).
-  //
-  if (0 == MPIdata::get_rank()) {
-    fflush(stdout);
-    bool xerror = false;
-    bool yerror = false;
-    bool zerror = false;
+  if (MPIdata::get_rank() == 0) {
     if (nxc % XLEN)
-      xerror = true;
-    if (nyc % YLEN)
-      yerror = true;
-    if (nzc % ZLEN)
-      zerror = true;
-    if (xerror)
       warning_printf("XLEN=%d does not divide nxc=%d\n", XLEN, nxc);
-    if (yerror)
+    if (nyc % YLEN)
       warning_printf("YLEN=%d does not divide nyc=%d\n", YLEN, nyc);
-    if (zerror)
+    if (nzc % ZLEN)
       warning_printf("ZLEN=%d does not divide nzc=%d\n", ZLEN, nzc);
-    fflush(stdout);
-    bool error = (xerror || yerror || zerror);
-    // Comment out this check if your postprocessing code does not
-    // require the field output subarrays to be the same size.
-    // Alternatively, you could modify the output routine to pad
-    // with zeros...
-    // if(error)
-    //{
-    //  eprintf("processor dimensions must divide mesh cell dimensions");
-    //}
   }
+}
 
-  int num_cells_r = nxc * nyc * nzc;
-  // num_procs = XLEN*YLEN*ZLEN;
-  // ncells_rs = nxc_rs*nyc_rs*nzc_rs;
+std::array<int, 3> Collective::largestRankCells() const {
+  return {RankSplit{nxc, XLEN}.regularCells(),
+          RankSplit{nyc, YLEN}.regularCells(),
+          RankSplit{nzc, ZLEN}.regularCells()};
+}
 
-  for (int i = 0; i < (ns + nstestpart); i++) {
-    npcel[i] = npcelz[i] == 0 ? 0 : npcelx[i] * npcely[i] * npcelz[i];
-    // np[i] = npcel[i] * num_cells;
-    // nop_rs[i] = npcel[i] * ncells_rs;
-    // maxnop_rs[i] = NpMaxNpRatio * nop_rs[i];
-    //  INT_MAX is about 2 billion, surely enough
-    //  to index the particles in a single MPI process:
-    // assert_le(NpMaxNpRatio * npcel[i] * ncells_proper_per_proc ,
-    // double(INT_MAX)); double npMaxi = (NpMaxNpRatio * np[i]); npMax[i] =
-    // (int) npMaxi;
-  }
+// On a fresh load the next sequence after a global maximum-ID scan is
+// the number of particles on the largest rank. Rank (0,0,0) has that size.
+int Collective::maxInitialParticles(int species) const {
+  const auto [nx, ny, nz] = largestRankCells();
+  return getNpcel(species) * nx * ny * nz;
 }
 
 void Collective::printProbes(const ProbesInput& input) const {
@@ -1558,6 +1552,8 @@ void Collective::Print() {
   cout << "Results saved in  : " << SaveDirName << endl;
   cout << "Case type         : " << Case << endl;
   cout << "Simulation name   : " << SimName << endl;
+  cout << "Particle loading  : " << particleInitialization() << " ("
+       << particleSampler() << ", fresh particles only)" << endl;
   cout << "Maxwell solver    : " << solver_.name() << endl;
   if (solver_.method != MaxwellSolver::GMRES)
     cout << "WARNING: SolverType = " << solver_.name()
@@ -1609,24 +1605,15 @@ void Collective::Print() {
          << " is not below ParticleMergingThreshold = "
          << ParticleMergingThreshold
          << ": splitting and merging undo each other" << endl;
-  // a qom of 0: allowed. The charge sign qom/|qom| and the mass q/qom divide
-  // by it: the charge of the particles, the charge held fixed (the planet,
-  // the open faces of a TaylorGreen restart) and the bulk-flow energy
-  for (int is = 0; is < ns + nstestpart; is++) {
-    if (qom[is] != 0.0)
-      continue;
-    if (is < ns)
+  // Empty and restored physical species can still have qom = 0.
+  for (int is = 0; is < ns; is++) {
+    if (qom[is] == 0.0)
       cout << "WARNING: qom of species " << is
            << " is 0: its charge sign and mass (q/qom) are not defined: its "
               "particles, or a charge held fixed for it (a Dipole or Dipole2D "
               "planet, the open faces of a TaylorGreen restart), make the "
               "field solve non-finite; with neither, its bulk-flow energy in "
               "ConservedQuantities.txt is nan"
-           << endl;
-    else
-      cout << "WARNING: qom of species " << is
-           << " (a test-particle species) is 0: the charge of its particles "
-              "is not defined (nan in the serial-HDF5 checkpoints)"
            << endl;
   }
   // the particles written per species (ParticlesOutputTrackedFraction,
@@ -1990,9 +1977,8 @@ void Collective::Print() {
   cout << "Estimated Memory Per Rank" << endl;
   cout << "---------------------" << endl;
 
-  const int nxc_loc = RankSplit{nxc, XLEN}.regularCells() + 2; // ghost cells
-  const int nyc_loc = RankSplit{nyc, YLEN}.regularCells() + 2;
-  const int nzc_loc = RankSplit{nzc, ZLEN}.regularCells() + 2;
+  const auto [nxc_r, nyc_r, nzc_r] = largestRankCells();
+  const int nxc_loc = nxc_r + 2, nyc_loc = nyc_r + 2, nzc_loc = nzc_r + 2;
   const int nxn_loc = nxc_loc + 1;
   const int nyn_loc = nyc_loc + 1;
   const int nzn_loc = nzc_loc + 1;
@@ -2007,7 +1993,6 @@ void Collective::Print() {
        << " nodes" << endl;
 
   // Interior cell counts (no ghost layers) — used for particle estimates
-  const int nxc_r = nxc_loc - 2, nyc_r = nyc_loc - 2, nzc_r = nzc_loc - 2;
   const double intC = (double)nxc_r * nyc_r * nzc_r;
 
   // Particle SoA arrays (host and device): x, y, z, u, v, w, q, and the ID of
@@ -2024,9 +2009,8 @@ void Collective::Print() {
   // --- HOST ---
   // EMfields3D (its constructor): 19 node arrays (E, B, rhon, J, the 3
   // initialization temporaries, B_ext, B_tot) and 4 cell arrays (PHI, Bc);
-  // per species the 10 node moments and the cell density rhocs.
-  double hostEMf =
-      (19.0 * gridN + 4.0 * gridC + ns * (10.0 * gridN + gridC)) * 8;
+  // plus the 10 node moments per species.
+  double hostEMf = ((19.0 + 10.0 * ns) * gridN + 4.0 * gridC) * 8;
   // The HeatFlux::ComponentCount node heat-flux arrays of each species are
   // allocated only when the output writes the heat flux
   const double hostHeatFlux =
@@ -2036,36 +2020,12 @@ void Collective::Print() {
   const double hostRestart =
       RestartOutputCycle > 0 ? ns * 2.0 * (gridC + intC) * 4 : 0.0;
   double hostPcl = 0, hostComm = 0;
-  for (int i = 0; i < ns; i++) {
-    long long nop_i = (long long)npcel[i] * nxc_r * nyc_r *
-                      nzc_r; // interior cells (same as device)
-    hostPcl += nop_i * soaArrays(i) * 8;
-    hostComm += ParticleArrayConfig::AUX_BUFFER_FRACTION * nop_i *
-                64.0; // MPI exchange buffer (64 B AoS)
-  }
-  double hostTotal =
-      (hostEMf + hostHeatFlux + hostRestart + hostPcl + hostComm) / MB;
-
-  cout << "HOST:   EMfields = " << hostEMf / MB << " MB"
-       << ", particles = " << hostPcl / MB << " MB"
-       << ", comm = " << hostComm / MB << " MB";
-  if (hostHeatFlux > 0)
-    cout << ", heat flux = " << hostHeatFlux / MB << " MB";
-  if (hostRestart > 0)
-    cout << ", restart metadata = " << hostRestart / MB << " MB";
-  cout << endl;
-  cout << "        TOTAL = " << hostTotal << " MB (" << hostTotal / 1024
-       << " GB)  (+ ~250 MB runtime and libraries)" << endl;
-
-  // --- DEVICE ---
-  // Approximate initial populations from particles per interior cell.
-
-  double devFieldBuf = fieldSize * 24.0 * 8;
-  double devMoments = ns * gridN * 10.0 * 8;
   double devPcl = 0, devBuf = 0, devSort = 0, devPlanet = 0;
 
   for (int i = 0; i < ns; i++) {
-    long long nop_i = (long long)npcel[i] * nxc_r * nyc_r * nzc_r;
+    const long long nop_i = maxInitialParticles(i);
+    hostPcl += nop_i * soaArrays(i) * 8;
+    hostComm += ParticleArrayConfig::AUX_BUFFER_FRACTION * nop_i * 64.0;
     const double cap_i = ParticleArrayConfig::roundedCapacity(
         nop_i * ParticleArrayConfig::HEADROOM);
     const double aux = ParticleArrayConfig::roundedCapacity(
@@ -2084,6 +2044,46 @@ void Collective::Print() {
                        nop_i * ParticleArrayConfig::PLANET_BUFFER_FRACTION) *
                    64.0;
   }
+  // Fresh device loads allocate physical host mirrors only when output
+  // requests them. A checkpoint or full output may need them on cycle 0.
+  const bool deferred = loadPhysicalParticlesOnDevice();
+  double hostTest = 0, deviceTest = 0;
+  for (int i = ns; i < ns + nstestpart; ++i) {
+    const int count = maxInitialParticles(i);
+    hostTest += count * soaArrays(i) * 8;
+    if (deviceLoading_) {
+      const auto batch = ParticleArrayConfig::testBatchCount(count);
+      deviceTest =
+          std::max(deviceTest, ParticleArrayConfig::roundedCapacity(batch) *
+                                   soaArrays(i) * 8);
+    }
+  }
+  const double resident = (deferred ? 0. : hostPcl) + hostTest;
+  const double hostTotal =
+      (hostEMf + hostHeatFlux + hostRestart + resident + hostComm) / MB;
+
+  cout << "HOST:   EMfields = " << hostEMf / MB << " MB"
+       << ", particles = " << resident / MB << " MB"
+       << ", comm = " << hostComm / MB << " MB";
+  if (hostHeatFlux > 0)
+    cout << ", heat flux = " << hostHeatFlux / MB << " MB";
+  if (hostRestart > 0)
+    cout << ", restart metadata = " << hostRestart / MB << " MB";
+  cout << endl;
+  cout << "        TOTAL = " << hostTotal << " MB (" << hostTotal / 1024
+       << " GB)  (+ ~250 MB runtime and libraries)" << endl;
+
+  if (deviceTest)
+    cout << "        Temporary device storage for test particles = "
+         << deviceTest / MB << " MB" << endl;
+  if (deferred)
+    cout << "        Full particle output mirror on demand = " << hostPcl / MB
+         << " MB at initial counts (possibly cycle 0)" << endl;
+  // --- DEVICE ---
+  // Approximate initial populations from particles per interior cell.
+
+  double devFieldBuf = fieldSize * 24.0 * 8;
+  double devMoments = ns * gridN * 10.0 * 8;
   // GPU field solver (EMfields3D::gpuSolverAllocate): 35 node arrays (and PSI
   // with the div(B) cleaning), plus the smoothed E(n+theta) the mover samples
   // when E is smoothed, the 10 node moments of each species, 16 cell arrays,
@@ -2193,6 +2193,8 @@ void Collective::save(const std::string& header) {
   my_file << "SolverSourceGrowthLimit  = " << solver_.sourceGrowthLimit << endl;
   my_file << "SolverStopOnNonConvergence = " << solver_.stopOnNonConvergence
           << endl;
+  my_file << "ParticleInitialization   = " << particleInitialization() << endl;
+  my_file << "Particle sampler         = " << particleSampler() << endl;
   my_file << "SolverType               = " << solver_.name() << endl;
   my_file << "GMRESRestartLength       = " << solver_.maxwell.restartLength
           << endl;

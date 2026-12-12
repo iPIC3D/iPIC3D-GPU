@@ -24,8 +24,25 @@
 #include "assert.h"
 #include "cudaTypeDef.cuh" // __host__, __device__
 #include "math.h"
-#include "stdlib.h" // for rand
-#include <random>   // for std::mt19937_64
+#include <cstdint>
+
+namespace iPic3D {
+inline constexpr double FourPI = 4.0 * M_PI;
+
+// Validation and rejection must round the same way on host and device.
+// With zero thermal spread a rejected velocity can never change on retry.
+__host__ __device__ inline double speedSquared(double u, double v, double w) {
+  return fma(w, w, fma(v, v, u * u));
+}
+
+/** The splitmix64 finalizer: a bijection of 64-bit values that spreads
+ *  every input bit over the output. */
+__host__ __device__ inline std::uint64_t mix64(std::uint64_t z) {
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+} // namespace iPic3D
 
 // valid if roundup power is representable.
 inline int pow2roundup(int x) {
@@ -74,124 +91,6 @@ inline int roundup_to_multiple(int n, int m) {
   return (n + m - 1) / m * m;
 }
 
-// sample from clopen unit interval (0,1]
-inline double sample_clopen_u_double() {
-  // old way (retained for sake of bit-wise code agreement)
-  const double harvest = rand() / (double)RAND_MAX;
-  return 1.0 - .999999 * harvest;
-  // better way
-  const double max_inv = 1. / (double(RAND_MAX) + 1);
-  return (double(rand()) + 1) * max_inv;
-}
-
-// sample from open unit interval (0,1)
-static inline double sample_open_u_double() {
-  const double max_inv = 1. / (double(RAND_MAX) + 2);
-  return (double(rand()) + 1) * max_inv;
-}
-
-// sample from unit interval [0,1]
-inline double sample_u_double() {
-  // old way
-  return rand() / double(RAND_MAX);
-  // faster way
-  const double max_inv = 1. / (double(RAND_MAX));
-  return double(rand()) * max_inv;
-}
-
-inline void sample_standard_maxwellian(double& u) {
-  // we sample a single component by pretending that it
-  // is part of a two-dimensional joint distribution.
-  const double prob = sqrt(-2.0 * log(sample_clopen_u_double()));
-  const double theta = 2.0 * M_PI * sample_u_double();
-  u = prob * cos(theta);
-}
-
-inline void sample_standard_maxwellian(double& u, double& v) {
-  // the distribution of the magnitude of (u,v)
-  // can be integrated analytically
-  const double prob = sqrt(-2.0 * log(sample_clopen_u_double()));
-  const double theta = 2.0 * M_PI * sample_u_double();
-  u = prob * cos(theta);
-  v = prob * sin(theta);
-}
-
-inline void sample_standard_maxwellian(double& u, double& v, double& w) {
-  sample_standard_maxwellian(u, v);
-  sample_standard_maxwellian(w);
-}
-
-inline void sample_maxwellian(double& u, double ut) {
-  sample_standard_maxwellian(u);
-  u *= ut;
-}
-
-inline void sample_maxwellian(double& u, double& v, double& w, double ut,
-                              double vt, double wt) {
-  sample_standard_maxwellian(u, v, w);
-  u *= ut;
-  v *= vt;
-  w *= wt;
-}
-
-inline void sample_maxwellian(double& u, double& v, double& w, double ut,
-                              double vt, double wt, double u0, double v0,
-                              double w0) {
-  sample_standard_maxwellian(u, v, w);
-  u = u0 + ut * u;
-  v = v0 + vt * v;
-  w = w0 + wt * w;
-}
-
-// ====== Thread-safe overloads using std::mt19937_64 ======
-
-inline double sample_clopen_u_double(std::mt19937_64& rng) {
-  std::uniform_real_distribution<double> dist(0.0, 1.0);
-  return 1.0 - 0.999999 * dist(rng);
-}
-
-inline double sample_u_double(std::mt19937_64& rng) {
-  std::uniform_real_distribution<double> dist(0.0, 1.0);
-  return dist(rng);
-}
-
-inline void sample_standard_maxwellian(double& u, std::mt19937_64& rng) {
-  const double prob = sqrt(-2.0 * log(sample_clopen_u_double(rng)));
-  const double theta = 2.0 * M_PI * sample_u_double(rng);
-  u = prob * cos(theta);
-}
-
-inline void sample_standard_maxwellian(double& u, double& v,
-                                       std::mt19937_64& rng) {
-  const double prob = sqrt(-2.0 * log(sample_clopen_u_double(rng)));
-  const double theta = 2.0 * M_PI * sample_u_double(rng);
-  u = prob * cos(theta);
-  v = prob * sin(theta);
-}
-
-inline void sample_standard_maxwellian(double& u, double& v, double& w,
-                                       std::mt19937_64& rng) {
-  sample_standard_maxwellian(u, v, rng);
-  sample_standard_maxwellian(w, rng);
-}
-
-inline void sample_maxwellian(double& u, double& v, double& w, double ut,
-                              double vt, double wt, std::mt19937_64& rng) {
-  sample_standard_maxwellian(u, v, w, rng);
-  u *= ut;
-  v *= vt;
-  w *= wt;
-}
-
-inline void sample_maxwellian(double& u, double& v, double& w, double ut,
-                              double vt, double wt, double u0, double v0,
-                              double w0, std::mt19937_64& rng) {
-  sample_standard_maxwellian(u, v, w, rng);
-  u = u0 + ut * u;
-  v = v0 + vt * v;
-  w = w0 + wt * w;
-}
-
 // add or subtract multiples of L until x lies
 // between 0 and L.
 //
@@ -217,18 +116,6 @@ __host__ __device__ inline T modulo(T x, U L, U Linv) {
  *  first push below c (Collective::pushReach). */
 __host__ __device__ inline bool subluminal(double speedSq, double cSq) {
   return speedSq < cSq;
-}
-
-/** A Maxwellian velocity (sample_maxwellian) below c: drawn again until it
- *  is subluminal.  The drift must be below c (requireSubluminalDrift), so a
- *  draw is accepted with a nonzero probability. */
-inline void sample_subluminal_maxwellian(double& u, double& v, double& w,
-                                         double ut, double vt, double wt,
-                                         double u0, double v0, double w0,
-                                         double c, std::mt19937_64& rng) {
-  do
-    sample_maxwellian(u, v, w, ut, vt, wt, u0, v0, w0, rng);
-  while (!subluminal(u * u + v * v + w * w, c * c));
 }
 
 #endif // IPIC_MATH_H

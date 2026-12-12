@@ -28,13 +28,13 @@
  *   stopped      a push that deletes the particle stops the step
  */
 
+#include "particleKernelTest.h"
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <random>
-#include <string>
-#include <utility>
 #include <vector>
 
 #include "cudaTypeDef.cuh"
@@ -459,32 +459,15 @@ int testStopped() {
 
 } // namespace
 
-int main(int argc, char** argv) {
-  const std::pair<const char*, int (*)()> cases[] = {
-      {"invariants", testInvariants},
-      {"box", testBox},
-      {"corner", testCorner},
-      {"turned-back", testTurnedBack},
-      {"narrow", testNarrow},
-      {"wall-time", testWallTime},
-      {"no-wall", testNoWall},
-      {"relativistic", testRelativistic},
-      {"inflow-crossing", testInflowCrossing},
-      {"stopped", testStopped}};
-  std::string only;
-  for (int i = 1; i + 1 < argc; i++)
-    if (std::string(argv[i]) == "--case")
-      only = argv[i + 1];
-  int bad = 0, ran = 0;
-  for (const auto& c : cases)
-    if (only.empty() || only == c.first) {
-      bad += c.second();
-      ran++;
-    }
-  if (ran == 0) {
-    std::printf("unknown case %s\n", only.c_str());
-    return 2;
-  }
-  std::printf("%s\n", bad == 0 ? "PASSED" : "FAILED");
-  return bad == 0 ? 0 : 1;
+void testMoverWalls(ParticleTests& tests) {
+  tests.run("invariants", testInvariants);
+  tests.run("box", testBox);
+  tests.run("corner", testCorner);
+  tests.run("turned-back", testTurnedBack);
+  tests.run("narrow", testNarrow);
+  tests.run("wall-time", testWallTime);
+  tests.run("no-wall", testNoWall);
+  tests.run("relativistic", testRelativistic);
+  tests.run("inflow-crossing", testInflowCrossing);
+  tests.run("stopped", testStopped);
 }

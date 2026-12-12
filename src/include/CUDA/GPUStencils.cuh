@@ -15,6 +15,7 @@
 
 #include "FieldBoundary.h"    // ImageWalls
 #include "GPUPointLaunch.cuh" // PointBox
+#include "NodeInterpolation.h"
 #include "cudaTypeDef.cuh"
 
 // =========================================================================
@@ -239,12 +240,6 @@ template <typename T> inline DiffScale<T> diffScale(T invdx, T invdy, T invdz) {
 }
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
-/** Row-major [i][j][k] index of an array with extents (., ny, nz). */
-__host__ __device__ __forceinline__ int stencilIdx(int i, int j, int k, int ny,
-                                                   int nz) {
-  return (i * ny + j) * nz + k;
-}
-
 /** gradC2N at node (i, j, k) of the cell array C: the centres (i-1..i,
  *  j-1..j, k-1..k). */
 template <typename T>
@@ -280,13 +275,6 @@ gradN2CAt(const T* __restrict__ N, int i, int j, int k, int nyn, int nzn,
   gz = q.z * ((n001 - n000) + (n101 - n100) + (n011 - n010) + (n111 - n110));
 }
 
-/** The conductor face planes among the node planes of cell (i, j, k):
- *  on[e][s] for its low (s = 0) and high (s = 1) node plane along axis e.
- *  The default has none: the stencils below are then the plain ones (the
- *  compiler folds the constant selects). */
-struct ImagePlanes {
-  bool on[3][2] = {};
-};
 __device__ __forceinline__ ImagePlanes imagePlanes(const ImageWalls& w, int i,
                                                    int j, int k) {
   ImagePlanes p;
@@ -336,22 +324,6 @@ __device__ __forceinline__ T divN2CAt(const T* __restrict__ X,
              d(x[0] || y[1], n(Z, i, j + 1, k + 1), n(Z, i, j + 1, k)) +
              d(x[1] || y[1], n(Z, i + 1, j + 1, k + 1), n(Z, i + 1, j + 1, k)));
   return cx + cy + cz;
-}
-
-/** interpN2C, the mean of the 8 nodes, at centre (i, j, k); on the
- *  conductor planes p a charge-like scalar is read through the image, as
- *  0. */
-template <typename T>
-__device__ __forceinline__ T interpN2CAt(const T* __restrict__ N, int i, int j,
-                                         int k, int nyn, int nzn,
-                                         const ImagePlanes& p = ImagePlanes()) {
-  const auto n = [&](int a, int b, int c) {
-    return p.on[0][a] || p.on[1][b] || p.on[2][c]
-               ? T(0)
-               : N[stencilIdx(i + a, j + b, k + c, nyn, nzn)];
-  };
-  return 0.125 * (n(0, 0, 0) + n(1, 0, 0) + n(0, 1, 0) + n(0, 0, 1) +
-                  n(1, 1, 0) + n(1, 0, 1) + n(0, 1, 1) + n(1, 1, 1));
 }
 
 /** divC2N at node (i, j, k): the centres (i-1..i, j-1..j, k-1..k).  Not

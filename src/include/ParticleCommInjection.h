@@ -33,6 +33,7 @@
 #include "ipicdefs.h"
 #include "ipicfwd.h"
 #include "ipicmath.h"
+#include <random>
 
 /**
  * @brief MPI particle exchange engine with expandable AoS comm buffer.

@@ -62,8 +62,8 @@ namespace profiling {
 inline constexpr const char* kRegionNames[] = {
     // the run
     "Init", "InitInput", "InitSelectDevice", "InitFields", "InitParticles",
-    "InitOutput", "InitDevice", "InitialMoments", "SteadyState", "Cycle",
-    "Finalize", "FinalizeOutput", "FinalizeDevice",
+    "InitOutput", "InitDevice", "LoadParticles", "InitialMoments",
+    "SteadyState", "Cycle", "Finalize", "FinalizeOutput", "FinalizeDevice",
 #if defined(IPIC3D_TIME_RANKS)
     "Program", "Startup", "CycleLoop", "Finalization",
 #endif
@@ -125,6 +125,7 @@ enum class Region : std::uint8_t {
   InitParticles,    ///< initial or restart particles, exchange buffers
   InitOutput,       ///< output backends, diagnostics files, exosphere source
   InitDevice,       ///< GPU arrays, streams and events (initCUDA)
+  LoadParticles,    ///< generate fresh particles in device arrays
   InitialMoments,   ///< moments of the initial particles (CalculateMoments)
   SteadyState,      ///< the cycles after the warm-up (first) cycle
   Cycle,            ///< one cycle of the time loop, indexed by its number

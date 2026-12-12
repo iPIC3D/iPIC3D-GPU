@@ -8,9 +8,9 @@
  *
  * The conventional test checks every semantically defined array entry,
  * including faces, edges, corners, and MPI_PROC_NULL face/edge ghosts.  On
- * the CPU the eight corners outside a nonperiodic global domain are ignored:
- * NBDerivedHaloComm does not define them; they are left to the boundary
- * conditions applied afterwards.  The GPU exchange sends every ghost box
+ * the CPU the exchange alone leaves physical corners undefined. A separate
+ * check of all four host boundary functions covers the full array including
+ * corners, edges and unselected species. The GPU exchange sends every ghost box
  * straight from the neighbour across it, so there every entry is checked:
  * a ghost with no neighbour across it (or an edge or corner of a face-only
  * exchange) must keep its value.  The GPU runs every plan (centres, nodes
@@ -26,6 +26,7 @@
 
 #include <mpi.h>
 
+#include "BcFields3D.h"
 #include "CUDA/GPUFieldArray.cuh"
 #include "Collective.h"
 #include "Com3DNonblk.h"
@@ -626,6 +627,76 @@ int checkAdditive(HostFields& fields, const Scenario& scenario,
   return check.failures;
 }
 
+// Check the host ghost fill independently of the exchange. Predict each point
+// from its original coordinates, including intersections of physical faces.
+int checkHostFaces(const Scenario& scenario, const VCtopology3D& vct, int rank,
+                   int nx, int ny, int nz) {
+  const int n[] = {nx, ny, nz};
+  array4_double fields(3, nx, ny, nz);
+  double**** v = fields.fetch_arr4();
+  int failures = 0;
+  for (bool particles : {false, true}) {
+    Checker check{rank, scenario.name, particles ? "BCface_P" : "BCface",
+                  "cpu"};
+    const auto& periodic =
+        particles ? scenario.particlePeriodic : scenario.periodic;
+    // Rotate the public numeric codes across the faces, including two no-ops.
+    constexpr int rules[kFaces] = {0, 1, 2, -1, 7, 2};
+    for (int pass = 0; pass < kFaces; ++pass) {
+      int code[kFaces];
+      for (int f = 0; f < kFaces; ++f)
+        code[f] = rules[(f + pass) % kFaces];
+      for (int s = 0; s < 3; ++s)
+        for (int i = 0; i < nx; ++i)
+          for (int j = 0; j < ny; ++j)
+            for (int k = 0; k < nz; ++k)
+              v[s][i][j][k] = localContribution(s, rank, i, j, k);
+
+      const auto apply = [&](auto... field) {
+        if (particles)
+          BCface_P(nx, ny, nz, field..., code[1], code[0], code[3], code[2],
+                   code[5], code[4], &vct);
+        else
+          BCface(nx, ny, nz, field..., code[1], code[0], code[3], code[2],
+                 code[5], code[4], &vct);
+      };
+      apply(v[0]);
+      apply(1, v); // species 2 must remain untouched
+
+      for (int i = 0; i < nx; ++i)
+        for (int j = 0; j < ny; ++j)
+          for (int k = 0; k < nz; ++k) {
+            int src[] = {i, j, k};
+            double scale = 1;
+            for (int a = 0; a < 3; ++a) {
+              if (ghostHasNeighbor(src[a], n[a], vct.getCoordinates(a),
+                                   scenario.dims[a], periodic[a]))
+                continue;
+              const int rule = code[2 * a + (src[a] != 0)];
+              if (rule == 0 || rule == 2)
+                src[a] = src[a] == 0 ? 1 : n[a] - 2;
+              if (rule == 0)
+                scale = -scale;
+              if (rule == 1)
+                scale = 0;
+            }
+            for (int s = 0; s < 2; ++s) {
+              const double expected =
+                  scale * localContribution(s, rank, src[0], src[1], src[2]);
+              check.exact(v[s][i][j][k], expected, s, i, j, k);
+              if (expected == 0 &&
+                  std::signbit(v[s][i][j][k]) != std::signbit(expected))
+                check.fail("wrong sign of zero at a face intersection");
+            }
+            check.exact(v[2][i][j][k], localContribution(2, rank, i, j, k), 2,
+                        i, j, k);
+          }
+    }
+    failures += check.failures;
+  }
+  return failures;
+}
+
 int runCpu(ExchangeCase exchangeCase, const Scenario& scenario,
            const VCtopology3D& vct, EMfields3D& emFields, int rank, int nx,
            int ny, int nz) {
@@ -636,7 +707,8 @@ int runCpu(ExchangeCase exchangeCase, const Scenario& scenario,
       communicateNode_P(nx, ny, nz, fields[field].fetch_arr3(), &vct,
                         &emFields);
     }
-    return checkConventional(fields, scenario, vct, rank, "cpu", nx, ny, nz);
+    return checkConventional(fields, scenario, vct, rank, "cpu", nx, ny, nz) +
+           checkHostFaces(scenario, vct, rank, nx, ny, nz);
   }
 
   initializeAdditive(fields, rank, nx, ny, nz);

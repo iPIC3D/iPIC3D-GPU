@@ -72,8 +72,8 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `maxwell_boundaries` | 8 | Inflow layers, conductor walls, closed-box edges and ghost fills |
 | `maxwell_conductor_modes` | 8 | Energy conservation of a vacuum standing wave between walls |
 | `particle_faces` | 8 | Cold host/device parity, thermal statistics, batched pitch samples, refill IDs on uneven ranks, inflow bands, outflow and periodic exchange |
-| `halo_distributed` | 8 | CPU and GPU halo exchange, exact values |
-| `halo_self` | 1 | Halo exchange of a rank with itself |
+| `halo_distributed` | 8 | CPU and GPU halo exchange, all four host boundary functions, mixed field and particle periodicity, edges, corners and untouched species |
+| `halo_self` | 1 | Halo exchange with the same rank and preservation of periodic ghosts by the host boundary functions |
 | `halo_distributed27` | 27 | The same on 27 ranks, registered only when `MPIEXEC_MAX_NUMPROCS` is at least 27 at configure time |
 | `thread_errors` | 2 | An error on any thread ends every rank |
 | `output_host` | 1 | Deferred writes, error handling, analysis records and, when HDF5 is enabled, restart files and topology |

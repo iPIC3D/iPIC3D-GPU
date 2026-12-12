@@ -21,6 +21,7 @@
 
 #include "Grid3DCU.h"
 #include "Alloc.h"
+#include "BcFields3D.h"
 #include "Collective.h"
 #include "Com3DNonblk.h"
 #include "MPIdata.h"
@@ -633,9 +634,9 @@ void Grid3DCU::lapC2C(arr3_double lapC, const_arr3_double scFieldC) const {
 void Grid3DCU::lapC2Cpoisson(arr3_double lapC, arr3_double scFieldC,
                              EMfields3D* EMf) const {
   const VirtualTopology3D* vct = &get_vct();
-  // communicate first the scFieldC
-  communicateCenterBoxStencilBC(nxc, nyc, nzc, scFieldC, 1, 1, 1, 1, 1, 1, vct,
-                                EMf);
+  constexpr int bc = kHostGhostZero;
+  communicateCenterBoxStencilBC(nxc, nyc, nzc, scFieldC, bc, bc, bc, bc, bc, bc,
+                                vct, EMf);
   for (int i = 1; i < nxc - 1; i++)
     for (int j = 1; j < nyc - 1; j++)
       for (int k = 1; k < nzc - 1; k++)

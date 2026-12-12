@@ -31,22 +31,28 @@ developers           : Stefano Markidis, Giovanni Lapenta
 
 #include "VCtopology3D.h"
 
-/** set the boundary condition on boundaries */
+// Host ghost values for a physical face. Other codes leave the face alone.
+// These are stencil rules, distinct from the bcEMface and bcPface input codes.
+enum HostGhostCode : int {
+  kHostGhostNegate = 0, // second-order Dirichlet 0
+  kHostGhostZero = 1,   // first-order Dirichlet 0
+  kHostGhostCopy = 2    // first-order Neumann 0
+};
+
+// Each pair of codes is passed high side first. BCface uses the field
+// neighbours, BCface_P the particle neighbours. The 4D overloads fill only ns.
 void BCface(int nx, int ny, int nz, double*** vector, int bcFaceXright,
             int bcFaceXleft, int bcFaceYright, int bcFaceYleft,
             int bcFaceZright, int bcFaceZleft, const VirtualTopology3D* vct);
 
-/** set the boundary condition on boundaries */
 void BCface_P(int nx, int ny, int nz, double*** vector, int bcFaceXright,
               int bcFaceXleft, int bcFaceYright, int bcFaceYleft,
               int bcFaceZright, int bcFaceZleft, const VirtualTopology3D* vct);
 
-/** set the boundary condition on boundaries */
 void BCface(int nx, int ny, int nz, int ns, double**** vector, int bcFaceXright,
             int bcFaceXleft, int bcFaceYright, int bcFaceYleft,
             int bcFaceZright, int bcFaceZleft, const VirtualTopology3D* vct);
 
-/** set the boundary condition on boundaries Particles*/
 void BCface_P(int nx, int ny, int nz, int ns, double**** vector,
               int bcFaceXright, int bcFaceXleft, int bcFaceYright,
               int bcFaceYleft, int bcFaceZright, int bcFaceZleft,

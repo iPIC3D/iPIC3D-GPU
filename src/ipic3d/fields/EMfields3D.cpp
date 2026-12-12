@@ -22,6 +22,7 @@
 #include "EMfields3D.h"
 #include "Alloc.h"
 #include "Basic.h"
+#include "BcFields3D.h"
 #include "Collective.h"
 #include "Com3DNonblk.h"
 #include "Grid3DCU.h"
@@ -48,9 +49,6 @@ using namespace iPic3D;
 namespace {
 /** Relative round-off margin on the squared radius of the field masks. */
 constexpr double kPlanetRadiusMargin = 1e-12;
-/** The codes of the host ghost fill (BCface): a copy of the first cell
- *  (Neumann 0) or 0 (Dirichlet 0, first order). */
-constexpr int kHostGhostCopy = 2, kHostGhostZero = 1;
 
 /** Mean square thermal speed (uth^2 + vth^2 + wth^2) / 3 of species s. */
 double thermalSpeed2(const Collective* col, int s) {

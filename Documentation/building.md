@@ -71,7 +71,9 @@ cmake -DPROFILING=ON ..                             # NVTX/ROCTX ranges for Nsig
 
 ## OpenMP
 
-The field solver, the mover and the moments run on the GPU. OpenMP parallelises the host loops: particle initialisation and other host particle operations, the field initialisation, and the packing of field output. The threads per rank are set at run time, see [Running](running.md#ranks-threads-and-gpus).
+The field solver, the mover and the moments run on the GPU. OpenMP parallelises host particle operations, field initialisation, large boundary faces and field output packing. Set the [threads per rank](running.md#ranks-threads-and-gpus) at run time.
+
+The compiler decides whether to vectorise the [host boundary loops](code-redundancy-audit.md#c03-shared-host-boundary-rules) independently of `USE_OPENMP`. To inspect a Release build, repeat the `BcFields3D.cpp` command from `compile_commands.json` with `-fopt-info-vec-all` on GCC or `-Rpass=loop-vectorize -Rpass-missed=loop-vectorize` on Clang. X and Y faces have contiguous inner loops. Z faces follow row pointers and may stay scalar. Contiguous zero fills can compile to `memset`.
 
 ## Benchmark modes
 

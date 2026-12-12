@@ -28,656 +28,110 @@ developers           : Stefano Markidis, Giovanni Lapenta
 
 #include "BcFields3D.h"
 
-/** set the boundary condition on boundaries; face codes 0 (Dirichlet 0,
- * second order), 1 (Dirichlet 0, first order), 2 (Neumann 0, first order);
- * any other code (e.g. -1) leaves that ghost layer unchanged */
-void BCface(int nx, int ny, int nz, double*** vector, int bcFaceXright,
-            int bcFaceXleft, int bcFaceYright, int bcFaceYleft,
-            int bcFaceZright, int bcFaceZleft, const VirtualTopology3D* vct) {
-  // XLEFT
-  if (vct->getXleft_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceXleft) {
+#include <cstddef>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[0][i][j] = -vector[1][i][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[0][i][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[0][i][j] = vector[1][i][j];
-        }
-      break;
+namespace {
+// Fix the indexing and boundary rule at compile time so the compiler can
+// vectorize the contiguous inner loops on X and Y faces.
+template <int axis, HostGhostCode rule>
+void fillPlane(double*** field, const int n[3], int ghost, int inside) {
+  const int rows = n[slowAxis(axis)];
+  const int cols = n[fastAxis(axis)];
+  const auto fillRow = [&](int i) {
+    for (int j = 0; j < cols; ++j) {
+      const auto cell = [=](int layer) -> double& {
+        if constexpr (axis == 0)
+          return field[layer][i][j];
+        else if constexpr (axis == 1)
+          return field[i][layer][j];
+        else
+          return field[i][j][layer];
+      };
+      double& dest = cell(ghost);
+      if constexpr (rule == kHostGhostZero) {
+        dest = 0.0;
+      } else {
+        const double src = cell(inside);
+        dest = rule == kHostGhostNegate ? -src : src;
+      }
     }
+  };
+
+#ifdef _OPENMP
+  // Z faces touch one value per row. X and Y stream contiguous doubles
+  // and need more cells per thread to pay for starting a team.
+  constexpr std::size_t cellsPerThread = axis == 2 ? 1024 : 4096;
+  const std::size_t cells = static_cast<std::size_t>(rows) * cols;
+  const int threads = cells >= 2 * cellsPerThread ? omp_get_max_threads() : 1;
+  if (threads > 1 && rows >= threads && cells >= threads * cellsPerThread &&
+      !omp_in_parallel()) {
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < rows; ++i)
+      fillRow(i);
+    return;
   }
-  // XRIGHT
-  if (vct->getXright_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceXright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[nx - 1][i][j] = -vector[nx - 2][i][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[nx - 1][i][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[nx - 1][i][j] = vector[nx - 2][i][j];
-        }
-      break;
-    }
-  }
-  // YLEFT
-  if (vct->getYleft_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceYleft) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][0][j] = -vector[i][1][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][0][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][0][j] = vector[i][1][j];
-        }
-      break;
-    }
-  }
-  // YRIGHT
-  if (vct->getYright_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceYright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][ny - 1][j] = -vector[i][ny - 2][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][ny - 1][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][ny - 1][j] = vector[i][ny - 2][j];
-        }
-      break;
-    }
-  }
-  // Zleft
-  if (vct->getZleft_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceZleft) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][0] = -vector[i][j][1];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][0] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][0] = vector[i][j][1];
-        }
-      break;
-    }
-  }
-  // Zright
-  if (vct->getZright_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceZright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][nz - 1] = -vector[i][j][nz - 2];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][nz - 1] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][nz - 1] = vector[i][j][nz - 2];
-        }
-      break;
-    }
-  }
+#endif
+  for (int i = 0; i < rows; ++i)
+    fillRow(i);
 }
 
-// / particles
-/** set the boundary condition on boundaries */
-void BCface_P(int nx, int ny, int nz, double*** vector, int bcFaceXright,
-              int bcFaceXleft, int bcFaceYright, int bcFaceYleft,
-              int bcFaceZright, int bcFaceZleft, const VirtualTopology3D* vct) {
-  // XLEFT
-  if (vct->getXleft_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceXleft) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[0][i][j] = -vector[1][i][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[0][i][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[0][i][j] = vector[1][i][j];
-        }
-      break;
-    }
-  }
-  // XRIGHT
-  if (vct->getXright_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceXright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[nx - 1][i][j] = -vector[nx - 2][i][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[nx - 1][i][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[nx - 1][i][j] = vector[nx - 2][i][j];
-        }
-      break;
-    }
-  }
-  // YLEFT
-  if (vct->getYleft_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceYleft) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][0][j] = -vector[i][1][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][0][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][0][j] = vector[i][1][j];
-        }
-      break;
-    }
-  }
-  // YRIGHT
-  if (vct->getYright_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceYright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][ny - 1][j] = -vector[i][ny - 2][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][ny - 1][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[i][ny - 1][j] = vector[i][ny - 2][j];
-        }
-      break;
-    }
-  }
-  // Zleft
-  if (vct->getZleft_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceZleft) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][0] = -vector[i][j][1];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][0] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][0] = vector[i][j][1];
-        }
-      break;
-    }
-  }
-  // Zright
-  if (vct->getZright_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceZright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][nz - 1] = -vector[i][j][nz - 2];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][nz - 1] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[i][j][nz - 1] = vector[i][j][nz - 2];
-        }
-      break;
-    }
-  }
-}
-
-// SPECIES
-/** set the boundary condition on boundaries */
-void BCface(int nx, int ny, int nz, int ns, double**** vector, int bcFaceXright,
-            int bcFaceXleft, int bcFaceYright, int bcFaceYleft,
-            int bcFaceZright, int bcFaceZleft, const VirtualTopology3D* vct) {
-  // XLEFT
-  if (vct->getXleft_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceXleft) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][0][i][j] = -vector[ns][1][i][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][0][i][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][0][i][j] = vector[ns][1][i][j];
-        }
-      break;
-    }
-  }
-  // XRIGHT
-  if (vct->getXright_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceXright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][nx - 1][i][j] = -vector[ns][nx - 2][i][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][nx - 1][i][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][nx - 1][i][j] = vector[ns][nx - 2][i][j];
-        }
-      break;
-    }
-  }
-  // YLEFT
-  if (vct->getYleft_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceYleft) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][0][j] = -vector[ns][i][1][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][0][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][0][j] = vector[ns][i][1][j];
-        }
-      break;
-    }
-  }
-  // YRIGHT
-  if (vct->getYright_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceYright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][ny - 1][j] = -vector[ns][i][ny - 2][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][ny - 1][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][ny - 1][j] = vector[ns][i][ny - 2][j];
-        }
-      break;
-    }
-  }
-  // Zleft
-  if (vct->getZleft_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceZleft) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][0] = -vector[ns][i][j][1];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][0] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][0] = vector[ns][i][j][1];
-        }
-      break;
-    }
-  }
-  // Zright
-  if (vct->getZright_neighbor() == MPI_PROC_NULL) {
-    switch (bcFaceZright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][nz - 1] = -vector[ns][i][j][nz - 2];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][nz - 1] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][nz - 1] = vector[ns][i][j][nz - 2];
-        }
-      break;
-    }
-  }
-}
-
-// SPECIES
-/** set the boundary condition on boundaries Particles*/
-void BCface_P(int nx, int ny, int nz, int ns, double**** vector,
-              int bcFaceXright, int bcFaceXleft, int bcFaceYright,
-              int bcFaceYleft, int bcFaceZright, int bcFaceZleft,
+template <Face F, auto Neighbour>
+void fillFace(double*** field, const int n[3], int code,
               const VirtualTopology3D* vct) {
-  // XLEFT
-  if (vct->getXleft_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceXleft) {
+  if ((vct->*Neighbour)(F) != MPI_PROC_NULL)
+    return;
 
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][0][i][j] = -vector[ns][1][i][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][0][i][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][0][i][j] = vector[ns][1][i][j];
-        }
-      break;
-    }
+  constexpr int axis = faceAxis(F);
+  const int ghost = faceHigh(F) ? n[axis] - 1 : 0;
+  const int inside = faceHigh(F) ? n[axis] - 2 : 1;
+  switch (code) {
+  case kHostGhostNegate:
+    fillPlane<axis, kHostGhostNegate>(field, n, ghost, inside);
+    break;
+  case kHostGhostZero:
+    fillPlane<axis, kHostGhostZero>(field, n, ghost, inside);
+    break;
+  case kHostGhostCopy:
+    fillPlane<axis, kHostGhostCopy>(field, n, ghost, inside);
+    break;
   }
-  // XRIGHT
-  if (vct->getXright_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceXright) {
+}
 
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][nx - 1][i][j] = -vector[ns][nx - 2][i][j];
-        }
-      break;
+template <auto Neighbour>
+void fillFaces(int nx, int ny, int nz, double*** field, int xr, int xl, int yr,
+               int yl, int zr, int zl, const VirtualTopology3D* vct) {
+  const int n[] = {nx, ny, nz};
+  // Later faces include the edges and corners filled by earlier ones.
+  fillFace<FACE_XL, Neighbour>(field, n, xl, vct);
+  fillFace<FACE_XR, Neighbour>(field, n, xr, vct);
+  fillFace<FACE_YL, Neighbour>(field, n, yl, vct);
+  fillFace<FACE_YR, Neighbour>(field, n, yr, vct);
+  fillFace<FACE_ZL, Neighbour>(field, n, zl, vct);
+  fillFace<FACE_ZR, Neighbour>(field, n, zr, vct);
+}
+} // namespace
 
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][nx - 1][i][j] = 0.0;
-        }
-      break;
+void BCface(int nx, int ny, int nz, double*** field, int xr, int xl, int yr,
+            int yl, int zr, int zl, const VirtualTopology3D* vct) {
+  fillFaces<&VirtualTopology3D::neighbour>(nx, ny, nz, field, xr, xl, yr, yl,
+                                           zr, zl, vct);
+}
 
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < ny; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][nx - 1][i][j] = vector[ns][nx - 2][i][j];
-        }
-      break;
-    }
-  }
-  // YLEFT
-  if (vct->getYleft_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceYleft) {
+void BCface_P(int nx, int ny, int nz, double*** field, int xr, int xl, int yr,
+              int yl, int zr, int zl, const VirtualTopology3D* vct) {
+  fillFaces<&VirtualTopology3D::neighbourP>(nx, ny, nz, field, xr, xl, yr, yl,
+                                            zr, zl, vct);
+}
 
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][0][j] = -vector[ns][i][1][j];
-        }
-      break;
+void BCface(int nx, int ny, int nz, int ns, double**** field, int xr, int xl,
+            int yr, int yl, int zr, int zl, const VirtualTopology3D* vct) {
+  BCface(nx, ny, nz, field[ns], xr, xl, yr, yl, zr, zl, vct);
+}
 
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][0][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][0][j] = vector[ns][i][1][j];
-        }
-      break;
-    }
-  }
-  // YRIGHT
-  if (vct->getYright_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceYright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][ny - 1][j] = -vector[ns][i][ny - 2][j];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][ny - 1][j] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < nz; j++) {
-          vector[ns][i][ny - 1][j] = vector[ns][i][ny - 2][j];
-        }
-      break;
-    }
-  }
-  // Zleft
-  if (vct->getZleft_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceZleft) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][0] = -vector[ns][i][j][1];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][0] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][0] = vector[ns][i][j][1];
-        }
-      break;
-    }
-  }
-  // Zright
-  if (vct->getZright_neighbor_P() == MPI_PROC_NULL) {
-    switch (bcFaceZright) {
-
-    case 0: // Dirichilet = 0 Second Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][nz - 1] = -vector[ns][i][j][nz - 2];
-        }
-      break;
-
-    case 1: // Dirichilet = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][nz - 1] = 0.0;
-        }
-      break;
-
-    case 2: // Neumann = 0 First Order
-      for (int i = 0; i < nx; i++)
-        for (int j = 0; j < ny; j++) {
-          vector[ns][i][j][nz - 1] = vector[ns][i][j][nz - 2];
-        }
-      break;
-    }
-  }
+void BCface_P(int nx, int ny, int nz, int ns, double**** field, int xr, int xl,
+              int yr, int yl, int zr, int zl, const VirtualTopology3D* vct) {
+  BCface_P(nx, ny, nz, field[ns], xr, xl, yr, yl, zr, zl, vct);
 }

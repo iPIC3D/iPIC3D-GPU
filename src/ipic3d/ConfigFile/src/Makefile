@@ -7,8 +7,8 @@ CFLAGS = -qsuppress=1501-245
 
 all: configfile
 
-configfile: 
-	$(CC) $(CFLAGS) -c ConfigFile.cpp
+configfile:
+	$(CC) -I../../../include $(CFLAGS) -c ConfigFile.cpp
 tidy:
 	@ rm -f *.o
 

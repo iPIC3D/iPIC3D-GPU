@@ -33,6 +33,7 @@
 #include "OutputTagConfig.h" // FieldOutputArrays
 #include "Parameters.h"
 #include "Profiler.h"
+#include "SolverConfig.h"
 #include "VCtopology3D.h"
 #include "errors.h"
 #include <mpi.h>
@@ -202,40 +203,29 @@ void EMfields3D::gpuSolverAllocate() {
   if (get_col().hasPlanet())
     d_planetNodes_ = DeviceArray<int>::fromHost(planetNodes());
 
-  // ---- BLAS reduction scratch ----
-  // k + 2 <= KRYLOV_M_MAX + 1 values for gpuBatchedDotNorm in an Arnoldi
-  // step, 1 + the fields of cleaningAtRoundOff, 1 for gpuDot_async /
-  // gpuNorm2_async.
-  cudaErrChk(
-      cudaMalloc(&d_blasScratch, (KRYLOV_M_MAX + 2) * sizeof(cudaSolverType)));
-
-  // ---- Pinned host buffers for GMRES reductions ----
-  constexpr size_t mp1 = KRYLOV_M_MAX + 1, word = sizeof(cudaSolverType);
-  cudaErrChk(
-      cudaHostAlloc(&h_gmresReduceLocal, mp1 * word, cudaHostAllocDefault));
-  cudaErrChk(
-      cudaHostAlloc(&h_gmresReduceGlobal, mp1 * word, cudaHostAllocDefault));
-  cudaErrChk(cudaHostAlloc(&h_gmresH, mp1 * KRYLOV_M_MAX * word,
+  // The longest basis in elements can differ from the largest restart
+  // length: Maxwell has three components and each cleaning has one.
+  krylov_ =
+      solver_.workspace(nMaxwellKrylov, PoissonCorrection ? divEKrylovSize_ : 0,
+                        divBCorrection ? divBKrylovSize_ : 0, ns);
+  const size_t m = krylov_.maxLength, mp1 = m + 1;
+  constexpr size_t word = sizeof(cudaSolverType);
+  cudaErrChk(cudaMalloc(&d_blasScratch, krylov_.reductionSlots * word));
+  cudaErrChk(cudaHostAlloc(&h_gmresReduceLocal, krylov_.reductionSlots * word,
                            cudaHostAllocDefault));
-  cudaErrChk(cudaHostAlloc(&h_gmresG, mp1 * word, cudaHostAllocDefault));
-  cudaErrChk(
-      cudaHostAlloc(&h_gmresCS, KRYLOV_M_MAX * word, cudaHostAllocDefault));
-  cudaErrChk(
-      cudaHostAlloc(&h_gmresSN, KRYLOV_M_MAX * word, cudaHostAllocDefault));
-  cudaErrChk(cudaHostAlloc(&h_gmresY, mp1 * word, cudaHostAllocDefault));
+  if (m > 0) {
+    cudaErrChk(
+        cudaHostAlloc(&h_gmresReduceGlobal, mp1 * word, cudaHostAllocDefault));
+    cudaErrChk(cudaHostAlloc(&h_gmresH, mp1 * m * word, cudaHostAllocDefault));
+    cudaErrChk(cudaHostAlloc(&h_gmresG, mp1 * word, cudaHostAllocDefault));
+    cudaErrChk(cudaHostAlloc(&h_gmresCS, m * word, cudaHostAllocDefault));
+    cudaErrChk(cudaHostAlloc(&h_gmresSN, m * word, cudaHostAllocDefault));
+    cudaErrChk(cudaHostAlloc(&h_gmresY, mp1 * word, cudaHostAllocDefault));
 
-  // ---- Persistent GMRES workspace ----
-  // the longest Krylov vectors: the Maxwell ones (3 x interior nodes)
-  const int nGMRESKrylov = maxwellKrylovSize_;
-  cudaErrChk(cudaMalloc(&d_gmresV, (size_t)GMRES_MP1 * nGMRESKrylov *
-                                       sizeof(cudaSolverType)));
-  cudaErrChk(
-      cudaMalloc(&d_gmresW, (size_t)nGMRESKrylov * sizeof(cudaSolverType)));
-  gmresVAlloc = static_cast<size_t>(GMRES_MP1) * nGMRESKrylov;
-
-  // ---- FGMRES workspace (allocated on first FGMRES use, then reused) ----
-  d_fgmresZ = nullptr;
-  fgmresZAlloc = 0;
+    // V and w are persistent. Z is allocated on first FGMRES use.
+    cudaErrChk(cudaMalloc(&d_gmresV, krylov_.v * word));
+    cudaErrChk(cudaMalloc(&d_gmresW, krylov_.w * word));
+  }
 
   // ---- Chebyshev solver workspace (4 Maxwell vectors, lazy alloc) ----
   d_chebY = nullptr;
@@ -262,7 +252,7 @@ void EMfields3D::gpuSolverAllocate() {
     int cellStart[3], cellEnd[3];
     bs.operatorCells(cellStart, cellEnd);
     imageBoxes_ =
-        maxwellImageBoxes(nCell, cellStart, cellEnd, flat, haloOverlap_);
+        maxwellImageBoxes(nCell, cellStart, cellEnd, flat, solver_.haloOverlap);
 
     // The cleaning solves (GPUCleaning.cuh), when on.  Null spaces: the
     // constants for div(E) with every axis periodic and for div(B) when every
@@ -283,7 +273,7 @@ void EMfields3D::gpuSolverAllocate() {
         const int cellRows[3] = {nxc - 2, nyc - 2, nzc - 2};
         CleaningSolve& s = divE_;
         s.op = lap27Op(cellRows, invh2, flat, none, none, false);
-        s.rows = lap27Rows(nCell, flat, haloOverlap_);
+        s.rows = lap27Rows(nCell, flat, solver_.haloOverlap);
         s.null = cleaningNullSpace(s.op, false, N, offset, periodic, notShared,
                                    bs.conductorAxis,
                                    periodic[0] && periodic[1] && periodic[2]);
@@ -314,7 +304,7 @@ void EMfields3D::gpuSolverAllocate() {
         }
         CleaningSolve& s = divB_;
         s.op = lap27Op(nodeRows, invh2, flat, faceRow, conductor, true);
-        s.rows = lap27Rows(nB, flat, haloOverlap_);
+        s.rows = lap27Rows(nB, flat, solver_.haloOverlap);
         s.null = cleaningNullSpace(s.op, true, N, offset, periodic, sharedRight,
                                    none, meanNull);
         s.cheb = cleaningChebBounds(s.op, "div(B)");
@@ -465,7 +455,7 @@ void EMfields3D::gpuSolverFree() {
     cudaFree(d_gmresW);
     d_gmresW = nullptr;
   }
-  gmresVAlloc = 0;
+  krylov_ = {};
 
   if (d_cleanLines_) {
     cudaFree(d_cleanLines_);
@@ -502,7 +492,6 @@ void EMfields3D::gpuSolverFree() {
     cudaFree(d_fgmresZ);
     d_fgmresZ = nullptr;
   }
-  fgmresZAlloc = 0;
 
   // Free Block-Jacobi scratch
   if (d_bjScratch1) {
@@ -574,14 +563,14 @@ void EMfields3D::gpuAllocateHaloBuffers() {
   haloBufsAllocated_ = true;
 
   try {
-    // the longest exchange of all plans, for HALO_MAX_BATCH fields; none
+    // the longest exchange of all plans, for iPic3D::kHaloMaxBatch fields; none
     // without a remote neighbour
     size_t points = 0;
     for (const auto& topology : haloPlans_)
       for (const auto& geometry : topology)
         for (const HaloPlan& plan : geometry)
           points = std::max(points, (size_t)plan.bufferPoints);
-    points *= HALO_MAX_BATCH;
+    points *= iPic3D::kHaloMaxBatch;
     if (points > INT_MAX) {
       cerr << "ERROR: GPU halo messages exceed INT_MAX elements" << endl;
       MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
@@ -592,12 +581,12 @@ void EMfields3D::gpuAllocateHaloBuffers() {
       cudaErrChk(cudaMalloc(&d_haloRecv_[0], 2 * bytes));
       d_haloRecv_[1] = d_haloRecv_[0] + points;
     }
-    cudaErrChk(
-        cudaMalloc(&d_ptrArray_, HALO_MAX_BATCH * sizeof(cudaSolverType*)));
+    cudaErrChk(cudaMalloc(&d_ptrArray_,
+                          iPic3D::kHaloMaxBatch * sizeof(cudaSolverType*)));
 
     // Split exchange resources (HaloOverlap) belong to the halo subsystem, so
     // tests and communication-only users do not need the full field solver.
-    if (haloOverlap_) {
+    if (solver_.haloOverlap) {
       haloStream_ = createPriorityStream(StreamPriority::Halo);
       cudaErrChk(
           cudaEventCreateWithFlags(&haloInputReady_, cudaEventDisableTiming));
@@ -1469,7 +1458,7 @@ static void gmresCheckFinite(double err, const char* label, int restart) {
 void EMfields3D::checkMaxwellSource(double normB, int cycle) {
   if (normB < 0.0) // not computed (Chebyshev iteration)
     return;
-  const double limit = get_col().getSolverSourceGrowthLimit();
+  const double limit = solver_.sourceGrowthLimit;
   const double previous = previousMaxwellSourceNorm_;
   previousMaxwellSourceNorm_ = normB;
   const bool finite = std::isfinite(normB);
@@ -1489,7 +1478,7 @@ void EMfields3D::checkMaxwellSource(double normB, int cycle) {
 
 void EMfields3D::checkSolverConverged(bool converged, const char* solve,
                                       int cycle) {
-  if (converged || !get_col().getSolverStopOnNonConvergence())
+  if (converged || !solver_.stopOnNonConvergence)
     return;
   std::ostringstream reason;
   reason << "the " << solve << " solve did not converge at cycle " << cycle
@@ -1718,32 +1707,16 @@ gpuGMRES_impl(EMfields3D* field,
 // =========================================================================
 
 void EMfields3D::gpuEnsureFGMRESWorkspace(int m, int n) {
-  // the longest Krylov vectors: the Maxwell ones (3 x interior nodes)
-  const int nGMRESKrylov = maxwellKrylovSize_;
-
-  // m vectors of length n in the space of GMRES_M vectors of the longest
-  // length (the cleaning solves use CLEANING_M shorter vectors)
-  const size_t required = static_cast<size_t>(GMRES_M) * nGMRESKrylov;
-  if (m > KRYLOV_M_MAX || n > nGMRESKrylov ||
-      static_cast<size_t>(m) * n > required) {
+  if (m < 1 || m > krylov_.maxLength || n < 1 ||
+      static_cast<size_t>(n) > krylov_.w ||
+      static_cast<size_t>(m) * n > krylov_.z) {
     eprintf("Requested FGMRES workspace exceeds persistent sizing: requested "
             "m=%d n=%d, at most m=%d and m*n=%zu",
-            m, n, KRYLOV_M_MAX, required);
+            m, n, krylov_.maxLength, krylov_.z);
     abort();
   }
-
-  if (!d_fgmresZ) {
-    cudaErrChk(cudaMalloc(&d_fgmresZ, required * sizeof(cudaSolverType)));
-    fgmresZAlloc = required;
-    return;
-  }
-
-  if (fgmresZAlloc < required) {
-    eprintf("Persistent GPU FGMRES Z workspace too small: allocated %zu, "
-            "required %zu",
-            fgmresZAlloc, required);
-    abort();
-  }
+  if (!d_fgmresZ)
+    cudaErrChk(cudaMalloc(&d_fgmresZ, krylov_.z * sizeof(cudaSolverType)));
 }
 
 // =========================================================================
@@ -2017,8 +1990,8 @@ void EMfields3D::gpuBlockJacobiPrecond(cudaSolverType* d_x,
     blockJacobiDinvStale = false;
   }
 
-  double omega = blockJacobiOmega;
-  int nSweeps = blockJacobiSweeps;
+  double omega = solver_.blockJacobiOmega;
+  int nSweeps = solver_.blockJacobiSweeps;
 
   // ---- Step 0: z = D⁻¹ b  (fused Krylov kernel, no pack/unpack) ----
   gpuApplyBlockJacobiInvKrylov(d_x, d_b, d_blockJacobiDinv, nxn, nyn, nzn,
@@ -2092,7 +2065,7 @@ EMfields3D::KrylovSolveStatus EMfields3D::gpuFGMRES_BlockJacobiPrecond(
     if (rank == 0)
       printf("  [BlockJacobi] diagScalar=%.2f  sweeps=%d  (preconditioner "
              "helps when diagScalar >> 10)\n",
-             _diagScalar, blockJacobiSweeps);
+             _diagScalar, solver_.blockJacobiSweeps);
   }
 
   blockJacobiDinvStale = true;
@@ -2101,7 +2074,7 @@ EMfields3D::KrylovSolveStatus EMfields3D::gpuFGMRES_BlockJacobiPrecond(
   return gpuFGMRES_impl(
       this, gpuMaxwellImageFn(), &EMfields3D::gpuBlockJacobiPrecond, d_x, n,
       d_b, false, m, max_iter, tol, d_blasScratch, d_gmresV, d_gmresW,
-      gmresVAlloc, d_fgmresZ, fgmresZAlloc, fieldcomm, solverStream_,
+      krylov_.v, d_fgmresZ, krylov_.z, fieldcomm, solverStream_,
       h_gmresReduceLocal, h_gmresReduceGlobal, h_gmresH, h_gmresG, h_gmresCS,
       h_gmresSN, h_gmresY, "FGMRES+BlockJacobi");
 }
@@ -2111,7 +2084,7 @@ EMfields3D::KrylovSolveStatus EMfields3D::gpuFGMRES_BlockJacobiPrecond(
 // =========================================================================
 
 void EMfields3D::gpuCalculateE(int cycle) {
-  if (haloOverlap_)
+  if (solver_.haloOverlap)
     gpuCalculateE<HaloMode::Overlap>(cycle);
   else
     gpuCalculateE<HaloMode::Blocking>(cycle);
@@ -2121,7 +2094,7 @@ void EMfields3D::gpuCalculateB(int cycle) {
   // A cleaning cycle changes the whole cell B before the interpolation to
   // the nodes, which the overlapped variant starts early: it runs blocking
   // (both variants give the same values)
-  if (haloOverlap_ && !isDivBCleaningCycle(cycle))
+  if (solver_.haloOverlap && !isDivBCleaningCycle(cycle))
     gpuCalculateB<HaloMode::Overlap>(cycle);
   else
     gpuCalculateB<HaloMode::Blocking>(cycle);
@@ -2133,7 +2106,7 @@ void EMfields3D::gpuCalculateB(int cycle) {
 
 void EMfields3D::gpuCalculateHatFunctions(int cycle) {
   profiling::Range range(profiling::Region::HatFunctions);
-  if (haloOverlap_)
+  if (solver_.haloOverlap)
     gpuCalculateHatFunctions<HaloMode::Overlap>(cycle);
   else
     gpuCalculateHatFunctions<HaloMode::Blocking>(cycle);
@@ -2199,33 +2172,33 @@ template <EMfields3D::HaloMode M> void EMfields3D::gpuCalculateE(int cycle) {
   const char* solve = "Maxwell GMRES";
   {
     profiling::Range maxwellSolve(profiling::Region::MaxwellSolve);
-    if (SolverType == "Chebyshev") {
+    const auto& gmres = solver_.maxwell;
+    if (solver_.method == iPic3D::MaxwellSolver::Chebyshev) {
       // Chebyshev semi-iterative solver
-      double eigMin = (chebEigMin > 0.0) ? chebEigMin : 1.0;
-      double eigMax = chebEigMax;
+      double eigMin = (solver_.chebEigMin > 0.0) ? solver_.chebEigMin : 1.0;
+      double eigMax = solver_.chebEigMax;
       if (eigMax <= 0.0) {
-        eigMax = gpuEstimateMaxEigenvalue(gpuMaxwellImageFn(), nMaxwell, 20,
+        eigMax = gpuEstimateMaxEigenvalue(gpuMaxwellImageFn(), nMaxwell,
+                                          iPic3D::kEigenvaluePowerIterations,
                                           fieldcomm);
       }
       gpuChebyshevSolve(d_xkrylovMaxwell.devPtr(), nMaxwell,
                         d_bkrylovMaxwell.devPtr(), gpuMaxwellImageFn(),
-                        chebMaxIter, eigMin, eigMax, fieldcomm);
-    } else if (SolverType == "FGMRESBlockJacobi") {
-      // FGMRES(20) with communication-free block-Jacobi preconditioner
+                        solver_.chebMaxIter, eigMin, eigMax, fieldcomm);
+    } else if (solver_.method == iPic3D::MaxwellSolver::FGMRESBlockJacobi) {
       if (vct->getCartesian_rank() == 0)
         cout << "*** MAXWELL SOLVER [GPU FGMRES+BlockJacobi] ***" << endl;
-      status = gpuFGMRES_BlockJacobiPrecond(d_xkrylovMaxwell.devPtr(), nMaxwell,
-                                            d_bkrylovMaxwell.devPtr(), 20, 200,
-                                            GMREStol, fieldcomm);
+      status = gpuFGMRES_BlockJacobiPrecond(
+          d_xkrylovMaxwell.devPtr(), nMaxwell, d_bkrylovMaxwell.devPtr(),
+          gmres.restartLength, gmres.maxRestarts, gmres.tolerance, fieldcomm);
       solve = "Maxwell FGMRES+BlockJacobi";
     } else {
-      // Default: GMRES(20) solver
       status = gpuGMRES_impl(
           this, gpuMaxwellImageFn(), d_xkrylovMaxwell.devPtr(), nMaxwell,
-          d_bkrylovMaxwell.devPtr(), 20, 200, GMREStol, d_blasScratch, d_gmresV,
-          d_gmresW, gmresVAlloc, fieldcomm, solverStream_, h_gmresReduceLocal,
-          h_gmresReduceGlobal, h_gmresH, h_gmresG, h_gmresCS, h_gmresSN,
-          h_gmresY);
+          d_bkrylovMaxwell.devPtr(), gmres.restartLength, gmres.maxRestarts,
+          gmres.tolerance, d_blasScratch, d_gmresV, d_gmresW, krylov_.v,
+          fieldcomm, solverStream_, h_gmresReduceLocal, h_gmresReduceGlobal,
+          h_gmresH, h_gmresG, h_gmresCS, h_gmresSN, h_gmresY);
     }
   }
   // Before the solution is unpacked: a ||b|| jump explains a failed solve,
@@ -2668,16 +2641,18 @@ void EMfields3D::gpuScatterMomentsD2D(cudaMomentType* momentsSrc, int species,
 
 // =========================================================================
 //  gpuCommunicateGhostP2G_AllSpecies – ALL species batched
-//  Processes species in chunks of HALO_MAX_BATCH / 10 . Each chunk runs the
-//  full 3-phase sequence (additive halo → boundary adjust → copy halo)
+//  Processes species in chunks of iPic3D::kHaloMaxBatch / 10 . Each chunk runs
+//  the full 3-phase sequence (additive halo → boundary adjust → copy halo)
 //  independently.
 // =========================================================================
 
 void EMfields3D::gpuCommunicateGhostP2G_AllSpecies(int cycle) {
   profiling::Range range(profiling::Region::MomentHalo);
   const VirtualTopology3D* vct = &get_vct();
-  const int nFieldsPerSpecies = 10;
-  const int speciesPerBatch = HALO_MAX_BATCH / nFieldsPerSpecies; // floor
+  constexpr int nFieldsPerSpecies = 10;
+  static_assert(iPic3D::kHaloMaxBatch >= nFieldsPerSpecies);
+  const int speciesPerBatch =
+      iPic3D::kHaloMaxBatch / nFieldsPerSpecies; // floor
 
   for (int isStart = 0; isStart < ns; isStart += speciesPerBatch) {
     const int isEnd = std::min(isStart + speciesPerBatch, ns);
@@ -2685,7 +2660,7 @@ void EMfields3D::gpuCommunicateGhostP2G_AllSpecies(int cycle) {
     const int nFields = nsBatch * nFieldsPerSpecies;
 
     // Gather device pointers for this chunk
-    cudaSolverType* ptrs[HALO_MAX_BATCH];
+    cudaSolverType* ptrs[iPic3D::kHaloMaxBatch];
     for (int is = 0; is < nsBatch; is++) {
       int off = is * nFieldsPerSpecies;
       int src = isStart + is;
@@ -2960,7 +2935,7 @@ void EMfields3D::gpuCleaningPrecond(cudaSolverType* d_x, cudaSolverType* d_b) {
   profiling::Range range(profiling::Region::Preconditioner);
   const CleaningSolve& s = *cleaning_;
   gpuChebyshevCleaning(d_x, d_b, s.op, s.cheb.min, s.cheb.max,
-                       poissonChebMaxIter, d_cleanCheb_,
+                       solver_.poissonChebMaxIter, d_cleanCheb_,
                        d_cleanCheb_ + cleanChebLength_, solverStream_);
 }
 
@@ -2976,11 +2951,12 @@ EMfields3D::ChebBounds EMfields3D::cleaningChebBounds(const Lap27Op& op,
                                                       const char* label) {
   const Lap27Eig e = lap27EigBounds(op);
   double eigMin = e.min;
-  if (poissonChebEigRatio > 0.0 && e.max / poissonChebEigRatio > eigMin)
-    eigMin = e.max / poissonChebEigRatio;
+  if (solver_.poissonChebEigRatio > 0.0 &&
+      e.max / solver_.poissonChebEigRatio > eigMin)
+    eigMin = e.max / solver_.poissonChebEigRatio;
   ChebBounds cb;
-  cb.min = eigMin * poissonChebRescaleEigMin;
-  cb.max = e.max * poissonChebRescaleEigMax;
+  cb.min = eigMin * solver_.poissonChebRescaleEigMin;
+  cb.max = e.max * solver_.poissonChebRescaleEigMax;
   if (!(cb.min <= cb.max)) {
     cerr << "ERROR: the " << label << " Chebyshev interval [" << cb.min << ", "
          << cb.max << "] is inverted: lower PoissonChebRescaleEigMin "
@@ -2999,8 +2975,8 @@ EMfields3D::ChebBounds EMfields3D::cleaningChebBounds(const Lap27Op& op,
            "[%.6g, %.6g], max in [%.6g, %.6g]\n",
            label, op.ni, op.nj, op.nk, e.min,
            e.singular ? " (non-zero; singular)" : "", e.max,
-           poissonChebEigRatio, cb.min, cb.max, range[0], -range[1], range[2],
-           -range[3]);
+           solver_.poissonChebEigRatio, cb.min, cb.max, range[0], -range[1],
+           range[2], -range[3]);
   return cb;
 }
 
@@ -3021,17 +2997,18 @@ bool EMfields3D::gpuCleaningSolve(CleaningSolve& s,
     cout << "*** DIVERGENCE CLEANING " << s.name
          << " using FGMRES+Chebyshev [GPU] ***" << endl;
   cleaning_ = &s;
-  constexpr int maxRestarts = 4000 / CLEANING_M; // about 4000 iterations
-  gpuEnsureFGMRESWorkspace(CLEANING_M, n);
+  const auto& gmres = solver_.cleaning;
+  gpuEnsureFGMRESWorkspace(gmres.restartLength, n);
   const KrylovSolveStatus status = gpuFGMRES_impl(
       this,
       s.rows.split ? &EMfields3D::gpuCleaningImage<HaloMode::Overlap>
                    : &EMfields3D::gpuCleaningImage<HaloMode::Blocking>,
-      &EMfields3D::gpuCleaningPrecond, s.x.devPtr(), n, b, true, CLEANING_M,
-      maxRestarts, divCleaningTol, d_blasScratch, d_gmresV, d_gmresW,
-      gmresVAlloc, d_fgmresZ, fgmresZAlloc, get_vct().getFieldComm(),
-      solverStream_, h_gmresReduceLocal, h_gmresReduceGlobal, h_gmresH,
-      h_gmresG, h_gmresCS, h_gmresSN, h_gmresY, s.label);
+      &EMfields3D::gpuCleaningPrecond, s.x.devPtr(), n, b, true,
+      gmres.restartLength, gmres.maxRestarts, gmres.tolerance, d_blasScratch,
+      d_gmresV, d_gmresW, krylov_.v, d_fgmresZ, krylov_.z,
+      get_vct().getFieldComm(), solverStream_, h_gmresReduceLocal,
+      h_gmresReduceGlobal, h_gmresH, h_gmresG, h_gmresCS, h_gmresSN, h_gmresY,
+      s.label);
   checkSolverConverged(status.converged,
                        (std::string(s.name) + " cleaning FGMRES").c_str(),
                        cycle);
@@ -3063,9 +3040,9 @@ bool EMfields3D::cleaningAtRoundOff(const cudaSolverType* d_b, int n,
                                     const std::vector<RoundOffTerm>& fields) {
   // the squared norms in one batch: slot 0 of the scratch and pinned buffers
   // for b, slot 1 + f for field f
-  if ((int)fields.size() > KRYLOV_M_MAX) {
-    cerr << "ERROR: cleaningAtRoundOff takes at most " << KRYLOV_M_MAX
-         << " fields" << endl;
+  if (fields.size() + 1 > krylov_.reductionSlots) {
+    cerr << "ERROR: cleaningAtRoundOff takes at most "
+         << krylov_.reductionSlots - 1 << " fields" << endl;
     MPI_Abort(get_vct().getFieldComm(), EXIT_FAILURE);
     std::abort();
   }

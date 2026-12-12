@@ -54,6 +54,7 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `probes_host` | 1 | The split of the cells among the ranks; cells, weights, boxes and messages of the probes on every rank of several decompositions, stationary and moving along trajectories; an orbit against what the two-body problem keeps and against Kepler's equation; their writer (CPU only) |
 | `probes` | 8 | Stationary and moving probes on the GPU with arrays of the test, their messages (none for stationary ones without averaging) and their check, their files on a restart, and their weights against those of the mover |
 | `restart_output_files` | 1 | Serial-HDF5 files on a restart (only with HDF5) |
+| `solver_config` | 1 | Maxwell and cleaning restart settings, default values and shared Krylov workspace sizes (CPU only, `BENCHMARK_MODE=0`) |
 | `solver_runs` | 1, 4 | End-to-end runs of `iPIC3D` on reduced decks (only with `BENCHMARK_MODE=0`) |
 
 `maxwell_image`, `maxwell_wave`, `maxwell_inflow` and `maxwell_conductor_wall` run with `HaloOverlap` 0 and 1.

@@ -15,6 +15,7 @@
 #include "EMfields3D.h"
 #include "GPUHaloComm.cuh" // HaloPlan
 #include "GPUSolverMPITypes.h"
+#include "SolverConfig.h"
 #include "VCtopology3D.h"
 #include <climits>
 #include <cstdio>
@@ -87,7 +88,7 @@ static void launchHaloCopy(const HaloCopyTable& t, cudaSolverType* buf,
 /** The device pointers of the batched fields, passed by value: the launch
  *  copies them, so the host table is free at once. */
 struct HaloFieldPointers {
-  cudaSolverType* p[64];
+  cudaSolverType* p[iPic3D::kHaloMaxBatch];
 };
 
 /** One thread per field. */
@@ -661,7 +662,7 @@ EMfields3D::gpuSelectHaloPlan(cudaSolverType* const* h_fieldPtrs, int nFields,
     batchedHaloContractFailure("overlapping use of shared GPU halo buffers");
   if (!h_fieldPtrs)
     batchedHaloContractFailure("null halo field table");
-  if (nFields <= 0 || nFields > HALO_MAX_BATCH)
+  if (nFields <= 0 || nFields > iPic3D::kHaloMaxBatch)
     batchedHaloContractFailure("invalid halo field count");
   int geometry;
   if (nx == nxc && ny == nyc && nz == nzc && offsetZero)
@@ -701,7 +702,6 @@ cudaSolverType* EMfields3D::gpuHaloPostReceives(const HaloPlan& plan,
 void EMfields3D::gpuHaloPack(const HaloPlan& plan,
                              cudaSolverType* const* h_fieldPtrs, int nFields,
                              cudaStream_t stream) {
-  static_assert(HALO_MAX_BATCH <= 64, "HaloFieldPointers holds 64 pointers");
   HaloFieldPointers h;
   std::memcpy(h.p, h_fieldPtrs, nFields * sizeof(cudaSolverType*));
   k_haloSetPointers<<<1, nFields, 0, stream>>>(h, d_ptrArray_);

@@ -22,8 +22,10 @@ Boundary rows of the solve are described in [Boundary conditions](boundary-condi
 
 | Key | Default | Description |
 |---|---|---|
-| `SolverType` | `GMRES` | `GMRES`: GMRES(20). `FGMRESBlockJacobi`: FGMRES(20) with a communication-free point-block Jacobi preconditioner. `Chebyshev`: Chebyshev semi-iteration, without either [run guard](#run-guards). The last two are experimental, and the run warns. Any other value stops the run at startup |
-| `GMREStol` | `1e-3` | Relative tolerance: stop when ‖r‖ < `GMREStol` ‖r₀‖, r₀ being the residual of the initial guess Eⁿ. A warm start with ‖r₀‖ ≤ `GMREStol` ‖b‖ is kept without iterating |
+| `SolverType` | `GMRES` | `GMRES` and `FGMRESBlockJacobi` share the Maxwell restart settings. The latter uses communication-free point-block Jacobi preconditioning. `Chebyshev` uses semi-iteration without either [run guard](#run-guards). The last two methods are experimental. Unknown values stop the run at startup. |
+| `GMRESRestartLength` | `20` | Maximum Arnoldi steps per Maxwell GMRES or FGMRES cycle, from 1 to 64 |
+| `GMRESMaxRestarts` | `200` | Maximum cycles per Maxwell solve, including the first, at least 1 |
+| `GMREStol` | `1e-3` | Relative tolerance in (0, 1) for the Maxwell Krylov solvers. GMRES stops when ‖r‖ < `GMREStol` ‖r₀‖, where r₀ is the residual of Eⁿ. Flexible GMRES also accepts equality. Both keep a warm start with ‖r₀‖ ≤ `GMREStol` ‖b‖ without iterating. |
 | `BlockJacobiSweeps`, `BlockJacobiOmega` | `1`, `1.0` | Richardson sweeps and relaxation of the block-Jacobi preconditioner |
 | `ChebyshevMaxIter` | `20` | Iterations of `SolverType = Chebyshev` |
 | `ChebyshevEigMin`, `ChebyshevEigMax` | `0.0` | Its eigenvalue bounds. At 0 or below, the lower bound is 1 and the upper bound is estimated |
@@ -33,12 +35,29 @@ Boundary rows of the solve are described in [Boundary conditions](boundary-condi
 | `PoissonCorrectionPlanetCells` | `-1` | For p ≥ 0 in a planet case, zero the div(E) correction source in cells centred within R + p Δx of the planet centre (x-z distance in `Dipole2D`). This excludes their local Gauss error before the solver projects out its null space. The potential and electric-field correction still extend into the masked region. A negative value disables the mask. |
 | `PoissonCorrectionExcludeOpenLayers` | `0` | Set to `1` to omit the outer three cells on every open particle inflow or outflow face from the div(E) correction source. At `0` those cells contribute normally. |
 | `divBCorrection`, `divBCorrectionCycle` | `no`, `10` | ∇·B cleaning (`yes`) and its interval, at least 1 when on. Needs at least 2 cells along every non-periodic direction |
+| `DivCleaningRestartLength` | `60` | Maximum Arnoldi steps per FGMRES cycle for both divergence corrections, from 1 to 64 |
+| `DivCleaningMaxRestarts` | `66` | Maximum cycles per correction solve, including the first, at least 1 |
 | `DivCleaningTol` | `1e-6` | Relative tolerance of both corrections, in (0, 1) when one is on |
 | `PoissonChebMaxIter` | `20` | Operator applications of the corrections' Chebyshev preconditioner (residual polynomial of degree `PoissonChebMaxIter` + 1) |
 | `PoissonChebEigRatio` | `300` | Floor of its lower eigenvalue bound, λ_max / ratio. `0` or below uses the exact bounds |
 | `PoissonChebRescaleEigMin`, `PoissonChebRescaleEigMax` | `1.0`, `1.0` | Factors on its lower and upper bounds. An inverted interval stops the run |
 | `SolverSourceGrowthLimit` | `100` | [Guard](#run-guards) on the growth of ‖b‖; `0` disables it |
 | `SolverStopOnNonConvergence` | `1` | [Guard](#run-guards) on non-converged solves; `0` only warns |
+
+### Tuning the Krylov solvers
+
+Each solve stops on convergence or at its cycle limit. For example, the following input allows at most 30 × 80 = 2,400 Arnoldi steps per Maxwell solve and 48 × 50 = 2,400 per enabled divergence correction.
+
+```ini
+GMRESRestartLength = 30
+GMRESMaxRestarts = 80
+DivCleaningRestartLength = 48
+DivCleaningMaxRestarts = 50
+```
+
+The two budgets are independent. Changing a length alone keeps the cycle limit unchanged. A longer cycle retains more basis vectors and may increase GPU memory use. Raising only the cycle count reuses the same workspace. Each product must fit in a signed 32-bit iteration counter. The GPU Arnoldi update accepts at most 64 coefficients per step. [SolverConfig.h](../src/include/SolverConfig.h) defines this limit, the defaults and the shared basis sizes.
+
+Use `iPIC3D --check <input-file>` to inspect the effective settings and estimated memory before a run. The same keys are read on a checkpoint restart. They do not change checkpoint frequency or enable a divergence correction.
 
 ## Smoothing
 
@@ -61,7 +80,7 @@ On domain faces, the E smoothing keeps the values the solve imposes (E_t = 0 on 
 | Guard | Stops the run when |
 |---|---|
 | `SolverSourceGrowthLimit` | ‖b‖ of the Maxwell right-hand side exceeds the limit times its value in the previous cycle. Normally ‖b‖ changes by tens of percent between cycles, and up to a few times in the first cycles and on ∇·E correction cycles; a corrupted moment or field makes it jump by orders of magnitude. The first solve of a run, also after a restart, is not checked |
-| `SolverStopOnNonConvergence` | A Krylov solve reaches its restart limit (200 for Maxwell, 66 for a correction) without meeting its tolerance |
+| `SolverStopOnNonConvergence` | A Krylov solve reaches its configured cycle limit (`GMRESMaxRestarts` or `DivCleaningMaxRestarts`) without meeting its tolerance |
 
 Either guard prints the reason on rank 0 and calls `MPI_Abort` before the failed result is used. No further output or checkpoint is written, including the final one, so the restart slots keep the checkpoints written before the failure. A non-finite residual stops any Krylov solve at once, whatever these keys.
 
@@ -95,7 +114,7 @@ After the correction, the values the solve imposes are restored (see [Smoothing]
 
 **Operator.** Both corrections solve with the operator of their correction, the 27-point Σ_a δ_a² μ_b² μ_c² (δ² the (1, −2, 1)/h² difference, μ² the (¼, ½, ¼) average).
 
-**Solver.** FGMRES(60), at most 66 restarts (about 4000 iterations), to `DivCleaningTol`. A correction leaves the fraction `DivCleaningTol` of the divergence it found, and a 10⁻⁶ solve costs 2 to 11 times a 10⁻³ one.
+**Solver.** Both corrections use FGMRES with the [cleaning restart settings](#tuning-the-krylov-solvers) and `DivCleaningTol`. The default budget allows 60 × 66 = 3,960 Arnoldi steps per correction. A correction leaves the fraction `DivCleaningTol` of the divergence it found, and a 10⁻⁶ solve costs 2 to 11 times a 10⁻³ one.
 
 **Preconditioner.** On each rank, a Chebyshev polynomial in the rank's local operator ([`PoissonChebMaxIter`](#parameters) applications): block Jacobi, zero beyond the rank's rows, and for ∇·B also the face rows and the conductor copy. Its exact eigenvalue bounds [λ_min, λ_max] come from the 1D spectra of the averages.
 

@@ -60,10 +60,6 @@ constexpr bool kBuildHasParallelHDF5 = true;
 #else
 constexpr bool kBuildHasParallelHDF5 = false;
 #endif
-// The GPU field solver's sizes in the memory estimate (Print): the GMRES
-// restart length and the fields of a halo batch per direction.
-constexpr double kGmresM = 20.0;       // EMfields3D::GMRES_M
-constexpr double kHaloMaxBatch = 64.0; // EMfields3D::HALO_MAX_BATCH
 // The points round the orbit of a probe at which Print looks whether it
 // leaves the domain.
 constexpr int kOrbitPrintPoints = 360;
@@ -79,6 +75,7 @@ static const char* enumNames[] = {
 namespace {
 
 using iPic3D::CaseType;
+using iPic3D::MaxwellSolver;
 
 CaseType parseCaseType(const std::string& s) {
   if (s == "GEMnoPert")
@@ -267,6 +264,16 @@ void Collective::ReadInput(const ConfigFile& config) {
     values = std::make_unique<T[]>(count);
     std::copy(read.begin(), read.end(), values.get());
   };
+  const auto readInt = [&](const string& key,
+                           std::optional<int> fallback = {}) {
+    const string text =
+        fallback ? config.read<string>(key, std::to_string(*fallback))
+                 : config.read<string>(key);
+    std::vector<int> values;
+    requireInput(readList(text, values) && values.size() == 1,
+                 "%s needs one integer, got '%s'", key.c_str(), text.c_str());
+    return values.front();
+  };
   const auto readFiniteReal = [&](const char* key, double fallback) {
     if (!config.keyExists(key))
       return fallback;
@@ -295,11 +302,12 @@ void Collective::ReadInput(const ConfigFile& config) {
 
     Smooth = config.read<double>("Smooth", 1.0);
     SmoothNiter = config.read<int>("SmoothNiter", 6);
-    haloOverlap = config.read<int>("HaloOverlap", 0) != 0;
-    solverSourceGrowthLimit =
-        config.read<double>("SolverSourceGrowthLimit", 100.0);
-    solverStopOnNonConvergence =
-        config.read<int>("SolverStopOnNonConvergence", 1) != 0;
+    solver_ = iPic3D::kDefaultSolverConfig;
+    readSwitch(config, "HaloOverlap", solver_.haloOverlap);
+    solver_.sourceGrowthLimit =
+        readFiniteReal("SolverSourceGrowthLimit", solver_.sourceGrowthLimit);
+    readSwitch(config, "SolverStopOnNonConvergence",
+               solver_.stopOnNonConvergence);
 
     SaveDirName = config.read<string>("SaveDirName", "data");
     RestartDirName = config.read<string>("RestartDirName", "data");
@@ -416,37 +424,57 @@ void Collective::ReadInput(const ConfigFile& config) {
 
     // solver tolerances (CGtol: host CG, not used currently)
     CGtol = config.read<double>("CGtol", 1e-3);
-    GMREStol = config.read<double>("GMREStol", 1e-3);
-    DivCleaningTol = config.read<double>("DivCleaningTol", 1e-6);
-    requireInput((PoissonCorrection != "yes" && divBCorrection != "yes") ||
-                     (DivCleaningTol > 0.0 && DivCleaningTol < 1.0),
-                 "DivCleaningTol must be in (0, 1), not %g", DivCleaningTol);
+    const auto method = config.read<string>("SolverType", solver_.name());
+    for (const auto& entry : iPic3D::kMaxwellSolvers)
+      if (method == entry.name)
+        solver_.method = entry.method;
+    requireInput(method == solver_.name(),
+                 "SolverType must be GMRES, FGMRESBlockJacobi or Chebyshev, "
+                 "not %s",
+                 method.c_str());
+
+    const auto readKrylov = [&](iPic3D::KrylovOptions& opts, const char* length,
+                                const char* restarts, const char* tolerance,
+                                bool active) {
+      opts.restartLength = readInt(length, opts.restartLength);
+      opts.maxRestarts = readInt(restarts, opts.maxRestarts);
+      opts.tolerance = readFiniteReal(tolerance, opts.tolerance);
+      requireInput(opts.restartLength >= 1 &&
+                       opts.restartLength <= iPic3D::kMaxRestartLength,
+                   "%s must be in [1, %d], not %d", length,
+                   iPic3D::kMaxRestartLength, opts.restartLength);
+      // The profiler numbers the steps as restart * restartLength + k.
+      requireInput(opts.maxRestarts >= 1 &&
+                       opts.maxRestarts <= INT_MAX / opts.restartLength,
+                   "%s must be in [1, %d], not %d", restarts,
+                   INT_MAX / opts.restartLength, opts.maxRestarts);
+      requireInput(!active || (opts.tolerance > 0.0 && opts.tolerance < 1.0),
+                   "%s must be in (0, 1), not %g", tolerance, opts.tolerance);
+    };
+    readKrylov(solver_.maxwell, "GMRESRestartLength", "GMRESMaxRestarts",
+               "GMREStol", solver_.method != MaxwellSolver::Chebyshev);
+    readKrylov(solver_.cleaning, "DivCleaningRestartLength",
+               "DivCleaningMaxRestarts", "DivCleaningTol",
+               PoissonCorrection == "yes" || divBCorrection == "yes");
     NiterMover = config.read<int>("NiterMover", 3);
     // the movers take the average velocity from the first iteration
     requireInput(NiterMover >= 1, "NiterMover must be at least 1, not %d",
                  NiterMover);
-    // Maxwell solver: "GMRES" (default), "FGMRESBlockJacobi" or "Chebyshev"
-    // (the other two experimental, warned in Print); the solve compares the
-    // names exactly, so a misspelt one would run GMRES unnoticed
-    SolverType = config.read<string>("SolverType", "GMRES");
-    requireInput(SolverType == "GMRES" || SolverType == "FGMRESBlockJacobi" ||
-                     SolverType == "Chebyshev",
-                 "SolverType must be GMRES, FGMRESBlockJacobi or Chebyshev, "
-                 "not %s",
-                 SolverType.c_str());
-    ChebyshevMaxIter = config.read<int>("ChebyshevMaxIter", 20);
-    ChebyshevEigMin = config.read<double>("ChebyshevEigMin", 0.0);
-    ChebyshevEigMax = config.read<double>("ChebyshevEigMax", 0.0);
-    // Block-Jacobi preconditioner parameters
-    BlockJacobiSweeps = config.read<int>("BlockJacobiSweeps", 1);
-    BlockJacobiOmega = config.read<double>("BlockJacobiOmega", 1.0);
-    // Poisson Chebyshev preconditioner parameters (divergence cleaning)
-    PoissonChebMaxIter = config.read<int>("PoissonChebMaxIter", 20);
-    PoissonChebRescaleEigMin =
-        config.read<double>("PoissonChebRescaleEigMin", 1.0);
-    PoissonChebRescaleEigMax =
-        config.read<double>("PoissonChebRescaleEigMax", 1.0);
-    PoissonChebEigRatio = config.read<double>("PoissonChebEigRatio", 300.0);
+    solver_.chebMaxIter = readInt("ChebyshevMaxIter", solver_.chebMaxIter);
+    solver_.chebEigMin = readFiniteReal("ChebyshevEigMin", solver_.chebEigMin);
+    solver_.chebEigMax = readFiniteReal("ChebyshevEigMax", solver_.chebEigMax);
+    solver_.blockJacobiSweeps =
+        readInt("BlockJacobiSweeps", solver_.blockJacobiSweeps);
+    solver_.blockJacobiOmega =
+        readFiniteReal("BlockJacobiOmega", solver_.blockJacobiOmega);
+    solver_.poissonChebMaxIter =
+        readInt("PoissonChebMaxIter", solver_.poissonChebMaxIter);
+    solver_.poissonChebRescaleEigMin = readFiniteReal(
+        "PoissonChebRescaleEigMin", solver_.poissonChebRescaleEigMin);
+    solver_.poissonChebRescaleEigMax = readFiniteReal(
+        "PoissonChebRescaleEigMax", solver_.poissonChebRescaleEigMax);
+    solver_.poissonChebEigRatio =
+        readFiniteReal("PoissonChebEigRatio", solver_.poissonChebEigRatio);
     // take the injection of the particless
     Vinj = config.read<double>("Vinj", 0.0);
 
@@ -732,16 +760,6 @@ void Collective::ReadInput(const ConfigFile& config) {
                "npcelx * npcely * npcelz of species 0, which is 0: it would "
                "inject none");
 
-  const auto boundaryInt = [&](const string& key,
-                               std::optional<int> fallback = {}) {
-    const string text =
-        fallback ? config.read<string>(key, std::to_string(*fallback))
-                 : config.read<string>(key);
-    std::vector<int> values;
-    requireInput(readList(text, values) && values.size() == 1,
-                 "%s needs one integer, got '%s'", key.c_str(), text.c_str());
-    return values.front();
-  };
   const auto validateCode = [&](const std::string& key, int code,
                                 const auto& names) {
     if (code >= 0 && static_cast<size_t>(code) < std::size(names))
@@ -755,10 +773,9 @@ void Collective::ReadInput(const ConfigFile& config) {
   bool hasInflow = false;
   for (int f = 0; f < kFaces; ++f) {
     const string suffix = kFaceNames[f];
-    bcPHIface[f] =
-        boundaryInt("bcPHIface" + suffix, BoundaryDefaults::bcPHIface);
-    bcEMface[f] = boundaryInt("bcEMface" + suffix);
-    bcPface[f] = boundaryInt("bcPface" + suffix, BoundaryDefaults::bcPface);
+    bcPHIface[f] = readInt("bcPHIface" + suffix, BoundaryDefaults::bcPHIface);
+    bcEMface[f] = readInt("bcEMface" + suffix);
+    bcPface[f] = readInt("bcPface" + suffix, BoundaryDefaults::bcPface);
     validateCode("bcEMface" + suffix, bcEMface[f], kFieldCodeNames);
     validateCode("bcPface" + suffix, bcPface[f], kParticleCodeNames);
     hasInflow |= isOpenInflowFace(f);
@@ -785,25 +802,25 @@ void Collective::ReadInput(const ConfigFile& config) {
                "OpenFaceZeroCurrentCycles must be at least 1, not %g",
                openFaceZeroCurrentCycles);
   openFaceReportCycle =
-      boundaryInt("OpenFaceReportCycle", BoundaryDefaults::OpenFaceReportCycle);
+      readInt("OpenFaceReportCycle", BoundaryDefaults::OpenFaceReportCycle);
 
   // EM field absorbing boundary condition parameters (SAL on by default; it
   // acts only on open faces, bcEMface = 2)
-  yes_sal = boundaryInt("yes_sal", BoundaryDefaults::yes_sal);
-  n_layers_sal = boundaryInt("n_layers_sal", BoundaryDefaults::n_layers_sal);
+  yes_sal = readInt("yes_sal", BoundaryDefaults::yes_sal);
+  n_layers_sal = readInt("n_layers_sal", BoundaryDefaults::n_layers_sal);
   // B SAL on the components tangential to the face only: the global div(B)
   // correction is consistent only with this choice (see
   // Documentation/boundary-conditions.md)
   sal_tangential_B =
-      boundaryInt("sal_tangential_B", BoundaryDefaults::sal_tangential_B);
+      readInt("sal_tangential_B", BoundaryDefaults::sal_tangential_B);
 
   // E field inflow BC: master switch for the inflow rows of the Maxwell image
-  applyInflowBcsEImage = boundaryInt("ApplyInflowBcsEImage",
-                                     BoundaryDefaults::ApplyInflowBcsEImage);
+  applyInflowBcsEImage =
+      readInt("ApplyInflowBcsEImage", BoundaryDefaults::ApplyInflowBcsEImage);
 
   // The equilibrium B forced on the y-wall layers of the GEM and ForceFree
   // cases every cycle: off by default (only the conductor walls' BCs)
-  forceWallB = boundaryInt("ForceWallB", BoundaryDefaults::ForceWallB);
+  forceWallB = readInt("ForceWallB", BoundaryDefaults::ForceWallB);
 
   // Fields on the outflow layers: kept as solved (default), or copied from
   // the reference plane
@@ -1541,10 +1558,19 @@ void Collective::Print() {
   cout << "Results saved in  : " << SaveDirName << endl;
   cout << "Case type         : " << Case << endl;
   cout << "Simulation name   : " << SimName << endl;
-  cout << "Maxwell solver    : " << SolverType << endl;
-  if (SolverType != "GMRES")
-    cout << "WARNING: SolverType = " << SolverType
+  cout << "Maxwell solver    : " << solver_.name() << endl;
+  if (solver_.method != MaxwellSolver::GMRES)
+    cout << "WARNING: SolverType = " << solver_.name()
          << " is experimental; GMRES is the tested Maxwell solver" << endl;
+  const auto printKrylov = [](const char* label,
+                              const iPic3D::KrylovOptions& k) {
+    cout << label << "restart length " << k.restartLength << ", max restarts "
+         << k.maxRestarts << ", tolerance " << k.tolerance << endl;
+  };
+  if (solver_.method != MaxwellSolver::Chebyshev)
+    printKrylov("Maxwell Krylov    : ", solver_.maxwell);
+  if (PoissonCorrection == "yes" || divBCorrection == "yes")
+    printKrylov("Cleaning FGMRES   : ", solver_.cleaning);
   cout << "Smoothing         : " << (Smooth == 1.0 ? "off" : "on")
        << " (alpha=" << Smooth << ", Niter=" << SmoothNiter << ")" << endl;
   if (Smooth != 1.0 && SmoothNiter % 2 == 1 && Smooth < smoothFlipBound())
@@ -1556,11 +1582,11 @@ void Collective::Print() {
          << " leaves them inverted in the smoothed E and Jhat; use an even "
             "SmoothNiter"
          << endl;
-  cout << "Halo overlap      : " << (haloOverlap ? "on" : "off")
+  cout << "Halo overlap      : " << (solver_.haloOverlap ? "on" : "off")
        << " (field solver)" << endl;
-  cout << "Solver guard      : ||b|| growth limit " << solverSourceGrowthLimit
+  cout << "Solver guard      : ||b|| growth limit " << solver_.sourceGrowthLimit
        << " per cycle (0 = off), non-converged solve "
-       << (solverStopOnNonConvergence ? "stops" : "warns") << endl;
+       << (solver_.stopOnNonConvergence ? "stops" : "warns") << endl;
   cout << "Particle control  : splitting "
        << (ParticleSplitting ? "on" : "off");
   if (ParticleSplitting)
@@ -2062,14 +2088,13 @@ void Collective::Print() {
   // with the div(B) cleaning), plus the smoothed E(n+theta) the mover samples
   // when E is smoothed, the 10 node moments of each species, 16 cell arrays,
   // the Krylov vectors (Maxwell x and b, x and b of each cleaning that is
-  // on), the GMRES basis V (kGmresM + 1 vectors) and w, the lazily allocated
+  // on), the shared Krylov basis V and w, the lazily allocated
   // FGMRES basis Z and Chebyshev-solver / block-Jacobi vectors, the two
   // Chebyshev iterates of the cleaning preconditioner, and the halo send and
-  // receive buffers (kHaloMaxBatch fields per direction).
+  // receive buffers (an estimate from the rank faces, before plan creation).
   const bool smoothE = Smooth != 1.0 && SmoothNiter > 0; // smoothingOn()
   const double intN = (double)(nxn_loc - 2) * (nyn_loc - 2) * (nzn_loc - 2);
   const double nMaxwell = 3.0 * intN;
-  const double nKrylov = nMaxwell; // the longest Krylov vectors
   const bool divE = PoissonCorrection == "yes", divB = divBCorrection == "yes";
   const bool cleaning = divE || divB;
   // the div(B) rows: the interior nodes, one row plane along a flat axis
@@ -2078,21 +2103,27 @@ void Collective::Print() {
       (double)(nxc == 1 && periodicAxis[0] ? nxc_r : nxn_loc - 2) *
       (nyc == 1 && periodicAxis[1] ? nyc_r : nyn_loc - 2) *
       (nzc == 1 && periodicAxis[2] ? nzc_r : nzn_loc - 2);
+  const auto krylov =
+      solver_.workspace(nMaxwell, divE ? intC : 0, divB ? intB : 0, ns);
   double devSolver =
       (35.0 + (divB ? 1.0 : 0.0) + (smoothE ? 3.0 : 0.0) + 10.0 * ns) * gridN +
       16.0 * gridC + 2.0 * nMaxwell + (divE ? 2.0 * intC : 0.0) +
-      (divB ? 2.0 * intB : 0.0) + (kGmresM + 2.0) * nKrylov;
-  if (cleaning || SolverType == "FGMRESBlockJacobi")
-    devSolver += kGmresM * nKrylov;
-  if (SolverType == "Chebyshev")
+      (divB ? 2.0 * intB : 0.0) + krylov.v + krylov.w + krylov.z +
+      krylov.reductionSlots;
+  if (solver_.method == MaxwellSolver::Chebyshev)
     devSolver += 4.0 * nMaxwell;
   if (cleaning)
     devSolver += 2.0 * std::max(divE ? intC : 0.0, divB ? intB : 0.0);
-  if (SolverType == "FGMRESBlockJacobi")
-    devSolver += 2.0 * nMaxwell;
-  devSolver += 2.0 * kHaloMaxBatch * 2.0 *
-               ((double)nyn_loc * nzn_loc + (double)nxn_loc * nzn_loc +
-                (double)nxn_loc * nyn_loc);
+  if (solver_.method == MaxwellSolver::FGMRESBlockJacobi) {
+    devSolver += 9.0 * gridN;
+    if (solver_.blockJacobiSweeps > 1)
+      devSolver += 2.0 * nMaxwell;
+  }
+  // One send and two receive regions. Self copies use no message buffer.
+  devSolver += 3.0 * iPic3D::kHaloMaxBatch * 2.0 *
+               ((XLEN > 1 ? (double)nyn_loc * nzn_loc : 0.0) +
+                (YLEN > 1 ? (double)nxn_loc * nzn_loc : 0.0) +
+                (ZLEN > 1 ? (double)nxn_loc * nyn_loc : 0.0));
   devSolver *= 8;
 
   // Heat flux (c_Solver::initCUDA): the components and the 4 bulk moments of
@@ -2158,12 +2189,22 @@ void Collective::save(const std::string& header) {
   my_file << "---------------------------" << endl;
   my_file << "Smooth                   = " << Smooth << endl;
   my_file << "SmoothNiter              = " << SmoothNiter << endl;
-  my_file << "HaloOverlap              = " << haloOverlap << endl;
-  my_file << "SolverSourceGrowthLimit  = " << solverSourceGrowthLimit << endl;
-  my_file << "SolverStopOnNonConvergence = " << solverStopOnNonConvergence
+  my_file << "HaloOverlap              = " << solver_.haloOverlap << endl;
+  my_file << "SolverSourceGrowthLimit  = " << solver_.sourceGrowthLimit << endl;
+  my_file << "SolverStopOnNonConvergence = " << solver_.stopOnNonConvergence
           << endl;
-  my_file << "GMRES error tolerance    = " << GMREStol << endl;
-  my_file << "DivCleaningTol           = " << DivCleaningTol << endl;
+  my_file << "SolverType               = " << solver_.name() << endl;
+  my_file << "GMRESRestartLength       = " << solver_.maxwell.restartLength
+          << endl;
+  my_file << "GMRESMaxRestarts         = " << solver_.maxwell.maxRestarts
+          << endl;
+  my_file << "GMRES error tolerance    = " << solver_.maxwell.tolerance << endl;
+  my_file << "DivCleaningRestartLength = " << solver_.cleaning.restartLength
+          << endl;
+  my_file << "DivCleaningMaxRestarts   = " << solver_.cleaning.maxRestarts
+          << endl;
+  my_file << "DivCleaningTol           = " << solver_.cleaning.tolerance
+          << endl;
   my_file << "CG error tolerance       = " << CGtol << endl;
   my_file << "Mover iterations         = " << NiterMover << endl;
   // the particles the particle output writes, as applied: a fraction only of

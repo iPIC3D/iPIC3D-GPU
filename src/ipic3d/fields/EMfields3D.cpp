@@ -70,12 +70,12 @@ double thermalSpeed2(const Collective* col, int s) {
 // initialized when subsequently used.
 //
 EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
-    : _col(*col), _grid(*grid), _vct(*vct), nxc(grid->getNXC()),
-      nxn(grid->getNXN()), nyc(grid->getNYC()), nyn(grid->getNYN()),
-      nzc(grid->getNZC()), nzn(grid->getNZN()), dx(grid->getDX()),
-      dy(grid->getDY()), dz(grid->getDZ()), invVOL(grid->getInvVOL()),
-      xStart(grid->getXstart()), xEnd(grid->getXend()),
-      yStart(grid->getYstart()), yEnd(grid->getYend()),
+    : _col(*col), solver_(col->getSolverConfig()), _grid(*grid), _vct(*vct),
+      nxc(grid->getNXC()), nxn(grid->getNXN()), nyc(grid->getNYC()),
+      nyn(grid->getNYN()), nzc(grid->getNZC()), nzn(grid->getNZN()),
+      dx(grid->getDX()), dy(grid->getDY()), dz(grid->getDZ()),
+      invVOL(grid->getInvVOL()), xStart(grid->getXstart()),
+      xEnd(grid->getXend()), yStart(grid->getYstart()), yEnd(grid->getYend()),
       zStart(grid->getZstart()), zEnd(grid->getZend()), Lx(col->getLx()),
       Ly(col->getLy()), Lz(col->getLz()), ns(col->getNs()), c(col->getC()),
       dt(col->getDt()), th(col->getTh()), ue0(col->getU0(0)),
@@ -156,18 +156,6 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
     divBCorrection = true;
     divBCorrectionCycle = col->getdivBCorrectionCycle();
   }
-  GMREStol = col->getGMREStol();
-  divCleaningTol = col->getDivCleaningTol();
-  SolverType = col->getSolverType();
-  chebMaxIter = col->getChebyshevMaxIter();
-  chebEigMin = col->getChebyshevEigMin();
-  chebEigMax = col->getChebyshevEigMax();
-  blockJacobiSweeps = col->getBlockJacobiSweeps();
-  blockJacobiOmega = col->getBlockJacobiOmega();
-  poissonChebMaxIter = col->getPoissonChebMaxIter();
-  poissonChebRescaleEigMin = col->getPoissonChebRescaleEigMin();
-  poissonChebRescaleEigMax = col->getPoissonChebRescaleEigMax();
-  poissonChebEigRatio = col->getPoissonChebEigRatio();
   qom = AlignedAllocPinned(double, ns); // copied to the device (d_qom)
   for (int i = 0; i < ns; i++)
     qom[i] = col->getQOM(i);
@@ -190,7 +178,6 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
                                         divBExtent(1), divBExtent(2));
   Smooth = col->getSmooth();
   SmoothNiter = col->getSmoothNiter();
-  haloOverlap_ = col->getHaloOverlap();
   // per-species initial density and drifting (u0 or w0 != 0) species
   rhoINIT = new double[ns];
   DriftSpecies = new bool[ns];

@@ -39,6 +39,7 @@
 #include "OutputTagConfig.h"
 #include "ProbePlan.h"
 #include "ProbesInput.h"
+#include "SolverConfig.h"
 #include "VCtopology3D.h"
 #include "aligned_vector.h"
 #include <array>
@@ -233,10 +234,13 @@ public:
    *  is negative, so that every pass flips their sign: 1/2 in 3D, 1/4 in 2D
    *  (directions of one periodic cell do not count), 0 in 1D. */
   double smoothFlipBound() const;
-  bool getHaloOverlap() const { return haloOverlap; }
-  double getSolverSourceGrowthLimit() const { return solverSourceGrowthLimit; }
+  const iPic3D::SolverConfig& getSolverConfig() const { return solver_; }
+  bool getHaloOverlap() const { return solver_.haloOverlap; }
+  double getSolverSourceGrowthLimit() const {
+    return solver_.sourceGrowthLimit;
+  }
   bool getSolverStopOnNonConvergence() const {
-    return solverStopOnNonConvergence;
+    return solver_.stopOnNonConvergence;
   }
   int getNcycles() const { return (ncycles); }
   int getNs() const { return (ns); }
@@ -440,23 +444,23 @@ public:
   int getLast_cycle() const { return (last_cycle); }
   double getVinj() const { return (Vinj); }
   double getCGtol() const { return (CGtol); }
-  double getGMREStol() const { return (GMREStol); }
-  double getDivCleaningTol() const { return (DivCleaningTol); }
+  double getGMREStol() const { return solver_.maxwell.tolerance; }
+  double getDivCleaningTol() const { return solver_.cleaning.tolerance; }
   int getNiterMover() const { return (NiterMover); }
-  string getSolverType() const { return (SolverType); }
-  int getChebyshevMaxIter() const { return (ChebyshevMaxIter); }
-  double getChebyshevEigMin() const { return (ChebyshevEigMin); }
-  double getChebyshevEigMax() const { return (ChebyshevEigMax); }
-  int getBlockJacobiSweeps() const { return (BlockJacobiSweeps); }
-  double getBlockJacobiOmega() const { return (BlockJacobiOmega); }
-  int getPoissonChebMaxIter() const { return (PoissonChebMaxIter); }
+  string getSolverType() const { return solver_.name(); }
+  int getChebyshevMaxIter() const { return solver_.chebMaxIter; }
+  double getChebyshevEigMin() const { return solver_.chebEigMin; }
+  double getChebyshevEigMax() const { return solver_.chebEigMax; }
+  int getBlockJacobiSweeps() const { return solver_.blockJacobiSweeps; }
+  double getBlockJacobiOmega() const { return solver_.blockJacobiOmega; }
+  int getPoissonChebMaxIter() const { return solver_.poissonChebMaxIter; }
   double getPoissonChebRescaleEigMin() const {
-    return (PoissonChebRescaleEigMin);
+    return solver_.poissonChebRescaleEigMin;
   }
   double getPoissonChebRescaleEigMax() const {
-    return (PoissonChebRescaleEigMax);
+    return solver_.poissonChebRescaleEigMax;
   }
-  double getPoissonChebEigRatio() const { return (PoissonChebEigRatio); }
+  double getPoissonChebEigRatio() const { return solver_.poissonChebEigRatio; }
   int getFieldOutputCycle() const { return (FieldOutputCycle); }
   int getParticlesOutputCycle() const { return (ParticlesOutputCycle); }
   int getTestParticlesOutputCycle() const { return (TestParticlesOutputCycle); }
@@ -511,19 +515,7 @@ private:
   /*! Smoothing value */
   double Smooth;
   int SmoothNiter;
-  /*! Field solver: overlap the halo exchanges of the Maxwell image, the
-   *  smoothing and the B / hat-moment interpolation with the computation that
-   *  does not read the exchanged values (HaloOverlap, default 0) */
-  bool haloOverlap;
-  /*! Field-solver guard: stop the run when the 2-norm of the Maxwell
-   *  right-hand side grows by more than this factor from one cycle to the
-   *  next, or is not finite; <= 0 disables the growth test
-   *  (SolverSourceGrowthLimit, default 100) */
-  double solverSourceGrowthLimit;
-  /*! Field-solver guard: stop the run when a Krylov field solve (Maxwell
-   *  GMRES/FGMRES, div(E)/div(B) cleaning) ends without converging; false
-   *  only warns (SolverStopOnNonConvergence, default 1) */
-  bool solverStopOnNonConvergence;
+  iPic3D::SolverConfig solver_;
   /*! number of time cycles */
   int ncycles;
   /*! data-analysis options */
@@ -759,39 +751,8 @@ private:
 
   /*! CG solver stopping criterium tolerance */
   double CGtol;
-  /*! GMRES solver stopping criterium tolerance */
-  double GMREStol;
-  /*! tolerance of the div(E) and div(B) cleaning solves (FGMRES) */
-  double DivCleaningTol;
   /*! mover predictor correcto iteration */
   int NiterMover;
-
-  /*! Maxwell solver: "GMRES" (default), "FGMRESBlockJacobi" or "Chebyshev" */
-  string SolverType;
-  /*! Chebyshev solver: max iterations (polynomial degree) */
-  int ChebyshevMaxIter;
-  /*! Chebyshev solver: min eigenvalue estimate (0 = use default 1.0) */
-  double ChebyshevEigMin;
-  /*! Chebyshev solver: max eigenvalue estimate (0 = power iteration) */
-  double ChebyshevEigMax;
-
-  /*! Block-Jacobi preconditioner: number of Richardson sweeps (default 1) */
-  int BlockJacobiSweeps;
-  /*! Block-Jacobi preconditioner: damping factor omega (default 1.0) */
-  double BlockJacobiOmega;
-
-  /*! Chebyshev preconditioner of the cleanings: operator applications
-   *  (default 20) */
-  int PoissonChebMaxIter;
-  /*! Poisson Chebyshev preconditioner: rescale factor for min eigenvalue
-   * (default 1.0) */
-  double PoissonChebRescaleEigMin;
-  /*! Poisson Chebyshev preconditioner: rescale factor for max eigenvalue
-   * (default 1.0) */
-  double PoissonChebRescaleEigMax;
-  /*! Poisson Chebyshev preconditioner: eigMin is at least eigMax / this ratio
-   * (default 300; <= 0 keeps the exact minimum) */
-  double PoissonChebEigRatio;
 
   /*! Output for field */
   int FieldOutputCycle;

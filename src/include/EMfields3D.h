@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "HeatFluxComponents.h"
+#include "SolverConfig.h"
 #include "cudaTypeDef.cuh"
 
 #include "GPUCleaning.cuh"
@@ -671,7 +672,7 @@ public:
                                          int species, cudaStream_t stream);
 #endif
 
-  /** Batched ghost exchange of the species moments, HALO_MAX_BATCH/10
+  /** Batched ghost exchange of the species moments, kHaloMaxBatch/10
    *  species per pass. */
   void gpuCommunicateGhostP2G_AllSpecies(int cycle = -1);
 
@@ -842,7 +843,7 @@ private:
   void gpuCleaningImage(cudaSolverType* d_im, cudaSolverType* d_vec);
   /** Its preconditioner: x ≈ L^-1 b (gpuChebyshevCleaning). */
   void gpuCleaningPrecond(cudaSolverType* d_x, cudaSolverType* d_b);
-  /** FGMRES(CLEANING_M) of s from x = 0 to divCleaningTol, after removing
+  /** FGMRES of s from x = 0 to DivCleaningTol, after removing
    *  the null space from s.b; false (nothing solved) when s.b is at the
    *  round-off of the fields in scale. */
   bool gpuCleaningSolve(CleaningSolve& s,
@@ -1015,6 +1016,7 @@ private: // solver steps in halo mode M (see HaloMode)
 private:
   // access to global data
   const Collective& _col;
+  const iPic3D::SolverConfig& solver_;
   const Grid& _grid;
   const VirtualTopology3D& _vct;
   /*! light speed */
@@ -1028,8 +1030,6 @@ private:
   /*! Smoothing value */
   double Smooth;
   int SmoothNiter;
-  /*! Halo mode of the field solver (input HaloOverlap) */
-  bool haloOverlap_;
   /*! ||b|| of the previous Maxwell solve (field-solver guard); 0 before the
    *  first one */
   double previousMaxwellSourceNorm_ = 0.0;
@@ -1189,13 +1189,6 @@ private:
   /*! RESTART BOOLEAN */
   int restart1;
 
-  /*! tolerance of the Maxwell solve (GMRES, FGMRES) */
-  double GMREStol;
-  /*! tolerance of the div(E) and div(B) cleaning solves (FGMRES) */
-  double divCleaningTol;
-  /*! Maxwell solver: "GMRES" (default), "FGMRESBlockJacobi" or "Chebyshev" */
-  std::string SolverType;
-
   // MPI Derived Datatype for Center Halo Exchange
   MPI_Datatype yzFacetypeC;
   MPI_Datatype xzFacetypeC;
@@ -1296,16 +1289,12 @@ private:
   // Reduction scratch buffer for GPU BLAS dot/norm operations
   cudaSolverType* d_blasScratch = nullptr;
 
-  // GPU GMRES workspace, persistently allocated for the Maxwell length (the
-  // longest Krylov vectors).
-  cudaSolverType* d_gmresV = nullptr; // [GMRES_MP1][max krylov length]
-  cudaSolverType* d_gmresW = nullptr; // [max krylov length]
-  std::size_t gmresVAlloc = 0;        // allocated d_gmresV element count
-
-  // GPU FGMRES workspace (Z basis = preconditioned vectors), allocated on first
-  // FGMRES use.
-  cudaSolverType* d_fgmresZ = nullptr; // [GMRES_M][max krylov length]
-  std::size_t fgmresZAlloc = 0;        // allocated d_fgmresZ element count
+  // The Maxwell and cleaning solves share V and w. Flexible solves also
+  // share Z, which is allocated on first use.
+  iPic3D::KrylovWorkspace krylov_{};
+  cudaSolverType* d_gmresV = nullptr;
+  cudaSolverType* d_gmresW = nullptr;
+  cudaSolverType* d_fgmresZ = nullptr;
 
   // ---- Chebyshev solver workspace (4 Maxwell vectors, lazy) ----
   cudaSolverType* d_chebY = nullptr;   // current iterate
@@ -1313,10 +1302,6 @@ private:
   cudaSolverType* d_chebZ = nullptr;   // previous iterate
   cudaSolverType* d_chebTmp = nullptr; // operator output scratch
   int chebAlloc = 0;                   // allocated length (0 = not yet)
-  // Chebyshev parameters (configurable, estimated if <= 0)
-  int chebMaxIter = 20;    // default polynomial degree
-  double chebEigMin = 0.0; // 0 → will be set to 1.0
-  double chebEigMax = 0.0; // 0 → estimated via power iteration
 
   // The div(E) (cells) and div(B) (nodes) cleaning solves, and the one
   // FGMRES runs (its image and preconditioner read it)
@@ -1330,17 +1315,6 @@ private:
   // cleanChebLength_ each
   cudaSolverType* d_cleanCheb_ = nullptr;
   int cleanChebLength_ = 0;
-  int poissonChebMaxIter =
-      20; // Chebyshev steps of the cleaning preconditioners
-  double poissonChebRescaleEigMin = 1.0; // rescale factor for min eigenvalue
-  double poissonChebRescaleEigMax = 1.0; // rescale factor for max eigenvalue
-  double poissonChebEigRatio = 300.0;    // eigMin >= eigMax / this (<= 0: off)
-
-  // Block-Jacobi preconditioner parameters
-  int blockJacobiSweeps =
-      1; // number of Richardson sweeps (1 = single application)
-  double blockJacobiOmega =
-      1.0; // damping factor (1.0 = no damping, 2/3 typical for 3D)
 
   // Precomputed D^{-1} (9 entries per node, allocated lazily)
   cudaSolverType* d_blockJacobiDinv = nullptr;
@@ -1352,29 +1326,14 @@ private:
   double* d_bjScratch2 = nullptr; // D^{-1} residual
   int bjScratchAlloc = 0;         // allocated length (0 = not yet)
 
-  // ---- Persistent PINNED host buffers for GMRES reductions ----
-  // Avoids per-call heap allocation and enables true async D→H DMA.
-  static constexpr int GMRES_M = 20;
-  static constexpr int GMRES_MP1 = GMRES_M + 1;
-  // Restart length of the cleaning solves.  Their vectors (interior cells or
-  // nodes) are at most a third of the Maxwell ones (3 x interior nodes), so
-  // the device workspace sized for GMRES_M Maxwell vectors holds the longer
-  // basis; the host buffers and the reduction scratch are sized for it.
-  static constexpr int CLEANING_M = 3 * GMRES_M;
-  static constexpr int KRYLOV_M_MAX =
-      CLEANING_M > GMRES_M ? CLEANING_M : GMRES_M;
-  static_assert(KRYLOV_M_MAX <= kMaxCombination,
-                "an Arnoldi step passes up to KRYLOV_M_MAX coefficients");
-  // pinned host buffers of the Arnoldi process, for up to KRYLOV_M_MAX
-  // vectors: reductions (local, global), Hessenberg matrix, residual,
-  // Givens cosines and sines, back substitution
-  double* h_gmresReduceLocal = nullptr;  // [KRYLOV_M_MAX + 1]
-  double* h_gmresReduceGlobal = nullptr; // [KRYLOV_M_MAX + 1]
-  double* h_gmresH = nullptr;            // [(KRYLOV_M_MAX + 1) * KRYLOV_M_MAX]
-  double* h_gmresG = nullptr;            // [KRYLOV_M_MAX + 1]
-  double* h_gmresCS = nullptr;           // [KRYLOV_M_MAX]
-  double* h_gmresSN = nullptr;           // [KRYLOV_M_MAX]
-  double* h_gmresY = nullptr;            // [KRYLOV_M_MAX + 1]
+  // Pinned host buffers shared by the Arnoldi processes.
+  double* h_gmresReduceLocal = nullptr;
+  double* h_gmresReduceGlobal = nullptr;
+  double* h_gmresH = nullptr;
+  double* h_gmresG = nullptr;
+  double* h_gmresCS = nullptr;
+  double* h_gmresSN = nullptr;
+  double* h_gmresY = nullptr;
 
   // Dedicated non-blocking CUDA stream for the GPU field solver.
   // Avoids implicit serialisation with particle streams via the legacy default
@@ -1393,10 +1352,7 @@ private:
   // process) the ghost boxes are copies within the array, so only the boxes
   // with no step along a self axis travel: in 2D (one cell along z) the
   // z-ghosts of the received boxes are copied after the unpack, not sent.
-  // HALO_MAX_BATCH is the max number of fields per single batched exchange.
-  // Callers with more fields split them themselves (e.g.
-  // gpuCommunicateGhostP2G_AllSpecies, HALO_MAX_BATCH/10 species per pass).
-  static constexpr int HALO_MAX_BATCH = 64;
+  // Callers split exchanges larger than iPic3D::kHaloMaxBatch.
   cudaSolverType* d_haloSend_ = nullptr; // the messages one after another
   // Receive buffers, used by alternate exchanges with a remote neighbour: an
   // exchange posts its receives before packing, into the buffer of the

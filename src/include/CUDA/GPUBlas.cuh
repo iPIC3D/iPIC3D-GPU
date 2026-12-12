@@ -18,6 +18,7 @@
  * GPUKrylovVector::devPtr().
  */
 
+#include "SolverConfig.h"
 #include "cudaTypeDef.cuh"
 #include <cstddef>
 
@@ -58,7 +59,7 @@ void gpuAddscale2(cudaSolverType alfa, cudaSolverType beta, cudaSolverType* dst,
                   const cudaSolverType* src, size_t n, cudaStream_t stream = 0);
 
 /** Most terms of gpuSubCombination (the coefficients travel by value). */
-constexpr int kMaxCombination = 64;
+inline constexpr int kMaxCombination = iPic3D::kMaxRestartLength;
 
 /** w[i] -= sum_{j < count} coef[j] V[j stride + i], coef a host array of
  *  count <= kMaxCombination values: the Arnoldi orthogonalisation in one pass

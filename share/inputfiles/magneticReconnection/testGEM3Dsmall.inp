@@ -173,6 +173,11 @@ NiterMover = 3                          # Predictor-corrector iterations [defaul
 
 # GPU Maxwell solver:
 SolverType = GMRES                      # [default: GMRES]
+# Optional GMRES/FGMRES overrides. Cycle limits include the first cycle.
+# GMRESRestartLength = 20               # Arnoldi steps per Maxwell cycle (1 to 64)
+# GMRESMaxRestarts = 200               # Cycles per Maxwell solve
+# DivCleaningRestartLength = 60         # Arnoldi steps per cleaning cycle (1 to 64)
+# DivCleaningMaxRestarts = 66           # Cycles per enabled divergence correction
 
 # Chebyshev preconditioner of the div(E)/div(B) cleaning solves.
 PoissonChebMaxIter       = 20           # Preconditioner iterations [default: 20]

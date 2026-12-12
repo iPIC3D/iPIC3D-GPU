@@ -2464,7 +2464,7 @@ void c_Solver::MomentsAwait(int cycle) {
   }
 #endif
 
-  // Phase 1: ghost exchange of the species in batches of HALO_MAX_BATCH / 10
+  // Phase 1: ghost exchange of the species in batches of kHaloMaxBatch / 10
   // (2 halo exchanges per batch instead of 2 per species)
   EMf->gpuCommunicateGhostP2G_AllSpecies(cycle);
 

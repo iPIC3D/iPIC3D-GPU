@@ -1286,19 +1286,20 @@ static void testDivEWalls() {
 }
 
 // ---------------------------------------------------------------------------
-// Krylov kernels of the FGMRES(60) cleaning solves (GPUBlas)
+// Krylov kernels up to the Arnoldi coefficient capacity (GPUBlas)
 
 static void testKrylovKernels() {
   std::printf("krylov-kernels\n");
   std::mt19937_64 gen(29);
   const size_t n = 3001; // not a multiple of the block
-  const int count = 61;  // KRYLOV_M_MAX + 1 vectors
+  constexpr int count = kMaxCombination;
   const Vec V = randomVec(n * count, gen), w = randomVec(n, gen);
   Dev dV(V), dw(w), out(Vec(count + 2, 0));
-  // batched dot products in chunks of 32: k + 1 = 1, 32, 33, 41 and 60
-  // vectors
+  // Exercise the chunk boundary, the default cleaning and the maximum.
   double errDot = 0, errNorm = 0;
-  for (int k : {0, 31, 32, 40, 59}) {
+  for (int k :
+       {0, 31, 32, 40, iPic3D::kDefaultSolverConfig.cleaning.restartLength - 1,
+        count - 1}) {
     gpuBatchedDotNorm(dw.p, dV.p, n, k, n, out.p, 0);
     const Vec o = out.get();
     for (int j = 0; j <= k; j++) {
@@ -1312,8 +1313,7 @@ static void testKrylovKernels() {
       ref += (double)w[i] * w[i];
     keepMax(errNorm, std::fabs(o[k + 1] - ref) / ref);
   }
-  check(errDot < 1e-12, "gpuBatchedDotNorm (up to 60 vectors) vs host dots",
-        errDot);
+  check(errDot < 1e-12, "gpuBatchedDotNorm vs host dots", errDot);
   check(errNorm < 1e-12, "gpuBatchedDotNorm norm2 with the last chunk",
         errNorm);
   // the fused Arnoldi update against count sequential gpuAddscale calls

@@ -22,6 +22,13 @@ endif()
 add_dependencies(solverRunsTest iPIC3D)
 
 enable_testing()
+
+# Exercise the real input parser and workspace sizing without a GPU.
+add_executable(solverConfigTest solverConfigTest.cpp)
+target_link_libraries(solverConfigTest PRIVATE iPIC3Dlib MPI::MPI_CXX)
+add_unit_test(solver_config TARGET solverConfigTest TIMEOUT 30 RANKS 1
+              ARGS ${CMAKE_CURRENT_SOURCE_DIR}/../../../share/inputfiles/magneticReconnection/testGEM3Dsmall.inp)
+
 # The test itself only starts the runs and reads their files: each run goes
 # through launch.sh, a job step inside a Slurm allocation
 unit_test_environment(launch_environment)

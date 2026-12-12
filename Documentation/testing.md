@@ -14,6 +14,27 @@ Tests that use the GPU run one at a time, also with `ctest -j`, and need about 3
 
 The default suite with `BENCHMARK_MODE=0` has 23 tests, or 24 when the 27-rank halo test is enabled. Run all five end-to-end groups with `ctest -R '^solver_runs_' --output-on-failure` or one group with a command such as `ctest -R '^solver_runs_sheath$' --output-on-failure`. Failed runs keep their decks and logs in `src/unitTest/solver_runs/solver_runs_work/<group>/` under the build directory until that group runs again.
 
+### Building GPU tests
+
+The root build compiles two sets of test objects once. The histogram, planet, Maxwell and halo executables link `ipic3dTestSolver`, which uses MPI and `NO_HDF5`. The cleaning and field-row executables link `ipic3dTestFields`, which contains the two kernel source files they share. Each executable keeps its own test driver and CTest registrations. The production library retains its selected I/O, diagnostics and benchmark settings.
+
+To build and run only the Maxwell tests from an existing root build, run these commands from the repository root.
+
+```shell
+cmake --build build --target gpuMaxwellSolverTest --parallel
+ctest --test-dir build -R '^(maxwell_.*|particle_faces)$' --output-on-failure
+```
+
+Each of the nine GPU test directories also supports a standalone build. For example, on an NVIDIA A100, run the following from the repository root.
+
+```shell
+cmake -S src/unitTest/field_rows -B build-field-rows -DCMAKE_BUILD_TYPE=Release -DCUDA_ARCH=80
+cmake --build build-field-rows --parallel
+ctest --test-dir build-field-rows --output-on-failure
+```
+
+Choose [the architecture and compiler for your GPU](building.md). Separate build directories compile their own dependencies. Use one root build to share objects across executables.
+
 ### Local Open MPI startup
 
 The solver groups start up to 53 MPI jobs in total. Even one second of transport discovery per launch adds nearly a minute. On a single CUDA node with Open MPI 5 where OFI and UCT discovery is slow, try the following from the build directory.

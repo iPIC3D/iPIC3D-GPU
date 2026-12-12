@@ -64,11 +64,6 @@ if(NOT USE_HDF5)
   set(USE_PHDF5 OFF CACHE BOOL "Disabled because USE_HDF5=OFF" FORCE)
 endif()
 
-option(HIP_ON "Use HIP" OFF) # Set it to OFF if you want to use CUDA, ON for HIP
-
-set(CUDA_ARCH "75" CACHE STRING "CUDA compute capability to compile for (minimum 75)")
-set(HIP_ARCH "gfx90a" CACHE STRING "HIP GPU architecture to compile for, a wave64 one as WARP_SIZE is 64 on HIP (e.g. gfx90a, gfx942)")
-
 # Profiler backends and reports (src/include/Profiler.h, cmake/Profiling.cmake)
 option(PROFILING
        "Profiler regions as NVTX ranges (CUDA build) or ROCTX ranges (HIP build)"
@@ -102,42 +97,8 @@ if(BENCHMARK_MODE EQUAL 2)
     endif()
   endforeach()
 endif()
-# Sizing of the device particle arrays: they start at PARTICLE_ARRAY_HEADROOM
-# times the particle count; when the count times
-# PARTICLE_ARRAY_RESIZE_THRESHOLD reaches the capacity, they grow to the count
-# times PARTICLE_ARRAY_RESIZE_FACTOR (the exchange buffers grow by that factor
-# too). The spare room holds the mover's open-outflow copies, and a split stops
-# at capacity / PARTICLE_ARRAY_RESIZE_THRESHOLD.
-set(PARTICLE_ARRAY_HEADROOM "1.3" CACHE STRING
-    "Initial capacity of the device particle arrays, times the particle count (above 1)")
-set(PARTICLE_ARRAY_RESIZE_THRESHOLD "1.2" CACHE STRING
-    "The particle arrays grow when the particle count times this reaches their capacity (above 1)")
-set(PARTICLE_ARRAY_RESIZE_FACTOR "1.3" CACHE STRING
-    "Capacity of a grown particle array, times the particle count (above PARTICLE_ARRAY_RESIZE_THRESHOLD)")
-foreach(opt PARTICLE_ARRAY_HEADROOM PARTICLE_ARRAY_RESIZE_THRESHOLD
-            PARTICLE_ARRAY_RESIZE_FACTOR)
-  if(NOT "${${opt}}" MATCHES "^[0-9]+(\\.[0-9]*)?$")
-    message(FATAL_ERROR "${opt} must be a decimal number such as 1.5; got '${${opt}}'")
-  endif()
-endforeach()
-# The spare room the mover finds is (headroom - 1) times the particle count
-# before the first exchange, and more than (threshold - 1) times it after each
-# one: at 1 there can be none, and a deck with an open-outflow face stops at
-# the first copy. A factor not above the threshold would grow the arrays again
-# at every exchange. The headroom is not tied to the threshold: below it, the
-# arrays grow at the first exchange
-if(NOT PARTICLE_ARRAY_HEADROOM GREATER 1 OR
-   NOT PARTICLE_ARRAY_RESIZE_THRESHOLD GREATER 1 OR
-   NOT PARTICLE_ARRAY_RESIZE_FACTOR GREATER PARTICLE_ARRAY_RESIZE_THRESHOLD)
-  message(FATAL_ERROR
-          "Need PARTICLE_ARRAY_HEADROOM > 1, PARTICLE_ARRAY_RESIZE_THRESHOLD > 1 and PARTICLE_ARRAY_RESIZE_FACTOR > PARTICLE_ARRAY_RESIZE_THRESHOLD; got ${PARTICLE_ARRAY_HEADROOM}, ${PARTICLE_ARRAY_RESIZE_THRESHOLD} and ${PARTICLE_ARRAY_RESIZE_FACTOR}")
-endif()
-# as constexpr values, for the library and the unit tests that compile its
-# sources (hence a directory include, before any target)
-set(IPIC3D_CONFIG_DIR "${CMAKE_BINARY_DIR}/config")
-configure_file("${CMAKE_SOURCE_DIR}/cmake/ParticleArrayConfig.h.in"
-               "${IPIC3D_CONFIG_DIR}/ParticleArrayConfig.h" @ONLY)
-include_directories("${IPIC3D_CONFIG_DIR}")
+include(cmake/ParticleArrayConfig.cmake)
+
 option(USE_OPENMP "Use OpenMP in supported loops" ON) # must delete all cmake cache if you change this option
 option(GPU_CYCLE_DIAGNOSTICS
        "Instrument one GPU timestep and the Maxwell RHS that consumes it"
@@ -159,10 +120,6 @@ if(GPU_DIAGNOSTIC_CYCLE LESS -1 OR GPU_DIAGNOSTIC_CYCLE GREATER 2147483646)
 endif()
 
 include(GNUInstallDirs)
-
-# set directories
-set(SOURCE_CODE_DIR src/ipic3d)
-set(INCLUDE_CODE_DIR src/include)
 
 # Format all project-owned C, C++, and CUDA sources without traversing build
 # directories. CONFIGURE_DEPENDS makes CMake regenerate the list when source
@@ -243,10 +200,7 @@ if(USE_CATALYST)
     endif()
 
     target_link_libraries(iPICAdaptor PRIVATE ParaView::PythonCatalyst VTK::CommonDataModel Python3::Python)
-    target_include_directories( iPICAdaptor
-      PRIVATE "${CMAKE_SOURCE_DIR}/${INCLUDE_CODE_DIR}"
-      INTERFACE "${IPIC_CATALYST_DIR}"
-      )
+    target_include_directories(iPICAdaptor INTERFACE "${IPIC_CATALYST_DIR}")
     target_compile_definitions(iPICAdaptor INTERFACE USE_CATALYST)
 
   endif()
@@ -290,64 +244,28 @@ if (USE_ADIOS2)
   find_package(ADIOS2 REQUIRED)
 endif()
 
-#
-# Source file list
-#
-file(
-  GLOB
-  src_files
-  ${SOURCE_CODE_DIR}/ConfigFile/src/*.cpp
-  ${SOURCE_CODE_DIR}/PSKOutput3D/*.cpp
-  ${SOURCE_CODE_DIR}/bc/*.cpp
-  ${SOURCE_CODE_DIR}/communication/*.cpp
-  ${SOURCE_CODE_DIR}/fields/*.cpp
-  ${SOURCE_CODE_DIR}/grids/*.cpp
-  ${SOURCE_CODE_DIR}/inputoutput/*.cpp
-  ${SOURCE_CODE_DIR}/mathlib/*.cpp
-  ${SOURCE_CODE_DIR}/particles/*.cpp
-  ${SOURCE_CODE_DIR}/performances/*.cpp
-  ${SOURCE_CODE_DIR}/solvers/*.cpp
-  ${SOURCE_CODE_DIR}/utility/*.cpp
-  ${SOURCE_CODE_DIR}/main/*.cpp
-  mpidata/*.cpp
-  processtopology/*.cpp
-  )
-# CUDA source files
-file(GLOB cuda_src_files ${SOURCE_CODE_DIR}/cudaKernel/*.cu ${SOURCE_CODE_DIR}/main/*.cu)
+# The tests compile the same sources with their own feature definitions.
+include(cmake/Device.cmake)
+include(cmake/SolverSources.cmake)
+set(solver_gpu_sources ${IPIC3D_SOLVER_GPU_SOURCES})
 if(NOT GPU_CYCLE_DIAGNOSTICS)
-  # Keep even the empty diagnostic CUDA translation unit out of production
-  # builds when tracing is disabled.
-  list(FILTER cuda_src_files EXCLUDE REGEX "/GPUCycleDiagnostics\\.cu$")
+  # Skip the empty diagnostics translation unit in normal production builds.
+  list(FILTER solver_gpu_sources EXCLUDE REGEX "/GPUCycleDiagnostics[.]cu$")
 endif()
 if(BENCHMARK_MODE LESS 2)
-  file(GLOB data_analysis_src_files ${SOURCE_CODE_DIR}/dataAnalysis/*.cu)
-  list(APPEND cuda_src_files ${data_analysis_src_files})
+  list(APPEND solver_gpu_sources ${IPIC3D_ANALYSIS_SOURCES})
 endif()
 
-if(HIP_ON)
-  set_source_files_properties(${cuda_src_files} PROPERTIES LANGUAGE HIP)
-endif()
-
-list(APPEND src_files ${cuda_src_files})
-
-add_library( iPIC3Dlib ${src_files} )
+file(GLOB extra_mpi_sources mpidata/*.cpp processtopology/*.cpp)
+add_library(iPIC3Dlib ${IPIC3D_SOLVER_CXX_SOURCES} ${extra_mpi_sources}
+            ${solver_gpu_sources})
+ipic3d_configure_gpu(iPIC3Dlib RDC)
 
 # Define the numeric mode for every library source and propagate the identical
 # value to consumers such as the iPIC3D executable.
 target_compile_definitions(iPIC3Dlib PUBLIC BENCHMARK_MODE=${BENCHMARK_MODE})
 
-
 if(HIP_ON)
-  find_package(HIP REQUIRED)
-  enable_language(HIP)
-  message(STATUS "Using HIP environment.")
-  set(DEVICE_LANGUAGE HIP)
-  set(DEVICE_COMPILER hipcc)
-  target_link_libraries(iPIC3Dlib PRIVATE hip::device)
-  # PUBLIC: the headers of the library include the HIP headers, so what links
-  # it (the iPIC3D executable) needs their include path and platform macro.
-  target_link_libraries(iPIC3Dlib PUBLIC hip::host)
-
   # On Cray systems the MPI wrapper (CC) handles MPI includes implicitly,
   # but HIP files are compiled with amdclang++ which needs explicit paths.
   if(NOT MPI_CXX_INCLUDE_DIRS AND DEFINED ENV{CRAY_MPICH_DIR})
@@ -357,55 +275,18 @@ if(HIP_ON)
   if(MPI_CXX_INCLUDE_DIRS)
     target_include_directories(iPIC3Dlib PUBLIC ${MPI_CXX_INCLUDE_DIRS})
   endif()
-
-  target_compile_options(iPIC3Dlib PUBLIC -fgpu-rdc)
-  # PRIVATE: HIP RDC linking is resolved inside the shared library;
-  # leaking --hip-link to the CXX executable causes the Cray wrapper
-  # to inject GPU offload registration code we don't want.
-  target_link_options(iPIC3Dlib PRIVATE -fgpu-rdc --hip-link)
-
-  set_property(TARGET iPIC3Dlib PROPERTY HIP_ARCHITECTURES ${HIP_ARCH})
-else()
-  enable_language(CUDA)
-
-  if(CUDA_ARCH LESS 75)
-    message(FATAL_ERROR "CUDA_ARCH=${CUDA_ARCH} is too low. Minimum 75 is required.")
-  endif()
-
-  set_target_properties(iPIC3Dlib PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
-  set_property(TARGET iPIC3Dlib PROPERTY CUDA_ARCHITECTURES ${CUDA_ARCH})
-  set_property(TARGET iPIC3Dlib PROPERTY CUDA_STANDARD 17)
-  set_property(TARGET iPIC3Dlib PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
-  set_property(TARGET iPIC3Dlib PROPERTY LINK_OPTIONS "$<$<NOT:$<LINK_LANG_AND_ID:CXX,NVHPC>>:-fno-lto>")
-
-  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo")
 endif()
 
 # PUBLIC: the executable opens profiler regions too (iPIC3D.cpp)
 include("${CMAKE_SOURCE_DIR}/cmake/Profiling.cmake")
 target_link_libraries(iPIC3Dlib PUBLIC ipic3d_profiling)
 
-set(include_path ${INCLUDE_CODE_DIR})
-# CUDA header files
-list(APPEND include_path ${INCLUDE_CODE_DIR}/CUDA)
-list(APPEND include_path ${INCLUDE_CODE_DIR}/dataAnalysis)
-list(APPEND include_path ${INCLUDE_CODE_DIR}/dataAnalysis/GMM)
-list(APPEND include_path ${INCLUDE_CODE_DIR}/dataAnalysis/Histogram)
-if(NOT HIP_ON)
-  list(APPEND include_path ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-else()
-  list(APPEND include_path ${INCLUDE_CODE_DIR}/hip)
-endif()
-
-target_include_directories(
-  iPIC3Dlib
-  PUBLIC ${include_path}
-  )
+target_include_directories(iPIC3Dlib PUBLIC ${IPIC3D_SOLVER_INCLUDES})
 
 if(TARGET iPICAdaptor)
   # The adaptor includes the field containers and therefore needs the same
   # project/GPU headers even though its own source is ordinary C++.
-  target_include_directories(iPICAdaptor PRIVATE ${include_path})
+  target_include_directories(iPICAdaptor PRIVATE ${IPIC3D_SOLVER_INCLUDES})
   target_link_libraries(iPICAdaptor PRIVATE MPI::MPI_CXX)
 endif()
 
@@ -462,10 +343,6 @@ if (BUILD_SHARED_LIBS)
   install(TARGETS iPIC3Dlib)
 endif()
 
-
-if(HIP_ON)
-target_compile_definitions(iPIC3Dlib PUBLIC HIPIFLY)
-endif()
 
 if(USE_ADIOS2)
   target_compile_definitions(iPIC3Dlib PUBLIC USE_ADIOS2)
@@ -530,10 +407,7 @@ target_include_directories(iPIC3Dlib PRIVATE "${IPIC3D_BUILD_INFO_DIR}")
 #
 
 # Particle solver
-add_executable(
-  iPIC3D
-  ${SOURCE_CODE_DIR}/iPIC3D.cpp
-  )
+add_executable(iPIC3D "${IPIC3D_SRC}/ipic3d/iPIC3D.cpp")
 
 target_link_libraries(
   iPIC3D

@@ -177,6 +177,13 @@ static int runSimulation(int argc, char** argv) {
   timing.markEnd();
   timing.printSummary();
   profiling::reportStageTimers(timing.steadyCycles());
+#if defined(IPIC3D_TIME_RANKS)
+  // Benchmark builds do not create the simulation output directory.
+  if (!profiling::writeRankReport(
+          BenchmarkConfig::DISK_OUTPUT_ENABLED ? KCode.getSaveDirName() : ".",
+          KCode.FirstCycle()))
+    return 1;
+#endif
   return 0;
 }
 

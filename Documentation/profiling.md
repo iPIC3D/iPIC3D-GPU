@@ -52,15 +52,20 @@ Durations are the maximum over the ranks; the cycle lines and their statistics a
 
 ## Profiler
 
-The code is divided into named [regions](#regions): the stages of the cycle and their parts, down to a Krylov iteration, a halo exchange or the mover of one species. Three independent CMake options each compile a backend in:
+The profiler divides the solver into named [regions](#regions), from a whole cycle down to a Krylov iteration, halo exchange or species mover. Combine these options at build time.
 
-| Option | Backend |
+| CMake option | Output |
 |---|---|
-| `PROFILING=ON` | Each region is an NVTX range on a CUDA build ([Nsight](#nsight-systems-and-nsight-compute-cuda)), a ROCTX range on a HIP build ([rocprofv3](#rocprofv3-hip)) |
-| `CRAYPAT=ON` | [CrayPat](#craypat) records only the steady state |
-| `TIME_TASKS=ON` | [Stage timers](#stage-timers): the host time of each region, printed at the end |
+| `PROFILING=ON` | NVTX ranges on CUDA ([Nsight](#nsight-systems-and-nsight-compute-cuda)) or ROCTX ranges on HIP ([rocprofv3](#rocprofv3-hip)) |
+| `CRAYPAT=ON` | [CrayPat](#craypat) recording of the steady state |
+| `TIME_TASKS=ON` | [Stage statistics](#stage-timers) across ranks, printed by rank 0 |
+| `TIME_RANKS=ON` | [Phase totals, per-step and per-call statistics](#per-rank-stage-timers) in one CSV per rank |
 
-They can be combined. All three are `OFF` by default: the regions then compile to nothing and cost nothing. [Benchmark modes](building.md#benchmark-modes) 1 and 2 turn the stage timers on, and mode 2 turns the other two off. The [build signature](running.md#build-and-run-record) records them.
+All four options default to `OFF`. [Benchmark modes](building.md#benchmark-modes) 1 and 2 enable `TIME_TASKS`. Mode 2 disables `PROFILING` and `CRAYPAT`. The [build signature](running.md#build-and-run-record) records the effective options.
+
+`TIME_RANKS` works alongside `TIME_TASKS`, `PROFILING` and `CRAYPAT`. The CSV keeps all three windows even when an external tool records only the steady state. Compare that capture with the CSV's `steady` rows. For load imbalance measurements, run again without external tools. The timers include time spent tracing, replaying kernels and flushing profiler data.
+
+With all four options off, an optimized build has no profiler calls, counters or API wrappers. The normal [run log](#timing-in-the-run-log) and its timing boundaries remain active.
 
 A region measures the host thread that opens it. The mover of each species runs on its own thread (`iPIC3D mover`), the data analysis on `iPIC3D analysis` and the deferred output on `iPIC3D output`; the tracing tools show these names.
 
@@ -76,7 +81,8 @@ nsys stats --report nvtx_gpu_proj_sum report.0.nsys-rep  # GPU time of the work 
 With Slurm, name the reports with `%q{SLURM_PROCID}`.
 
 - The ranges belong to the NVTX domain `iPIC3D`. An indexed region carries its index (the cycle, the species, the Krylov iteration) as the NVTX payload.
-- The build calls `cudaProfilerStart` and `cudaProfilerStop` at the start and the end of the steady state. `nsys profile --capture-range=cudaProfilerApi --capture-range-end=stop` records only the steady state. Nsys's default end, `stop-shutdown`, ends the run there instead.
+- For steady-state capture, use `--capture-range=cudaProfilerApi --capture-range-end=stop` together. The default `stop-shutdown` can terminate the solver at `cudaProfilerStop`, before finalization, the `TIME_TASKS` summary and the `TIME_RANKS` CSVs.
+- The `CycleLoop` phase includes `cudaProfilerStart`. The `Finalization` phase includes `cudaProfilerStop`, which can take time to flush the trace. The narrower `Finalize` region measures the solver's `Finalize` call alone.
 - `ncu --profile-from-start off` profiles only the kernels of the steady state. `ncu --nvtx --nvtx-include "iPIC3D@MaxwellImage/"` profiles only the kernels launched in a region. Add `-c <count>` to limit the number of kernels.
 
 ### rocprofv3 (HIP)
@@ -116,11 +122,71 @@ Stage CleaningIteration           5.36       3.056       3.056       3.057      
 
 - The time of a region is its host wall time, the regions it contains included, summed over its calls and over the threads that ran it. The movers of the species run in parallel, so `Mover` can exceed the cycle.
 - `calls/cycle`, `min ms`, `mean ms` and `max ms` cover the steady state: calls and milliseconds per cycle, minimum, mean and maximum over the ranks.
-- `std ms` is the standard deviation of the milliseconds per cycle over the steady-state cycles, root mean square over the ranks. A region that does not run every cycle, such as the data analysis, an output or a divergence cleaning, has a large one; so does `SteadyState`, which ends once.
+- `std ms` is the standard deviation of the milliseconds per cycle over the steady-state cycles, root mean square over the ranks. Skipped cycles contribute zero. The single `SteadyState` interval has no per-cycle samples, so its `std ms` is zero. Use `Cycle` for step variability.
 - `run max s` covers the whole run, in seconds, maximum over the ranks.
 - A call counts when it ends: one that runs across an edge of the steady state, such as an output job on its writer thread, counts on the side where it ends.
 
-A region costs two clock reads and two atomic additions per call, about 35 ns, and no synchronisation or MPI call. At the end of each steady-state cycle the main thread reads the totals of the regions once, in about 0.1 µs; the report at the end makes seven `MPI_Reduce` calls. A 2D GEM run of 150 regions per 16 ms cycle ran 0.07 % slower, within the run-to-run spread.
+With `TIME_TASKS` alone, each region uses two clock reads, a window lookup and two atomic additions. The main thread reads the steady totals once per cycle. The final report uses seven `MPI_Reduce` calls.
+
+### Per-rank stage timers
+
+Configure with `-DTIME_RANKS=ON`, rebuild and run the usual MPI command. Each rank writes `timing-from-<first-cycle>-rank-<rank>.csv` after solver finalization. Look in `SaveDirName` for normal runs and the launch directory for benchmark modes 1 and 2. Restarting from a different cycle preserves the earlier files. Repeating the same starting cycle overwrites them.
+
+Filter by `window` and `region` to compare ranks. The three windows overlap.
+
+| Window | Scope | Example |
+|---|---|---|
+| `run` | Whole invocation, totals and per-call statistics | `Program` equals `Startup` + `CycleLoop` + `Finalization` |
+| `loop` | All time steps, including the first | `Cycle` gives the mean and standard deviation including warm-up |
+| `steady` | Time steps after the first | `FieldSolveE` gives steady-state field solve statistics |
+
+The three **main-thread phases** share the run timer's timestamps. `Startup` includes initialization, analysis setup and initial moments. `CycleLoop` includes the cycles, between-step work and existing GPU drains and MPI barriers. `Finalization` includes analysis teardown and the solver's `Finalize` call. The narrower `Init` and `Finalize` regions remain available.
+
+For each duration below, `*_ns` is the integer total on this rank. Each row gives two ways to measure variability.
+
+| Columns | Samples |
+|---|---|
+| `*_mean_ns`, `*_std_ns` | One sample per time step. Sum the region's calls within a step and count a skipped step as zero. |
+| `*_call_mean_ns`, `*_call_std_ns` | One sample per execution of the region. Skipped steps add no samples. Multiple executions in a step count separately. |
+
+For example, if `WriteFields` runs twice in eight steps and takes 6 ms and 10 ms, its host mean is 2 ms per step and 8 ms per call. For `Mover`, each species contributes a separate call. `mpi_wait_call_mean_ns` averages MPI wait time over those region calls, including calls with no MPI wait.
+
+A call counts in the window where it ends. Both standard deviations use the sample formula and are zero with fewer than two samples. A mean with no samples is zero. The `run` rows and the single `SteadyState` span have `steps=0` and still report per-call statistics.
+
+| Column | Host time on the thread running the region |
+|---|---|
+| `host_ns` | Total elapsed time, including child regions |
+| `compute_other_ns` | Remainder after subtracting the four columns below, including CPU work, kernel launches, I/O, implicit stalls and scheduling |
+| `mpi_ns` | Sends, receives, request setup, tests and data collectives, including time waiting inside a collective |
+| `mpi_wait_ns` | Explicit MPI waits and blocking barriers, which can also advance transfers |
+| `gpu_wait_ns` | Host synchronization on a CUDA or HIP stream, event or device |
+| `task_wait_ns` | Waiting for futures and joining worker threads |
+
+To compare phases and steady cycle times in milliseconds across ranks, run this from the launch directory. Adjust `data` and the first cycle for your run.
+
+```sh
+python3 - <<'PYTHON'
+import csv
+from pathlib import Path
+
+print("rank startup_ms loop_ms finalization_ms steady_mean_ms steady_std_ms")
+for path in sorted(Path("data").glob("timing-from-0-rank-*.csv")):
+    with path.open() as f:
+        rows = {(r["window"], r["region"]): r for r in csv.DictReader(f)}
+    cycle = rows["steady", "Cycle"]
+    phases = [rows["run", p]["host_ns"] for p in ("Startup", "CycleLoop", "Finalization")]
+    times = phases + [cycle["host_mean_ns"], cycle["host_std_ns"]]
+    print(cycle["rank"], *(f"{float(t)/1e6:.3f}" for t in times))
+PYTHON
+```
+
+Avoid adding parent and child rows or overlapping worker times. **A host wait can overlap useful work** on the GPU, network or another thread. Use a device trace from [Nsight](#nsight-systems-and-nsight-compute-cuda) or [rocprofv3](#rocprofv3-hip) to measure kernel execution and GPU idle intervals.
+
+`TIME_RANKS` reads the clock twice per intercepted call and accumulates the duration on the calling thread. Regions snapshot these counters at entry and exit and update fixed-size totals and sums of squares. The main thread samples totals once per steady cycle. Memory use is independent of the number of cycles. Rank timing adds no MPI calls, GPU events, synchronization points or in-loop file writes. Both reports share the same region totals when enabled together.
+
+To measure the cost on your system, alternate otherwise identical Release builds with `TIME_RANKS` off and on. Use `BENCHMARK_MODE=0` and leave the other three options off. Compare the logged `Steady state` duration divided by the steady cycle count. Also time the full MPI command to include CSV output, which occurs after `Total execution` stops.
+
+Keep normal calls such as `MPI_Allreduce` and `cudaStreamSynchronize` in solver code. With `TIME_RANKS` enabled, CMake pre-includes [RankTimingCalls.h](../src/include/RankTimingCalls.h). This header lists and redirects the timed calls on the host. Unlisted calls such as MPI-IO count toward `compute_other_ns`.
 
 ### Regions
 
@@ -128,7 +194,7 @@ A region costs two clock reads and two atomic additions per call, about 35 ns, a
 
 | Group | Regions |
 |---|---|
-| Run | `Init` (`InitInput`, `InitSelectDevice`, `InitFields`, `InitParticles`, `InitOutput`, `InitDevice`), `InitialMoments`, `SteadyState`, `Cycle` *(cycle)*, `Finalize` (with `FinalizeOutput`, `FinalizeDevice`) |
+| Run | `Program` (`Startup`, `CycleLoop`, `Finalization` with `TIME_RANKS`), `Init` (`InitInput`, `InitSelectDevice`, `InitFields`, `InitParticles`, `InitOutput`, `InitDevice`), `InitialMoments`, `SteadyState`, `Cycle` *(cycle)*, `Finalize` (with `FinalizeOutput`, `FinalizeDevice`) |
 | Cycle stages | `ParticleCountLog`, `AnalysisPrepare`, `HeatFlux`, `AnalysisStart`, `FieldSolveE`, `ProbeSample`, `AnalysisWait`, `MoverLaunch`, `Output`, `ProbeSync`, `ParticleExchange`, `FieldSolveB`, `MomentsAwait`, `ProbeCollect`, `OutputCopy` |
 | Field solver | `PoissonCorrection`, `MaxwellSource`, `MaxwellSolve` with `EigenvalueEstimate` (Chebyshev bounds) and `KrylovIteration` *(iteration)*, `CleaningIteration` *(iteration)* of the ∇·E and ∇·B cleaning solves, `KrylovReduce` (stream wait and `MPI_Allreduce` of the dot products of every solve), `MaxwellImage`, `CleaningImage`, `Preconditioner`, `SmoothE`, `FinishE`, `Faraday`, `DivBCleaning`, `HaloExchange`, `HaloBegin`, `HaloEnd` |
 | Moments | `MomentKernelsWait`, `MomentHalo`, `DerivedMoments`, `HatFunctions` |

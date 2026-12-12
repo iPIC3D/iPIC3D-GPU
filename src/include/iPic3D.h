@@ -258,6 +258,7 @@ public:
 
   void Finalize();
 
+  const std::string& getSaveDirName() const { return SaveDirName; }
   int FirstCycle() { return (first_cycle); }
   int get_myrank() { return (myrank); }
   int LastCycle();

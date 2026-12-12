@@ -138,6 +138,12 @@ void Timing::endLoop() {
     steadyRegion_.stop();
     profiling::recordSteadyState(false);
   }
+#if defined(IPIC3D_TIME_RANKS)
+  if (steadyCycles_ == 0)
+    profiling::StageTimer::mark(false); // leave warm-up on short runs
+  phase_.stop(loopEnd_);
+  phase_.start(profiling::Region::Finalization, loopEnd_);
+#endif
 }
 
 void Timing::printSummary() const {

@@ -976,6 +976,17 @@ void runTests(const char* deck, const std::string& folder) {
 //  The MPI calls the probes could make, counted (the profiling interface)
 // =========================================================================
 
+// Export the MPI symbols that the solver's timing wrappers call.
+#if defined(IPIC3D_TIME_RANKS)
+#undef MPI_Send_init
+#undef MPI_Recv_init
+#undef MPI_Startall
+#undef MPI_Waitall
+#undef MPI_Allreduce
+#undef MPI_Barrier
+#undef MPI_Bcast
+#endif
+
 extern "C" {
 int MPI_Comm_dup(MPI_Comm comm, MPI_Comm* newComm) {
   calls += countCalls;

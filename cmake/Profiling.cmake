@@ -1,22 +1,5 @@
-# The backends of the profiler (src/include/Profiler.h), chosen at compile
-# time by three independent options:
-#
-#   PROFILING   the profiler regions are NVTX ranges on a CUDA build (the NVTX3
-#               headers of the CUDA toolkit; cudaProfilerStart/Stop bound the
-#               steady-state cycles) and ROCTX ranges on a HIP build
-#               (rocprofiler-sdk-roctx, else the legacy roctracer roctx64, of
-#               the ROCm of the HIP compiler)
-#   CRAYPAT     CrayPat records only the steady-state cycles: PAT_record from
-#               pat_api.h and the API stub library of perftools
-#               (perftools-base sets CRAYPAT_ROOT); pat_run supplies the
-#               PAT_record that runs
-#   TIME_TASKS  host stage timers, reported at the end of the run
-#
-# The INTERFACE target ipic3d_profiling carries their compile definitions,
-# include paths and libraries; with the three options off it is empty and the
-# profiler compiles to nothing. BENCHMARK_MODE 1 and 2 set TIME_TASKS on, and
-# 2 sets the other two off (CMakeLists.txt). Included after the device
-# language is enabled.
+# Compile settings shared by the solver and executable. Include after the
+# device language is enabled and benchmark overrides have been applied.
 
 add_library(ipic3d_profiling INTERFACE)
 set(IPIC3D_PROFILER_BACKEND "none")
@@ -107,4 +90,11 @@ endif()
 
 if(TIME_TASKS)
   target_compile_definitions(ipic3d_profiling INTERFACE IPIC3D_TIME_TASKS)
+endif()
+
+if(TIME_RANKS)
+  target_compile_definitions(ipic3d_profiling INTERFACE IPIC3D_TIME_RANKS)
+  # Apply the same aliases in every translation unit, including inline code.
+  target_compile_options(ipic3d_profiling INTERFACE
+    "$<$<COMPILE_LANGUAGE:CXX,CUDA,HIP>:SHELL:-include RankTimingCalls.h>")
 endif()

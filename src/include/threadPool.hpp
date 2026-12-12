@@ -66,6 +66,9 @@ public:
       stop = true;
     }
     condition.notify_all();
+#if defined(IPIC3D_TIME_RANKS)
+    profiling::ActivityTimer wait(profiling::HostActivity::TaskWait);
+#endif
     for (std::thread& worker : workers)
       worker.join();
   }
@@ -89,6 +92,9 @@ template <typename Future>
 auto awaitTask(Future& future, const std::string& task)
     -> decltype(future.get()) {
   try {
+#if defined(IPIC3D_TIME_RANKS)
+    profiling::ActivityTimer wait(profiling::HostActivity::TaskWait);
+#endif
     return future.get();
   } catch (const std::exception& error) {
     throw std::runtime_error(task + ": " + error.what());

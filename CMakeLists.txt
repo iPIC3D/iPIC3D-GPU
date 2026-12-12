@@ -69,8 +69,7 @@ option(HIP_ON "Use HIP" OFF) # Set it to OFF if you want to use CUDA, ON for HIP
 set(CUDA_ARCH "75" CACHE STRING "CUDA compute capability to compile for (minimum 75)")
 set(HIP_ARCH "gfx90a" CACHE STRING "HIP GPU architecture to compile for, a wave64 one as WARP_SIZE is 64 on HIP (e.g. gfx90a, gfx942)")
 
-# The profiler (src/include/Profiler.h, cmake/Profiling.cmake): each option
-# compiles one backend in; with all three off the profiler compiles to nothing
+# Profiler backends and reports (src/include/Profiler.h, cmake/Profiling.cmake)
 option(PROFILING
        "Profiler regions as NVTX ranges (CUDA build) or ROCTX ranges (HIP build)"
        OFF)
@@ -79,6 +78,8 @@ option(CRAYPAT "CrayPat records only the steady-state cycles (under pat_run)"
 option(TIME_TASKS
        "Host stage timers of the profiler regions, reported at the end of the run"
        OFF)
+option(TIME_RANKS
+       "Write phase totals, per-step and per-call statistics for each MPI rank" OFF)
 set(BENCHMARK_MODE "0" CACHE STRING
   "Benchmark mode: 0=normal, 1=disable disk output and related D2H copies, with the stage timers (TIME_TASKS), 2=also disable data analysis, macrocell spectra, heat flux, and the NVTX/ROCTX ranges and CrayPat (PROFILING, CRAYPAT)"
   )
@@ -87,9 +88,8 @@ if(NOT "${BENCHMARK_MODE}" MATCHES "^[012]$")
   message(FATAL_ERROR
           "BENCHMARK_MODE must be 0, 1, or 2; got '${BENCHMARK_MODE}'")
 endif()
-# The benchmark modes build with the stage timers, and mode 2 without the
-# other profiler backends, whatever the options say; their cached values stay
-# for the other modes
+# Both benchmark modes enable TIME_TASKS and leave TIME_RANKS optional.
+# Mode 2 disables tracing without changing the cached options.
 if(BENCHMARK_MODE GREATER 0)
   set(TIME_TASKS ON)
 endif()
@@ -499,7 +499,7 @@ endif()
 set(ipic3d_build_options "${ipic3d_device_option}")
 foreach(opt BENCHMARK_MODE USE_OPENMP USE_HDF5
             USE_PHDF5 USE_ADIOS2 USE_CATALYST USE_BATSRUS PROFILING CRAYPAT
-            TIME_TASKS GPU_CYCLE_DIAGNOSTICS PARTICLE_ARRAY_HEADROOM
+            TIME_TASKS TIME_RANKS GPU_CYCLE_DIAGNOSTICS PARTICLE_ARRAY_HEADROOM
             PARTICLE_ARRAY_RESIZE_THRESHOLD PARTICLE_ARRAY_RESIZE_FACTOR)
   string(APPEND ipic3d_build_options " ${opt}=${${opt}}")
 endforeach()
@@ -631,6 +631,7 @@ message(STATUS "  BATSRUS coupling            : ${USE_BATSRUS}")
 message(STATUS "  Profiler ranges             : ${PROFILING}  (${IPIC3D_PROFILER_BACKEND})")
 message(STATUS "  CrayPat steady-state window : ${CRAYPAT}")
 message(STATUS "  Stage timers                : ${TIME_TASKS}")
+message(STATUS "  Per-rank timing reports     : ${TIME_RANKS}")
 message(STATUS "  Benchmark mode              : ${BENCHMARK_MODE}  (0=normal, 1=no output + stage timers, 2=no output/analysis/heat flux/ranges/CrayPat + stage timers)")
 message(STATUS "  Particle arrays             : ${PARTICLE_ARRAY_HEADROOM} x count, grown to ${PARTICLE_ARRAY_RESIZE_FACTOR} x count when ${PARTICLE_ARRAY_RESIZE_THRESHOLD} x count reaches the capacity")
 message(STATUS "  Unit tests                  : ${BUILD_UTESTS}")

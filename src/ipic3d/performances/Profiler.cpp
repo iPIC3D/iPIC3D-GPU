@@ -16,13 +16,20 @@
 #if defined(IPIC3D_CRAYPAT)
 #include <pat_api.h>
 #endif
-#if defined(IPIC3D_TIME_TASKS)
+#if defined(IPIC3D_TIME_TASKS) || defined(IPIC3D_TIME_RANKS)
 #include "MPIdata.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#endif
+#if defined(IPIC3D_TIME_TASKS)
 #include <mpi.h>
+#endif
+#if defined(IPIC3D_TIME_RANKS)
+#include <fstream>
+#include <iomanip>
 #endif
 
 namespace profiling {
@@ -53,109 +60,162 @@ void CrayPat::record(bool on) noexcept {
 }
 #endif
 
-#if defined(IPIC3D_TIME_TASKS)
+#if defined(IPIC3D_TIME_TASKS) || defined(IPIC3D_TIME_RANKS)
 
 namespace {
 
-/** The time and the calls of every region, added by any thread. Static
- *  storage: zero before the first region. */
-std::atomic<std::int64_t> totalNanoseconds[kRegionCount];
-std::atomic<std::int64_t> totalCalls[kRegionCount];
+#if defined(IPIC3D_TIME_RANKS)
+// CSV order: host time, remaining host work, then the explicit activities.
+constexpr unsigned kTimeCount = 2 + kHostActivities;
+#else
+constexpr unsigned kTimeCount = 1;
+#endif
+using Times = std::array<std::int64_t, kTimeCount>;
 
-/** The totals of every region at an instant. */
-struct Totals {
-  std::int64_t nanoseconds[kRegionCount];
-  std::int64_t calls[kRegionCount];
-};
-
-Totals totals() {
-  Totals t;
-  for (int r = 0; r < kRegionCount; ++r) {
-    t.nanoseconds[r] = totalNanoseconds[r].load(std::memory_order_relaxed);
-    t.calls[r] = totalCalls[r].load(std::memory_order_relaxed);
-  }
-  return t;
+double sampleMean(std::int64_t total, std::int64_t count) {
+  return count ? static_cast<double>(total) / count : 0.0;
 }
 
-/** The totals at the start and the end of the steady state. */
-Totals steadyStart{}, steadyEnd{};
+double sampleVariance(std::int64_t total, double squares, std::int64_t count) {
+  if (count < 2)
+    return 0.0;
+  return std::max(0.0, squares - sampleMean(total, count) * total) /
+         (count - 1);
+}
 
-/** The time of every region in each steady-state cycle: the totals at the
- *  start of the current cycle, the time of the last cycle that ended, and the
- *  sum of the squared times of the cycles before it. A cycle's time joins the
- *  sum when the next one ends, or with the rest of the steady state after the
- *  last cycle, so that the cycles add up to the steady state. */
-std::int64_t cycleStartNanoseconds[kRegionCount];
-std::int64_t cycleNanoseconds[kRegionCount];
-double cycleSquaresSum[kRegionCount];
+struct RegionTotals {
+  std::atomic<std::int64_t> other{0}, calls{0};
+#if defined(IPIC3D_TIME_RANKS)
+  std::atomic<std::int64_t> activity[kHostActivities]{};
+  std::atomic<double> callSquares[kTimeCount]{};
 
-/** Add the time of the last cycle that ended to the sum of the squares (0 at
- *  first: no cycle ended). */
-void addCycleSquares() {
-  for (int r = 0; r < kRegionCount; ++r) {
-    const double ns = static_cast<double>(cycleNanoseconds[r]);
-    cycleSquaresSum[r] += ns * ns;
+  // Concurrent workers can close the same region. C++17 has no floating
+  // point fetch_add, and squared nanoseconds can overflow a 64-bit integer.
+  void addCallSquare(std::size_t i, std::int64_t ns) noexcept {
+    const double square = static_cast<double>(ns) * ns;
+    auto& sum = callSquares[i];
+    double previous = sum.load(std::memory_order_relaxed);
+    while (!sum.compare_exchange_weak(previous, previous + square,
+                                      std::memory_order_relaxed)) {
+    }
   }
+#endif
+
+  Times times() const {
+    // Sum disjoint counters so a worker closing during the sample cannot
+    // produce a negative residual. Each counter is read only once.
+    Times result{other.load(std::memory_order_relaxed)};
+#if defined(IPIC3D_TIME_RANKS)
+    result[1] = result[0];
+    for (unsigned i = 0; i < kHostActivities; ++i) {
+      result[i + 2] = activity[i].load(std::memory_order_relaxed);
+      result[0] += result[i + 2];
+    }
+#endif
+    return result;
+  }
+};
+
+// Each call updates only the window it observes at close. Isolate the first
+// cycle so all-step statistics can include it without setup or teardown work.
+RegionTotals steady[kRegionCount]{}, outside[kRegionCount]{};
+#if defined(IPIC3D_TIME_RANKS)
+RegionTotals warmup[kRegionCount]{};
+#endif
+std::atomic<RegionTotals*> active{outside};
+
+struct CycleStats {
+  std::int64_t lastStart = 0, lastEnd = 0;
+  double sumSquares = 0;
+
+  void sample(std::int64_t total) {
+    // Keep the last cycle open for work completed during the final drain.
+    const double previous = static_cast<double>(lastEnd - lastStart);
+    sumSquares += previous * previous;
+    lastStart = lastEnd;
+    lastEnd = total;
+  }
+
+  double variance(std::int64_t total, int steps, std::int64_t first = 0) const {
+    const double last = static_cast<double>(total - first - lastStart);
+    const double squares =
+        sumSquares + last * last + static_cast<double>(first) * first;
+    return sampleVariance(total, squares, steps);
+  }
+};
+CycleStats cycles[kRegionCount][kTimeCount];
+
+// SteadyState spans the entire window and closes only once.
+int stepSamples(int region, int steps) {
+  return region == static_cast<int>(Region::SteadyState) ? 0 : steps;
 }
 
 } // namespace
 
-void StageTimer::add(Region region, std::int64_t nanoseconds) noexcept {
-  const int r = static_cast<int>(region);
-  totalNanoseconds[r].fetch_add(nanoseconds, std::memory_order_relaxed);
-  totalCalls[r].fetch_add(1, std::memory_order_relaxed);
+void StageTimer::stop(Clock::time_point now) const noexcept {
+  const auto host =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_)
+          .count();
+  auto other = host;
+  auto& row = active.load(std::memory_order_relaxed)[static_cast<int>(region_)];
+#if defined(IPIC3D_TIME_RANKS)
+  // Resolve the thread-local counters once, before the atomic updates.
+  const auto activityEnd = threadActivity;
+  row.addCallSquare(0, host);
+  for (std::size_t i = 0; i < activityStart_.size(); ++i) {
+    const auto delta = activityEnd[i] - activityStart_[i];
+    if (delta) {
+      row.activity[i].fetch_add(delta, std::memory_order_relaxed);
+      row.addCallSquare(i + 2, delta);
+      other -= delta;
+    }
+  }
+  row.addCallSquare(1, other);
+#endif
+  row.other.fetch_add(other, std::memory_order_relaxed);
+  row.calls.fetch_add(1, std::memory_order_relaxed);
 }
+
+#if defined(IPIC3D_TIME_RANKS)
+void StageTimer::startWarmup() {
+  active.store(warmup, std::memory_order_relaxed);
+}
+#endif
 
 void StageTimer::mark(bool on) {
-  if (on) {
-    steadyStart = totals();
-    for (int r = 0; r < kRegionCount; ++r)
-      cycleStartNanoseconds[r] = steadyStart.nanoseconds[r];
-    return;
-  }
-  steadyEnd = totals();
-  for (int r = 0; r < kRegionCount; ++r)
-    cycleNanoseconds[r] += steadyEnd.nanoseconds[r] - cycleStartNanoseconds[r];
-  addCycleSquares();
+  active.store(on ? steady : outside, std::memory_order_relaxed);
 }
 
-void StageTimer::endCycle() {
-  addCycleSquares();
+void endSteadyCycle() {
   for (int r = 0; r < kRegionCount; ++r) {
-    const std::int64_t now =
-        totalNanoseconds[r].load(std::memory_order_relaxed);
-    cycleNanoseconds[r] = now - cycleStartNanoseconds[r];
-    cycleStartNanoseconds[r] = now;
+    const auto totals = steady[r].times();
+    for (std::size_t i = 0; i < totals.size(); ++i)
+      cycles[r][i].sample(totals[i]);
   }
 }
 
-void StageTimer::report(int steadyCycles) {
-  // run: seconds and calls; steady: ms per cycle, its variance over the
-  // cycles and calls per cycle, from the closing boundary of the steady
-  // state, before the finalisation
-  const Totals run = totals();
+#if defined(IPIC3D_TIME_TASKS)
+void reportStageTimers(int steadyCycles) {
   const double perCycle = steadyCycles > 0 ? 1.0 / steadyCycles : 0.0;
   double runSeconds[kRegionCount], runCalls[kRegionCount],
       steadyMs[kRegionCount], steadyVariance[kRegionCount],
       steadyCalls[kRegionCount];
   for (int r = 0; r < kRegionCount; ++r) {
-    runSeconds[r] = run.nanoseconds[r] / kNanosecondsPerSecond;
-    runCalls[r] = static_cast<double>(run.calls[r]);
-    const double steadyNanoseconds = static_cast<double>(
-        steadyEnd.nanoseconds[r] - steadyStart.nanoseconds[r]);
-    steadyMs[r] = steadyNanoseconds / kNanosecondsPerMs * perCycle;
-    // the variance over the cycles, (sum of the squares - n mean^2) / (n - 1),
-    // in ms^2 (rounding can leave a tiny negative sum)
-    const double squaresAboutMean =
-        std::max(0.0, cycleSquaresSum[r] -
-                          steadyNanoseconds * steadyNanoseconds * perCycle);
-    steadyVariance[r] = steadyCycles > 1
-                            ? squaresAboutMean / (steadyCycles - 1) /
-                                  (kNanosecondsPerMs * kNanosecondsPerMs)
-                            : 0.0;
-    steadyCalls[r] =
-        static_cast<double>(steadyEnd.calls[r] - steadyStart.calls[r]) *
-        perCycle;
+    const auto ns = steady[r].times()[0];
+    const auto calls = steady[r].calls.load();
+    auto runNs = ns + outside[r].times()[0];
+    auto count = calls + outside[r].calls.load();
+#if defined(IPIC3D_TIME_RANKS)
+    runNs += warmup[r].times()[0];
+    count += warmup[r].calls.load();
+#endif
+    runSeconds[r] = runNs / kNanosecondsPerSecond;
+    runCalls[r] = static_cast<double>(count);
+    steadyMs[r] = ns / kNanosecondsPerMs * perCycle;
+    steadyCalls[r] = calls * perCycle;
+    steadyVariance[r] =
+        cycles[r][0].variance(ns, stepSamples(r, steadyCycles)) /
+        (kNanosecondsPerMs * kNanosecondsPerMs);
   }
 
   const MPI_Comm comm = MPIdata::get_PicGlobalComm();
@@ -198,5 +258,77 @@ void StageTimer::report(int steadyCycles) {
 }
 
 #endif // IPIC3D_TIME_TASKS
+
+#if defined(IPIC3D_TIME_RANKS)
+bool writeRankReport(const std::string& directory, int firstCycle) {
+  const int rank = MPIdata::get_rank();
+  const std::string path = directory + "/timing-from-" +
+                           std::to_string(firstCycle) + "-rank-" +
+                           std::to_string(rank) + ".csv";
+  std::ofstream file(path);
+  constexpr const char* names[] = {"host",     "compute_other", "mpi",
+                                   "mpi_wait", "gpu_wait",      "task_wait"};
+  static_assert(std::size(names) == kTimeCount);
+  file << std::setprecision(15) << "rank,window,region,calls";
+  for (const auto* name : names)
+    file << ',' << name << "_ns";
+  file << ",steps";
+  for (const auto* name : names)
+    file << ',' << name << "_mean_ns," << name << "_std_ns";
+  for (const auto* name : names)
+    file << ',' << name << "_call_mean_ns," << name << "_call_std_ns";
+  file << '\n';
+
+  const int cycle = static_cast<int>(Region::Cycle);
+  const int steadySteps = static_cast<int>(steady[cycle].calls.load());
+  const int allSteps =
+      steadySteps + static_cast<int>(warmup[cycle].calls.load());
+  for (int r = 0; r < kRegionCount; ++r) {
+    Times totals{};
+    std::array<double, kTimeCount> callSquares{};
+    std::int64_t calls = 0;
+    // Each successive window includes the preceding one.
+    auto write = [&](const char* window, const RegionTotals& row, int steps) {
+      const auto added = row.times();
+      calls += row.calls.load();
+      file << rank << ',' << window << ',' << kRegionNames[r] << ',' << calls;
+      for (std::size_t i = 0; i < totals.size(); ++i) {
+        totals[i] += added[i];
+        file << ',' << totals[i];
+      }
+      steps = stepSamples(r, steps);
+      file << ',' << steps;
+      for (std::size_t i = 0; i < totals.size(); ++i) {
+        const auto first = &row == &warmup[r] ? added[i] : 0;
+        const double variance = cycles[r][i].variance(totals[i], steps, first);
+        file << ',' << sampleMean(totals[i], steps) << ','
+             << std::sqrt(variance);
+      }
+      for (std::size_t i = 0; i < totals.size(); ++i) {
+        callSquares[i] += row.callSquares[i].load(std::memory_order_relaxed);
+        const double variance =
+            sampleVariance(totals[i], callSquares[i], calls);
+        file << ',' << sampleMean(totals[i], calls) << ','
+             << std::sqrt(variance);
+      }
+      file << '\n';
+    };
+    write("steady", steady[r], steadySteps);
+    write("loop", warmup[r], allSteps);
+    write("run", outside[r], 0);
+  }
+  file.close();
+  if (!file) {
+    std::fprintf(stderr, "Rank %d could not write timing report %s\n", rank,
+                 path.c_str());
+    return false;
+  }
+  if (rank == 0)
+    std::printf("Per-rank stage timers: %s/timing-from-%d-rank-<rank>.csv\n",
+                directory.c_str(), firstCycle);
+  return true;
+}
+#endif
+#endif // stage timers
 
 } // namespace profiling

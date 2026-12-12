@@ -50,6 +50,7 @@ cmake -DPROFILING=ON ..                             # NVTX/ROCTX ranges for Nsig
 | `PROFILING` | `OFF` | [Profiler](profiling.md#profiler) regions as NVTX ranges (CUDA) or ROCTX ranges (HIP) |
 | `CRAYPAT` | `OFF` | CrayPat records only the steady-state cycles; needs `perftools-base` loaded. See [CrayPat](profiling.md#craypat) |
 | `TIME_TASKS` | `OFF` | Host [stage timers](profiling.md#stage-timers) of the profiler regions, printed at the end of the run; on in [benchmark modes](#benchmark-modes) 1 and 2 |
+| `TIME_RANKS` | `OFF` | [Phase totals, per-step and per-call statistics](profiling.md#per-rank-stage-timers), written once per rank at run end |
 | `BENCHMARK_MODE` | `0` | See [below](#benchmark-modes) |
 | `PARTICLE_ARRAY_HEADROOM` | `1.3` | Initial capacity of the device particle arrays, times the particle count; above 1, and it may be below `PARTICLE_ARRAY_RESIZE_THRESHOLD`. See [Memory](architecture.md#memory) |
 | `PARTICLE_ARRAY_RESIZE_THRESHOLD` | `1.2` | The arrays grow when the particle count times this reaches their capacity; above 1 |
@@ -79,5 +80,7 @@ The field solver, the mover and the moments run on the GPU. OpenMP parallelises 
 | Level | Effect |
 |---|---|
 | `0` | Normal build |
-| `1` | No disk output, no [probes](output.md#probes) and no output copies to the host. Data analysis and heat flux still compute. The [stage timers](profiling.md#stage-timers) are on, whatever `TIME_TASKS` says |
-| `2` | Level 1, and no data analysis, macrocell spectra or heat-flux calculation. Of the [profiler](profiling.md#profiler) only the stage timers remain: `PROFILING` and `CRAYPAT` are ignored, with a warning |
+| `1` | No simulation files, no [probes](output.md#probes) and no output copies to the host. Data analysis and heat flux still compute. The [stage timers](profiling.md#stage-timers) are on, whatever `TIME_TASKS` says |
+| `2` | Level 1, and no data analysis, macrocell spectra or heat-flux calculation. `PROFILING` and `CRAYPAT` are ignored with a warning |
+
+Both modes allow [`TIME_RANKS=ON`](profiling.md#per-rank-stage-timers). Each rank writes its timing CSV in the launch directory.

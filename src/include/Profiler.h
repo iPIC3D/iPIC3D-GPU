@@ -22,9 +22,8 @@
  *    on a CUDA build (Nsight Systems, Nsight Compute) and a ROCTX range on a
  *    HIP build (rocprofv3, rocprof); the index of an indexed region is the
  *    NVTX payload (ROCTX has none: a region keeps its one name);
- *  - StageTimer, TIME_TASKS=ON: the host wall time of every region, summed
- *    over its calls and the threads that ran it, reported at the end of the
- *    run;
+ *  - StageTimer measures inclusive host time on the calling thread. TIME_TASKS
+ *    reports rank statistics and TIME_RANKS reports local times by activity;
  *  - CrayPat, CRAYPAT=ON: the executable records only the steady-state cycles
  *    when run under pat_run.
  * A backend that is off is a class of empty inline functions: with the three
@@ -38,6 +37,10 @@
  */
 
 #include <cstdint>
+#if defined(IPIC3D_TIME_RANKS)
+#include "HostActivity.h"
+#include <string>
+#endif
 
 #if defined(IPIC3D_PROFILING_NVTX)
 #include <nvtx3/nvToolsExt.h>
@@ -46,7 +49,7 @@
 #elif defined(IPIC3D_PROFILING_ROCTX)
 #include <rocprofiler-sdk-roctx/roctx.h>
 #endif
-#if defined(IPIC3D_TIME_TASKS)
+#if defined(IPIC3D_TIME_TASKS) || defined(IPIC3D_TIME_RANKS)
 #include <chrono>
 #endif
 #include <optional>
@@ -61,6 +64,9 @@ inline constexpr const char* kRegionNames[] = {
     "Init", "InitInput", "InitSelectDevice", "InitFields", "InitParticles",
     "InitOutput", "InitDevice", "InitialMoments", "SteadyState", "Cycle",
     "Finalize", "FinalizeOutput", "FinalizeDevice",
+#if defined(IPIC3D_TIME_RANKS)
+    "Program", "Startup", "CycleLoop", "Finalization",
+#endif
     // the stages of a cycle
     "ParticleCountLog", "AnalysisPrepare", "HeatFlux", "AnalysisStart",
     "FieldSolveE", "ProbeSample", "AnalysisWait", "MoverLaunch", "Output",
@@ -125,6 +131,12 @@ enum class Region : std::uint8_t {
   Finalize,         ///< final diagnostics and checkpoint, output, GPU release
   FinalizeOutput,   ///< deferred outputs completed, output files closed
   FinalizeDevice,   ///< GPU arrays, streams and events released (deInitCUDA)
+#if defined(IPIC3D_TIME_RANKS)
+  Program,      ///< main thread through Finalize (per-rank report)
+  Startup,      ///< initialization, analysis setup and initial moments
+  CycleLoop,    ///< all cycles, including loop boundaries
+  Finalization, ///< analysis teardown and c_Solver::Finalize
+#endif
   // ---- the stages of a cycle, in loop order, opened in turn by the cycle
   //      timer (Timing::stage, runCycle in iPIC3D.cpp): kept together, from
   //      ParticleCountLog to OutputCopy (Timing.h)
@@ -344,41 +356,35 @@ using Tracer = NullTracer;
 #endif
 
 // ===========================================================================
-//  Backend: stage timers (TIME_TASKS). A Range times itself (start, stop) into
-//  the totals of its region; the totals are kept at the edges of the steady
-//  state (mark) and at the end of each of its cycles (endCycle), and printed
-//  at the end (report).
+//  Stage timers share region totals between TIME_TASKS and TIME_RANKS.
 // ===========================================================================
 
-#if defined(IPIC3D_TIME_TASKS)
+#if defined(IPIC3D_TIME_TASKS) || defined(IPIC3D_TIME_RANKS)
 
 /** The host wall time of the regions (totals and report in Profiler.cpp). */
 class StageTimer {
 public:
-  void start(Region region) noexcept {
+  using Clock = std::chrono::steady_clock;
+  void start(Region region, Clock::time_point now = Clock::now()) noexcept {
     region_ = region;
-    start_ = std::chrono::steady_clock::now();
+#if defined(IPIC3D_TIME_RANKS)
+    activityStart_ = threadActivity;
+#endif
+    start_ = now;
   }
-  void stop() const noexcept {
-    add(region_, std::chrono::duration_cast<std::chrono::nanoseconds>(
-                     std::chrono::steady_clock::now() - start_)
-                     .count());
-  }
-  /** Keep the totals at the start (on) or the end (off) of the steady
-   *  state (main thread). */
+  void stop(Clock::time_point now = Clock::now()) const noexcept;
+#if defined(IPIC3D_TIME_RANKS)
+  static void startWarmup();
+#endif
+  /** Select the window for regions closing on any thread. */
   static void mark(bool on);
-  /** The end of a steady-state cycle (main thread): the time of each region
-   *  in the cycle, for its standard deviation over the cycles. */
-  static void endCycle();
-  /** Print the totals, over the run and per steady-state cycle; collective
-   *  over the ranks of the run. */
-  static void report(int steadyCycles);
 
 private:
-  /** Add one call of a region that lasted the given time (any thread). */
-  static void add(Region region, std::int64_t nanoseconds) noexcept;
+#if defined(IPIC3D_TIME_RANKS)
+  ActivityTimes activityStart_;
+#endif
   Region region_;
-  std::chrono::steady_clock::time_point start_;
+  Clock::time_point start_;
 };
 
 #else
@@ -389,8 +395,6 @@ public:
   void start(Region) noexcept {}
   void stop() const noexcept {}
   static void mark(bool) {}
-  static void endCycle() {}
-  static void report(int) {}
 };
 
 #endif
@@ -432,7 +436,7 @@ public:
   // With every region backend off the destructor is the implicit one,
   // trivial: a Range then leaves no clean-up in the code around it
 #if defined(IPIC3D_PROFILING_NVTX) || defined(IPIC3D_PROFILING_ROCTX) ||       \
-    defined(IPIC3D_TIME_TASKS)
+    defined(IPIC3D_TIME_TASKS) || defined(IPIC3D_TIME_RANKS)
   ~Range() {
     timer_.stop();
     Tracer::pop();
@@ -494,15 +498,24 @@ inline void recordSteadyState(bool on) {
   CrayPat::record(on);
 }
 
-/** The end of a steady-state cycle, on the main thread (Timing): the stage
- *  timers keep the time of each region in the cycle. */
-inline void endSteadyCycle() { StageTimer::endCycle(); }
+#if defined(IPIC3D_TIME_TASKS) || defined(IPIC3D_TIME_RANKS)
+/** Update the per-cycle variance on the main thread. */
+void endSteadyCycle();
+#else
+inline void endSteadyCycle() {}
+#endif
 
-/** Print the stage timers, over the run and per steady-state cycle;
- *  collective over the ranks of the run. */
-inline void reportStageTimers(int steadyCycles) {
-  StageTimer::report(steadyCycles);
-}
+#if defined(IPIC3D_TIME_TASKS)
+/** Reduce stage totals across ranks and print them on rank zero. */
+void reportStageTimers(int steadyCycles);
+#else
+inline void reportStageTimers(int) {}
+#endif
+
+#if defined(IPIC3D_TIME_RANKS)
+/** Write this rank's totals after the workers have finished. */
+bool writeRankReport(const std::string& directory, int firstCycle);
+#endif
 
 } // namespace profiling
 

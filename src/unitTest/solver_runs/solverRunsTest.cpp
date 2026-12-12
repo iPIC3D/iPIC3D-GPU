@@ -597,6 +597,87 @@ std::string storeBackend(const Build& build) {
   return build.adios2 ? "adios2" : build.hdf5 ? "shdf5" : "";
 }
 
+#ifdef TEST_TIME_RANKS
+void checkRankTimers(const fs::path& data, int firstCycle, int cycles) {
+  for (int rank = 0; rank < kRanks; ++rank) {
+    const auto path = data / ("timing-from-" + std::to_string(firstCycle) +
+                              "-rank-" + std::to_string(rank) + ".csv");
+    std::ifstream in(path);
+    std::string line;
+    std::getline(in, line);
+    std::string header = "rank,window,region,calls,host_ns,compute_other_ns,"
+                         "mpi_ns,mpi_wait_ns,gpu_wait_ns,task_wait_ns,steps";
+    for (const std::string suffix : {"", "_call"})
+      for (const std::string metric : {"host", "compute_other", "mpi",
+                                       "mpi_wait", "gpu_wait", "task_wait"})
+        header +=
+            "," + metric + suffix + "_mean_ns," + metric + suffix + "_std_ns";
+    bool valid = line == header;
+    std::map<std::string, long long> cycleCalls, run;
+    bool splitReduction = false, skipped = false, repeated = false;
+    while (std::getline(in, line)) {
+      std::replace(line.begin(), line.end(), ',', ' ');
+      std::istringstream row(line);
+      std::string window, region;
+      int id, steps;
+      long long calls, wall, other, mpi, mpiWait, gpuWait, taskWait;
+      if (!(row >> id >> window >> region >> calls >> wall >> other >> mpi >>
+            mpiWait >> gpuWait >> taskWait >> steps)) {
+        valid = false;
+        break;
+      }
+      valid &= id == rank && calls >= 0 &&
+               (window == "run" || window == "loop" || window == "steady") &&
+               wall == other + mpi + mpiWait + gpuWait + taskWait;
+      const int expected = window == "run" || region == "SteadyState"
+                               ? 0
+                               : cycles - (window == "steady");
+      valid &= steps == expected;
+      const std::array totals{wall, other, mpi, mpiWait, gpuWait, taskWait};
+      auto checkStats = [&](long long count) {
+        double hostStd = 0;
+        for (std::size_t i = 0; i < totals.size(); ++i) {
+          const auto total = totals[i];
+          double mean = 0, deviation = 0;
+          valid &= (row >> mean >> deviation) && total >= 0 &&
+                   std::isfinite(deviation) && deviation >= 0 &&
+                   (count > 1 || deviation == 0) &&
+                   std::abs(mean - (count ? double(total) / count : 0)) < 0.01;
+          if (i == 0)
+            hostStd = deviation;
+        }
+        return hostStd;
+      };
+      const double stepStd = checkStats(steps);
+      const double callStd = checkStats(calls);
+      if (window == "loop" && region == "OutputCopy" && steps > 1) {
+        // The last step skips the copy. Add its zero to the call samples.
+        const double mean = double(wall) / (steps - 1);
+        const double variance =
+            callStd * callStd * (steps - 2) / (steps - 1) + mean * mean / steps;
+        skipped = calls == steps - 1 &&
+                  std::abs(stepStd - std::sqrt(variance)) < 0.01;
+      }
+      if (window == "loop" && region == "Mover")
+        repeated = calls > steps && callStd > 0;
+      if (window == "run")
+        run[region] = wall;
+      if (region == "Cycle")
+        valid &= cycleCalls.emplace(window, calls).second;
+      if (region == "KrylovReduce" && window == "steady")
+        splitReduction = mpi > 0 && gpuWait > 0;
+    }
+    check(valid && splitReduction && skipped && repeated &&
+              cycleCalls["run"] == cycles && cycleCalls["loop"] == cycles &&
+              cycleCalls["steady"] == cycles - 1 && run["Startup"] > 0 &&
+              run["Finalization"] > 0 && run["CycleLoop"] >= run["Cycle"] &&
+              run["Program"] ==
+                  run["Startup"] + run["CycleLoop"] + run["Finalization"],
+          "rank activity and cycle totals in " + path.filename().string());
+  }
+}
+#endif
+
 void testReconnection(const Build& build) {
   std::cout << "reconnection\n";
   const fs::path dir = build.work / "reconnection";
@@ -645,6 +726,9 @@ void testReconnection(const Build& build) {
           "total energy bounded: change " + sci(drift));
   }
   const fs::path data = dir / "data";
+#ifdef TEST_TIME_RANKS
+  checkRankTimers(data, 0, 12);
+#endif
   if (build.hdf5)
     check(holdsFile(data, "proc0.hdf"), "serial-HDF5 field file");
   if (build.adios2)
@@ -659,6 +743,9 @@ void testReconnection(const Build& build) {
   if (!runSolver(build, dir, kGem2D, keys + Keys{{"ncycles", "6"}}, kRanks,
                  true))
     return;
+#ifdef TEST_TIME_RANKS
+  checkRankTimers(data, 12, 6);
+#endif
   const Table next = readConserved(dir);
   check(next.finite() && next.lastCycle() == 16,
         "the restart continues the diagnostics to cycle 16, last " +

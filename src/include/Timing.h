@@ -55,10 +55,29 @@ class Timing {
 public:
   using Clock = std::chrono::steady_clock;
 
-  void markProgramStart() { programStart_ = Clock::now(); }
+  void markProgramStart() {
+    programStart_ = Clock::now();
+#if defined(IPIC3D_TIME_RANKS)
+    program_.start(profiling::Region::Program, programStart_);
+    phase_.start(profiling::Region::Startup, programStart_);
+#endif
+  }
   void markInitEnd() { initEnd_ = Clock::now(); }
-  void markLoopStart() { loopStart_ = Clock::now(); }
-  void markEnd() { end_ = Clock::now(); }
+  void markLoopStart() {
+    loopStart_ = Clock::now();
+#if defined(IPIC3D_TIME_RANKS)
+    phase_.stop(loopStart_);
+    phase_.start(profiling::Region::CycleLoop, loopStart_);
+    profiling::StageTimer::startWarmup();
+#endif
+  }
+  void markEnd() {
+    end_ = Clock::now();
+#if defined(IPIC3D_TIME_RANKS)
+    phase_.stop(end_);
+    program_.stop(end_);
+#endif
+  }
 
   /** Start a cycle: the Cycle region, indexed by its number. */
   void startCycle(int cycle);
@@ -97,6 +116,10 @@ private:
   Clock::time_point cycleStart_{}, stageStart_{};
   /// the regions of the steady state, the cycle and its stage
   profiling::Phase steadyRegion_, cycleRegion_, stageRegion_;
+#if defined(IPIC3D_TIME_RANKS)
+  // Share the run timer's timestamps so the three phases sum to Program.
+  profiling::StageTimer program_, phase_;
+#endif
   bool inSteadyState_ = false;
 
   /// the open stage, -1 for none, and the stages of the current cycle

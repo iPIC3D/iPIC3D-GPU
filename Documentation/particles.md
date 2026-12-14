@@ -28,9 +28,13 @@ Set `ParticleInitialization = host` to reproduce the previous per-cell MT19937-6
 
 | Key | Default | Description |
 |---|---|---|
-| `SortingCycle` | `0` | Sort the particles by cell every N cycles. `0` disables it |
+| `SortingCycle` | `0` | Sort the particles by cell every N cycles. `0` disables periodic sorting |
 
-On a sorting cycle the moments of the sorted particles use a cell-aware deposit kernel, and particles appended after the sort use the unsorted one. Other cycles use the unsorted kernel. Merging, the macrocell analyses, capped particle output and checkpoints sort the species they need on their own cycles.
+On a sorting cycle the moments of the sorted particles use a cell-aware deposit kernel, and particles appended after the sort use the unsorted one. Other cycles use the unsorted kernel.
+
+Macrocell analyses, capped particle output and checkpoints need the entire species sorted by cell, even with `SortingCycle = 0`. They reuse the cell ranges while the particles are unchanged. A move invalidates the ranges even if the particle count stays the same. If MPI or exosphere particles arrive after a periodic sort, the next full sort includes them.
+
+Species subject to splitting or merging keep a fresh sort at each request. Sorting can change the order within a cell, and particle control uses that order to choose particles.
 
 ## MPI exchange
 

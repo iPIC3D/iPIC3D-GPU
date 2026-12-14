@@ -10,7 +10,7 @@ Every `DataAnalysisCycle` cycles, a host thread analyses the particles while the
 | Gaussian mixture | `VelocityGMM` | A fit of each histogram, compressing the distribution into a few Gaussians |
 | Spectra | `VelocitySpectra` | (v∥, v⊥) relative to the local B, per macrocell (64 × 64 bins) |
 
-A **macrocell** is a block of cells of a rank. The macrocell analyses sort their species by cell first, and a macrocell takes the particles of its interior cells. A particle exactly on a rank face, which the sort can put in a ghost cell, is left out of them (the histogram of a rank counts it). On a planet run, the first analysis also sees the particles loaded inside the planet, which the planet step of the first cycle absorbs or moves out of the planet.
+A **macrocell** is a block of cells of a rank. The macrocell analyses use [particles sorted by cell](particles.md#sorting), and a macrocell takes the particles of its interior cells. A particle exactly on a rank face, which the sort can put in a ghost cell, is left out of them (the histogram of a rank counts it). On a planet run, the first analysis also sees the particles loaded inside the planet, which the planet step of the first cycle absorbs or moves out of the planet.
 
 ## Keys
 

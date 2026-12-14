@@ -667,6 +667,7 @@ __host__ void CellSorter::enqueueSortAsync(particleArrayCUDA* hostPtr,
                                            const grid3DCUDA& grid,
                                            uint32_t num_to_sort,
                                            cudaStream_t s) {
+  invalidateOrder();
   if (!initialized)
     return;
 
@@ -814,6 +815,7 @@ __host__ void CellSorter::finishSort(cudaStream_t s) {
     scatter_and_swap(*field);
   if (soa->trackParticleID)
     scatter_and_swap(soa->id);
+  sortedPrefix_ = num_to_sort;
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
   if (diagnostic_stage4_armed)

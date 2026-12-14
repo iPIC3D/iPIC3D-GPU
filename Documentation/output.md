@@ -174,7 +174,7 @@ With `ParticlesOutputMaxPerCell = K > 0`, a cell holding `n` particles of a spec
 
 - **Which.** A uniform random sample of the cell: each particle is written with probability `K / n`, and every set of `K` is equally likely, whatever their order on the GPU. With IDs, the same particles are written from one output to the next while the cell's population does not change.
 - **Charge.** Each written particle has its charge times `Q / Q_kept`, the charges of all and of the written particles of the cell (`n / K` for equal charges). The charge of each cell is exact: binned by cell, the density is that of the simulation; interpolated to nodes it is close but not exact, because the written particles sit elsewhere in the cell. Currents and pressures are the cell's charge times the charge-weighted means of the written particles.
-- **Cost.** The species must be sorted by cell, so a particle output cycle sorts it once more, as a checkpoint does (one sort when both fall on the same cycle). A cell's particles are written together. GPU memory: the sort's buffers, 12 bytes per particle of capacity plus three integers per cell, which a run with checkpoints or `SortingCycle` holds already; otherwise the first capped output allocates them for the rest of the run.
+- **Cost.** Capped output and a checkpoint on the same cycle share one request for [sorted particles](particles.md#sorting). They can reuse an existing full sort. A cell's particles are written together. The sort buffers take 12 bytes per particle of capacity plus three integers per cell. The first sort allocates them for the rest of the run unless periodic sorting already allocated them at startup.
 
 ## Files
 

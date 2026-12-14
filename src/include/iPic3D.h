@@ -154,8 +154,7 @@ public:
   bool MoverAwaitAndPclExchange(int cycle);
   void processPlanetParticles(int cycle);
   void injectExosphereParticles();
-  /** Sort by cell, on the GPU, the species with a nonzero entry in mask
-   *  (synchronous). */
+  /** Ensure the selected species are sorted by cell on the GPU (synchronous). */
   void sortSpecies(const std::vector<int>& mask);
   /**
    * @brief Advance the magnetic field for one cycle.
@@ -284,11 +283,10 @@ private:
   void refreshFieldForPclsDeviceBuffer(bool synchronize);
   void initCellSorter(int species);
   /**
-   * @brief Sort a species by cell on its stream, creating its sorter on first
-   * use. No kernel of the species may be in flight (the sorter may
-   * reallocate), and readers on other streams must be done.
+   * @brief Ensure full cell order on the species stream. Before a new sort,
+   * callers must protect buffer reallocation and wait for other readers.
    */
-  void sortSpeciesByCell(int species);
+  void ensureSpeciesSorted(int species);
   // Particle count control (inputs ParticleSplitting, ParticleMerging)
   /** @brief Reference counts and split geometry of the species. */
   void initParticleControl();

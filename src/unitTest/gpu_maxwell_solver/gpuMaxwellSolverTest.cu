@@ -116,6 +116,7 @@
 #include "Parameters.h"
 #include "ParticleCommInjection.h"
 #include "VCtopology3D.h"
+#include "cellSortBuffers.cuh"
 #include "cudaTypeDef.cuh"
 #include "moverKernel.cuh"
 #include "particleArrayCUDA.cuh"
@@ -3339,6 +3340,31 @@ int checkRestoredIDs(VCtopology3D& vct) {
   return bad;
 }
 
+// Exercise the staged periodic sort and the on-demand sort on the same data.
+int checkCellOrder(particleArrayCUDA& particles, Grid3DCU& grid) {
+  const grid3DCUDA mesh(&grid);
+  const uint32_t count = particles.getNOP();
+  const uint32_t prefix = count / 2;
+  CellSorter sorter;
+  sorter.init(grid.sizes().cells(), particles.getCapacity());
+  int bad = sorter.fullySorted(count);
+  sorter.sort(&particles, mesh, prefix, 0);
+  bad += !sorter.fullySorted(prefix) || sorter.fullySorted(count);
+
+  sorter.enqueueSortAsync(&particles, mesh, count, 0);
+  bad += sorter.fullySorted(prefix) || sorter.fullySorted(count);
+  sorter.finishSort(0);
+  bad += !sorter.fullySorted(count) || sorter.fullySorted(count + 1);
+  sorter.invalidateOrder();
+  bad += sorter.fullySorted(count);
+
+  sorter.sort(&particles, mesh, count, 0);
+  sorter.sort(&particles, mesh, 0, 0);
+  bad += sorter.fullySorted(count) || sorter.fullySorted(0);
+  cudaErrChk(cudaStreamSynchronize(0));
+  return bad;
+}
+
 // Use the uneven face decomposition for both initialization and refill.
 // Each cell belongs to exactly one inflow face in this fixture.
 int checkFreshLoad(ConfigFile config, VCtopology3D& vct, Grid3DCU& grid) {
@@ -3432,6 +3458,7 @@ int checkFreshLoad(ConfigFile config, VCtopology3D& vct, Grid3DCU& grid) {
     squares += (u[i] + .125) * (u[i] + .125);
   }
   bad += std::abs(sum / count) > .015 || std::abs(squares / count - .01) > .003;
+  bad += checkCellOrder(particles, grid);
 
   // A batch must reproduce the corresponding slots of the complete launch.
   ParticleSoAHost tracer(1, &col, &vct, &grid);

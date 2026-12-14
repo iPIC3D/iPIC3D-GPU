@@ -127,6 +127,7 @@ struct CellSorter {
       throw std::length_error("Cell sort requires 1 to " +
                               std::to_string(CellSort::MaxCells) +
                               " guarded cells per MPI rank");
+    invalidateOrder();
     num_cells = cells;
     const int blocks = CellSort::tiles(cells);
     buffers.cell_counts = DeviceArray<int>(num_cells);
@@ -175,10 +176,17 @@ struct CellSorter {
   __host__ void finishSort(cudaStream_t s);
 
   /**
-   * @brief Run host phases A-C sequentially for a complete synchronous sort.
+   * @brief Run host phases A-C in sequence. The scatters remain on stream s.
    */
   __host__ void sort(particleArrayCUDA* hostPtr, const grid3DCUDA& grid,
                      uint32_t num_to_sort, cudaStream_t s);
+
+  // Cell counts and starts cover this prefix on the species stream. Readers
+  // on other streams still need the producer's completion event.
+  __host__ bool fullySorted(uint32_t nop) const noexcept {
+    return sortedPrefix_ != 0 && sortedPrefix_ == nop;
+  }
+  __host__ void invalidateOrder() noexcept { sortedPrefix_ = 0; }
 
   // Accessors used by later cell-aware kernels after Stage 2 has completed.
   __host__ const int* getCellStartOffsets() const {
@@ -275,10 +283,14 @@ struct CellSorter {
    * @brief Release all GPU memory owned by this per-species sorter.
    */
   __host__ void free() {
+    invalidateOrder();
     buffers = {};
     scratch.free();
     initialized = false;
   }
+
+private:
+  uint32_t sortedPrefix_ = 0;
 };
 
 #endif // CELL_SORT_BUFFERS_CUH

@@ -353,7 +353,7 @@ void KernelProfile::buildParticles(double headroom) {
   if (order_ == Order::CellSorted) {
     cellSorter_.init(cells, pclsArrayHost_->getCapacity());
     cellSorter_.sort(pclsArrayHost_, gridCUDA_, n, stream_);
-    // the sort swapped the SoA pointers on the host (sortSpeciesByCell)
+    // Publish the SoA pointers rotated by the sort.
     pclsArrayHost_->copyToDeviceAsync(pclsArrayDevice_, stream_);
   }
   cudaErrChk(cudaStreamSynchronize(stream_));

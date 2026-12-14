@@ -61,7 +61,7 @@ The following steps run each cycle.
 | Step | Call | Work |
 |---|---|---|
 | 1 | `writeParticleNum` | Particle counts per species |
-| 2 | `DA.prepareAnalysis` | Sort for the macrocell analyses |
+| 2 | `DA.prepareAnalysis` | Ensure [cell order](particles.md#sorting) for the macrocell analyses |
 | 3 | `ScheduleHeatFlux` | Heat-flux kernels, if an output needs them |
 | 4 | `DA.startAnalysis` | Analysis thread, on a low-priority GPU stream |
 | 5 | `CalculateField` | ∇·E correction, Maxwell source, Krylov solve for E(n+θ), smoothing, boundary layers |

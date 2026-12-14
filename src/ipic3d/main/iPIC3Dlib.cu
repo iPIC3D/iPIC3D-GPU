@@ -1583,9 +1583,10 @@ void c_Solver::mergeParticles(int species, bool waitForHeatFlux) {
   cudaErrChk(cudaStreamWaitEvent(stream, eventOutputCopy, 0));
   if (waitForHeatFlux)
     cudaErrChk(cudaStreamWaitEvent(stream, heatFluxReadDoneEvt[species], 0));
-  sortSpeciesByCell(species);
+  ensureSpeciesSorted(species);
 
-  const CellSorter& sorter = cellSorters[species];
+  CellSorter& sorter = cellSorters[species];
+  sorter.invalidateOrder();
   const int numCells = sorter.getNumCells();
   particleMergingKernel<<<getGridSize(numCells * WARP_SIZE, DEFAULT_BLOCK_SIZE),
                           DEFAULT_BLOCK_SIZE, 0, stream>>>(
@@ -1630,6 +1631,8 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
 
   const auto moverReady = moverHashedReadyEvt[species];
 
+  // Splitting, moving and compacting can change cells even at unchanged NOP.
+  cellSorters[species].invalidateOrder();
   if (col->getParticleSplitting())
     splitParticles(species, cycle);
 
@@ -1970,6 +1973,7 @@ void c_Solver::reserveParticleCapacity(int species, uint32_t needed) {
   const double target =
       ParticleArrayConfig::growthTarget(particles.getCapacity(), needed);
   if (target > particles.getCapacity()) {
+    cellSorters[species].invalidateOrder();
     const auto capacity = particles.expand(target, streams[species]);
     departures_[species].reserveDiscard(capacity);
   }
@@ -2833,9 +2837,8 @@ bool c_Solver::outputCopyAsync(int cycle, bool finalCheckpoint) {
   // dedicated outputStream isolates the D->H copies from the per-species
   // streams used by the next cycle's mover/sort, so those kernels can run
   // ahead in parallel with output as long as they wait on eventOutputCopy.
-  // A checkpoint (its cell metadata) and the cap of the particles written
-  // per cell need the species sorted by cell: the cycle's sort leaves the
-  // particles that arrived unsorted. The fraction needs no sort.
+  // Checkpoints and caps need full cell ranges, including any particles
+  // appended after the periodic sort. Fraction sampling needs no sort.
   for (int s = 0; s < ns; ++s) {
     const bool sample = sampleDue && sampled[s].any();
     const bool capped = sample && col->particleOutputMaxPerCell(s) > 0;
@@ -2844,7 +2847,7 @@ bool c_Solver::outputCopyAsync(int cycle, bool finalCheckpoint) {
       cudaErrChk(cudaStreamWaitEvent(streams[s], eventOutputCopy, 0));
 
       if ((restartSync || capped) && pclsArrayHostPtr[s]->getNOP() > 0)
-        sortSpeciesByCell(s);
+        ensureSpeciesSorted(s);
 
       if (restartSync)
         copyRestartParticleCellMetadataFromDevice(s, streams[s]);
@@ -3364,19 +3367,21 @@ void c_Solver::sortParticles() {
 }
 
 /**
- * @brief Sort the particles of a species by cell on its stream.
- *
- * The sorters are created in initCUDA() only with periodic sorting
- * (SortingCycle > 0); the other callers (analysis cycles, restart output,
- * particle merging) create theirs here on first use.
+ * @brief Reuse a full sort from periodic moments, output or analysis when safe.
  */
-void c_Solver::sortSpeciesByCell(int species) {
-  profiling::Range range(profiling::Region::ParticleSort, species);
+void c_Solver::ensureSpeciesSorted(int species) {
   particleArrayCUDA* pcls = pclsArrayHostPtr[species];
   CellSorter& sorter = cellSorters[species];
+  const uint32_t nop = pcls->getNOP();
+  // The sort is unstable within a cell. Preserve the sort sequence for
+  // controlled species because splitting and merging select by particle index.
+  if (sorter.fullySorted(nop) && pclControlReference_[species] == 0)
+    return;
+
+  profiling::Range range(profiling::Region::ParticleSort, species);
   if (!sorter.initialized)
     initCellSorter(species);
-  sorter.sort(pcls, gridCUDA, pcls->getNOP(), streams[species]);
+  sorter.sort(pcls, gridCUDA, nop, streams[species]);
   // the sort swapped the SoA pointers on the host
   pcls->copyToDeviceAsync(pclsArrayCUDAPtr[species], streams[species]);
 }
@@ -3397,7 +3402,7 @@ void c_Solver::sortSpecies(const std::vector<int>& mask) {
     // before sort kernels mutate the SoA. The host sync above only waits for
     // streams[i]; outputStream is independent.
     cudaErrChk(cudaStreamWaitEvent(streams[i], eventOutputCopy, 0));
-    sortSpeciesByCell(i);
+    ensureSpeciesSorted(i);
   }
 
   // Wait until every species has completed its full sort pipeline.

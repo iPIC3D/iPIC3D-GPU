@@ -88,7 +88,9 @@ struct SheathLayout {
     if (!((faces >> f) & 1))
       return 0;
     const int a = faceAxis(f);
-    return patches[slowAxis(a)] * patches[fastAxis(a)];
+    // The two axes other than a.  Not patches[slowAxis(a)]: summed in the
+    // loop of first(), that index crashes the vectorizer of nvc++ 26.5.
+    return patches[(a + 1) % 3] * patches[(a + 2) % 3];
   }
   /** The entry of the first patch of face f in the state arrays (a sum over
    *  the faces before it: the mover reads moverParameter::sheathFirst). */

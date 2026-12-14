@@ -45,10 +45,10 @@ make -j"$(nproc)"
 make install               # optional, honours -DCMAKE_INSTALL_PREFIX
 ```
 
-For AMD GPUs, configure with ROCm's compiler:
+For AMD GPUs, load ROCm and use `HIP_ARCH` in place of `CUDA_ARCH` in a separate build directory.
 
 ```shell
-CC=amdclang CXX=amdclang++ cmake -DHIP_ON=ON -DHIP_ARCH=gfx90a ..
+cmake -DHIP_ARCH=gfx90a ..    # MI250X, use gfx942 for MI300A/X
 ```
 
 ## Run

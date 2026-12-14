@@ -102,8 +102,9 @@ the static CUDA runtime and do nothing. The kernels are the objects of the
 HDF5 and ADIOS2 stay shared libraries (`HDF5_USE_STATIC_LIBRARIES` is `OFF` by
 default). With `-DPROFILING=ON` the timed launches are inside the NVTX range
 `Mover` or `MomentDeposit` and inside the Nsight capture window (see
-[Profiler](../../Documentation/profiling.md#profiler)). On HIP add
-`-DHIP_ON=ON -DHIP_ARCH=gfx90a`.
+[Profiler](../../Documentation/profiling.md#profiler)). For HIP, run the
+CMake command above in a separate build directory and replace
+`-DCUDA_ARCH=90` with `-DHIP_ARCH=gfx90a` or `-DHIP_ARCH=gfx942`.
 
 ## Run one profile
 

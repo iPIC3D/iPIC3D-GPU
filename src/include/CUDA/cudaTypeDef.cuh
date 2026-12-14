@@ -13,6 +13,16 @@ using warp_mask_t = uint32_t;
 #define WARP_SIZE (64)
 inline constexpr uint64_t WARP_FULL_MASK = 0xFFFFFFFFFFFFFFFF;
 using warp_mask_t = uint64_t;
+
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == WARP_SIZE, "HIP kernels require wave64");
+#elif __has_builtin(__builtin_amdgcn_is_invocable)
+// Newer HIP compilers expose the 32-bit ballot only in wave32 mode.
+static_assert(!__builtin_amdgcn_is_invocable(__builtin_amdgcn_ballot_w32),
+              "HIP kernels require wave64");
+#endif
+#endif
 #endif
 
 #include <cstdint>

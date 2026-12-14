@@ -35,7 +35,12 @@ cmake --build build-field-rows --parallel
 ctest --test-dir build-field-rows --output-on-failure
 ```
 
-Choose [the architecture and compiler for your GPU](building.md). Separate build directories compile their own dependencies. Use one root build to share objects across executables.
+For AMD, replace `-DCUDA_ARCH=80` with [the appropriate HIP architecture](building.md), for example `-DHIP_ARCH=gfx942`. Separate build directories compile their own dependencies. Use one root build to share objects across executables.
+
+When changing GPU build rules, check a shared build and a static build with `-DBUILD_SHARED_LIBS=OFF -DBUILD_PROFILE_KERNELS=ON`. Reconfigure each with a second architecture for the same backend. Compare the build summary with the compile and device link commands from `cmake --build <build> --verbose`. Inspect the linked image in `libiPIC3Dlib.so` for shared builds and in `iPIC3D` and the profilers for static builds.
+
+* On CUDA, `cuobjdump -res-usage <binary>` should list device functions for the selected SM.
+* On HIP, run ROCm's `llvm-objdump --offloading <binary>` in a temporary directory. Verify the target and check that `llvm-readelf -sW <extracted-image>` lists kernel descriptors ending in `.kd`.
 
 ### Diagnostics and MPI failures
 

@@ -21,7 +21,16 @@
 
 The basic commands are in the [README](../README.md#build-and-install). `make install` puts `iPIC3D` in `<prefix>/bin`, the shared library in `<prefix>/lib` (`lib64` on some systems), and the decks listed in `share/inputfiles/CMakeLists.txt`, without their subfolders, in `<prefix>/share/ipic3d/inputfiles`.
 
-For AMD GPUs, configure with ROCm's clang as in the [README](../README.md#build-and-install): CMake passes the HIP flags to the plain C++ files too.
+Choose one GPU architecture per build directory. The choice selects the backend for the solver, kernel profiles and standalone GPU tests. With the appropriate toolkit loaded, run either command from the repository root.
+
+```shell
+cmake -S . -B build-cuda -DCUDA_ARCH=120     # RTX 5080
+cmake -S . -B build-hip -DHIP_ARCH=gfx942    # MI300A/X
+```
+
+Changing the architecture within a backend updates the compiler and device linker together. The project derives `CMAKE_CUDA_ARCHITECTURES` or `CMAKE_HIP_ARCHITECTURES` and ROCm's `GPU_TARGETS` and `GPU_BUILD_TARGETS` from your selection. Leave those settings to the build. With HIP, CMake uses the HIP compiler for GPU sources and the C++ compiler for host sources.
+
+Older build directories may cache both selectors. To reuse an existing build, clear the inactive entry once with `cmake -S . -B build -UHIP_ARCH` for CUDA or `cmake -S . -B build -UCUDA_ARCH` for HIP. Use a fresh directory when switching backends.
 
 More examples:
 
@@ -35,9 +44,9 @@ cmake -DPROFILING=ON ..                             # NVTX/ROCTX ranges for Nsig
 
 | Option | Default | Description |
 |---|---|---|
-| `CUDA_ARCH` | `75` | CUDA compute capability, at least `75` (`80` for A100, `90` for H100/GH200) |
-| `HIP_ON` | `OFF` | Compile with HIP instead of CUDA |
-| `HIP_ARCH` | `gfx90a` | HIP architecture: `gfx90a` (MI250X), `gfx942` (MI300A/X) |
+| `CUDA_ARCH` | `75` | Select CUDA and one compute capability of at least `75` (`80` for A100, `90` for H100/GH200). CUDA is the default backend. |
+| `HIP_ARCH` | `gfx90a` on HIP | Select HIP and one wave64 architecture (`gfx90a` for MI250X, `gfx942` for MI300A/X). |
+| `HIP_ON` | Derived | Legacy switch. `-DHIP_ON=ON` alone selects HIP with its default architecture. An explicit switch must agree with the architecture. |
 | `USE_HDF5` | `ON` | Serial-HDF5 backend for fields, particles and checkpoints |
 | `USE_PHDF5` | `ON` | Parallel-HDF5 field backend. Needs an MPI-enabled HDF5. `USE_HDF5=OFF` sets it `OFF` in the cache: set it `ON` again after re-enabling HDF5 |
 | `HDF5_USE_STATIC_LIBRARIES` | `OFF` | Link the static HDF5 libraries. Independent of `BUILD_SHARED_LIBS`: a static iPIC3D library links the shared HDF5 by default |

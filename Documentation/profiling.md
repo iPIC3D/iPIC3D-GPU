@@ -88,7 +88,7 @@ With Slurm, name the reports with `%q{SLURM_PROCID}`.
 ### rocprofv3 (HIP)
 
 ```shell
-cmake -DHIP_ON=ON -DPROFILING=ON <other options> ..
+cmake -DHIP_ARCH=gfx90a -DPROFILING=ON <other options> ..
 srun ... rocprofv3 --marker-trace --kernel-trace --output-format pftrace -- ./iPIC3D input.inp
 ```
 

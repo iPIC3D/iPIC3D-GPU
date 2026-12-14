@@ -77,7 +77,7 @@ With the output compiled in, every rank still appends to its
 
 ```shell
 # MI250X
-CC=amdclang CXX=amdclang++ cmake -DHIP_ON=ON -DHIP_ARCH=gfx90a -DBENCHMARK_MODE=2 ..
+cmake -DHIP_ARCH=gfx90a -DBENCHMARK_MODE=2 ..
 # A100
 cmake -DCUDA_ARCH=80 -DBENCHMARK_MODE=2 ..
 ```

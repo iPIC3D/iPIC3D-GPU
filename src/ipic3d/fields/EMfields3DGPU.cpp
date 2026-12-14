@@ -2475,7 +2475,7 @@ void EMfields3D::gpuConstantChargePlanet() {
   // the nodes and values of the host ConstantChargePlanet
   for (int is = 0; is < ns; is++)
     gpuSetNodesKernel(d_rhons.speciesPtr(is), d_planetNodes_.devPtr(),
-                      d_planetNodes_.size(), planetChargeDensity(is),
+                      d_planetNodes_.size(), fixedChargeDensity(is),
                       solverStream_);
 }
 

@@ -39,6 +39,7 @@ Grid3DCU::Grid3DCU(CollectiveIO* col, VirtualTopology3D* vct)
   dx = col->getDx();
   dy = col->getDy();
   dz = col->getDz();
+  VOL = col->cellVolume();
   assert(dx == col->getLx() / col->getNxc());
   assert(dy == col->getLy() / col->getNyc());
   assert(dz == col->getLz() / col->getNzc());
@@ -89,7 +90,6 @@ Grid3DCU::Grid3DCU(CollectiveIO* col, VirtualTopology3D* vct)
 void Grid3DCU::init_derived_parameters() {
   // calculation conveniences
   //
-  VOL = dx * dy * dz;
   invVOL = 1.0 / VOL;
   invdx = 1.0 / dx;
   invdy = 1.0 / dy;

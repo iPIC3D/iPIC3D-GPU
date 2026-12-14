@@ -3,7 +3,9 @@
 #include "Collective.h"
 #include "ConfigFile.h"
 #include "EMfields3D.h"
+#include "ExosphereIonization.h"
 #include "MPIdata.h"
+#include "ParticleAppend.cuh"
 #include "ParticleArrayConfig.h"
 #include "ParticleSoADevice.cuh"
 #include "RestartRemapPlan.h"
@@ -42,6 +44,88 @@ void testParticleStorage() {
             ParticleStorage::bytes(capacity(65), true) == 8192 &&
             ParticleStorage::bytes(capacity(134217728), true) == (8ULL << 30),
         "particle payload uses capacity and the optional ID");
+}
+
+void testInjectionLimit() {
+  using ParticleStorage::Append;
+  using ParticleStorage::injectionLimit;
+  Append p;
+  p.capacity =
+      ParticleArrayConfig::capacity(8 * ParticleArrayConfig::RESIZE_THRESHOLD);
+  p.maxInjection = 7;
+  const size_t one = DeviceArray<SpeciesParticle>::allocationSize(
+                         1, ParticleArrayConfig::RESIZE_FACTOR) *
+                     sizeof(SpeciesParticle);
+  const size_t freeForOne = one * 5 / 4;
+  check(injectionLimit({p}, 0) == 0 &&
+            injectionLimit({p}, freeForOne - 1) == 0 &&
+            injectionLimit({p}, freeForOne) == 1 &&
+            injectionLimit({p}, SIZE_MAX) == 7,
+        "exhaustion cannot remove the user cap");
+  Append mpi = p;
+  mpi.maxInjection = 0;
+  mpi.incoming = 1;
+  check(injectionLimit({mpi, p, p}, 3 * freeForOne - 1) == 0 &&
+            injectionLimit({mpi, p, p}, 3 * freeForOne) == 1,
+        "reserve MPI arrivals before both members of a pair");
+  p.staging = 7;
+  check(injectionLimit({p}, 2) == 7, "reuse existing storage");
+  const auto threshold = p.capacity / ParticleArrayConfig::RESIZE_THRESHOLD;
+  p.resident = static_cast<uint32_t>(std::ceil(threshold)) - 1;
+  check(injectionLimit({p}, 2) == 0, "growth at the resize threshold");
+  p.resident = Larray<cudaParticleType>::maxCapacity - 1;
+  p.capacity = ParticleArrayConfig::capacity(p.resident);
+  p.incoming = 1;
+  check(injectionLimit({p}, SIZE_MAX) == 0,
+        "MPI arrivals fill the last aligned host slot before injection");
+
+  // A tracked, initially empty species needs live storage and its first
+  // sort allocation. The independent staging buffer already has space.
+  Append tracked;
+  tracked.tracked = true;
+  tracked.staging = tracked.maxInjection = 1;
+  tracked.sortCells = 64;
+  const auto cap =
+      ParticleArrayConfig::capacity(ParticleArrayConfig::RESIZE_FACTOR);
+  const size_t initial = ParticleStorage::bytes(cap, true) +
+                         cap * sizeof(departureArrayElementType) +
+                         CellSort::bytes(tracked.sortCells, cap);
+  const size_t freeForGrowth = initial * 5 / 4;
+  check(injectionLimit({tracked}, freeForGrowth - 1) == 0 &&
+            injectionLimit({tracked}, freeForGrowth) == 1,
+        "first allocation includes IDs, flags and sorting");
+}
+
+void testExosphere(ConfigFile input) {
+  input.add("AddExosphereInjection", 1);
+  input.add("ns_solar_wind", 2);
+  input.add("ns_planetary", 2);
+  input.add("Planet_radius", 1);
+  input.add("RmaxExosphereInjection", 2);
+  input.add("NeutralSurfaceDensity", "1e12 1e12");
+  input.add("ExosphericScaleHeight", "1 1");
+  input.add("MacroParticleWeightRatio", "1 1");
+  input.add("PhotoionizationFrequency", "1 1");
+  input.add("MaxExosphereParticlesPerSpecies", 7);
+  Collective col(input);
+  VCtopology3D topology(col);
+  topology.setup_vctopology(MPIdata::get_PicGlobalComm());
+  Grid3DCU grid(&col, &topology);
+  ExosphereIonization source(&col, &grid, &topology);
+  // The unbounded count in one cell exceeds INT_MAX. Exhaustion must clear
+  // the previous sample and both partners must resume with identical draws.
+  for (int cap : {col.exosphere().limit, 0, 1, 7}) {
+    const auto& a = source.sampleIonizedParticles(2, cap);
+    const auto& b = source.sampleIonizedParticles(3, cap);
+    check(a.size() == size_t(cap) && a.size() == b.size() &&
+              source.getTotalInjectedCharge() == 0.,
+          "bounded paired injection, including zero");
+    for (size_t i = 0; i < a.size(); ++i)
+      check(a[i].get_x() == b[i].get_x() && a[i].get_y() == b[i].get_y() &&
+                a[i].get_z() == b[i].get_z() && a[i].get_q() < 0. &&
+                a[i].get_q() == -b[i].get_q(),
+            "coincident charges of opposite sign");
+  }
 }
 
 void testGridStorage() {
@@ -424,6 +508,8 @@ int main(int argc, char** argv) {
   testFieldOptions(input);
   testConfig(input);
   testParticleStorage();
+  testInjectionLimit();
+  testExosphere(input);
   testGridStorage();
   testRestartPlan();
   testCheckpointFallback();

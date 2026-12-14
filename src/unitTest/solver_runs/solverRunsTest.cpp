@@ -850,6 +850,10 @@ void testRestart(const Build& build) {
       !runSolver(build, cut, kGem2D, gemKeys(2, 2, 4) + common, kRanks))
     return;
 
+  runSolver(build, cut, kGem2D,
+            gemKeys(2, 2, 4) + common + Keys{{"qom", "-64 0 -64 1"}}, kRanks,
+            true, "species 1 needs nonzero qom");
+
   // A checkpoint from a version without Gauss_RMS can have an older
   // conserved table and a backup from a previous restart at this cycle.
   const auto data = cut / "data";

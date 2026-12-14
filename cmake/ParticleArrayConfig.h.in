@@ -16,6 +16,12 @@ inline constexpr double RESIZE_THRESHOLD = @PARTICLE_ARRAY_RESIZE_THRESHOLD@;
 // capacity of a grown array, times the particle count
 inline constexpr double RESIZE_FACTOR = @PARTICLE_ARRAY_RESIZE_FACTOR@;
 
+// Unrounded target shared by exchange allocation and exosphere budgeting.
+// The caller checks representability after rounding, before narrowing.
+inline double growthTarget(std::uint32_t current, std::uint32_t needed) {
+  return needed * RESIZE_THRESHOLD >= current ? needed * RESIZE_FACTOR : current;
+}
+
 // Device particle storage grows in multiples of 64 slots. The startup
 // estimate uses the same rounding even for cases with sparse populations.
 inline double roundedCapacity(double requested) {

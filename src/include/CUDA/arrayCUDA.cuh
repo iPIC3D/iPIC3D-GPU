@@ -65,20 +65,27 @@ public:
   }
   void free() { cudaErrChk(clear()); }
 
+  // A positive request returns zero if it cannot be allocated. Budget
+  // calculations can then try a smaller count without throwing.
+  static size_t allocationSize(size_t n, double factor) noexcept {
+    size_t capacity = n;
+    if (factor > 1.0) {
+      const double scaled = n * factor;
+      if (scaled >= static_cast<double>(std::numeric_limits<size_t>::max()))
+        return 0;
+      capacity = static_cast<size_t>(scaled);
+    }
+    return capacity <= std::numeric_limits<size_t>::max() / sizeof(T) ? capacity
+                                                                      : 0;
+  }
+
   /** Scratch growth discards previous contents and releases them before
    * allocating. A caller can request headroom to amortize subsequent growth. */
   void reserveDiscard(size_t n, double factor = 1.0) {
     if (n <= size_)
       return;
-    size_t capacity = n;
-    if (factor > 1.0) {
-      const double scaled = n * factor;
-      if (scaled >= static_cast<double>(std::numeric_limits<size_t>::max()))
-        diagnostics::throwLengthError(
-            "Device array growth exceeds addressable memory");
-      capacity = static_cast<size_t>(scaled);
-    }
-    if (capacity > std::numeric_limits<size_t>::max() / sizeof(T))
+    const size_t capacity = allocationSize(n, factor);
+    if (!capacity)
       diagnostics::throwLengthError("Device array exceeds addressable memory");
     free();
     T* next = nullptr;

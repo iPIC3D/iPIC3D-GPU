@@ -114,6 +114,9 @@ public:
 
   void setNOP(uint32_t count) { nop = count; }
 
+  // Temporary overlap of old and new storage during the staged copies.
+  static constexpr size_t growthBatch = 2;
+
   /**
    * @brief Expand the SoA capacity while preserving the existing particles.
    * @param targetSize Requested capacity in elements.
@@ -126,6 +129,7 @@ public:
       return capacity;
     // Keep at most two extra fields live and synchronize once per batch.
     auto grow = [&](auto*&... fields) {
+      static_assert(sizeof...(fields) <= growthBatch);
       auto next = std::make_tuple(copyField(fields, newCap, deviceStream)...);
       cudaErrChk(cudaStreamSynchronize(deviceStream));
       std::apply(

@@ -27,6 +27,32 @@ check_input("dt = bad" 1 "dt needs one finite number")
 check_input("dt = 0" 1 "dt must be positive")
 check_input("ncycles = -1" 1 "ncycles must be nonnegative")
 check_input("npcelx = 4 4 4 4.5" 1 "npcelx needs 4 values")
+set(empty "npcelx = 4 4 0 0\nrhoINIT = 1 1 0 0")
+check_input("${empty}\nqom = -64 1 -0 1" 1 "species 2 needs nonzero qom")
+check_input("qom = -64 1 -64 1e-310" 1 "finite reciprocal")
+check_input("AddExosphereInjection = 2" 1 "AddExosphereInjection must be 0 or 1")
+check_input("MaxExosphereParticlesPerSpecies = -2" 1 "MaxExosphereParticlesPerSpecies must be nonnegative")
+set(exo "${empty}\nAddExosphereInjection = 1\nns_solar_wind = 2\nns_planetary = 2
+Planet_radius = 1\nRmaxExosphereInjection = 2\nNeutralSurfaceDensity = 1 1
+ExosphericScaleHeight = 1 1\nMacroParticleWeightRatio = 1 1\nPhotoionizationFrequency = 1 1")
+check_input("${exo}\nRmaxExosphereInjection = 1" 1 "Planet_radius < RmaxExosphereInjection")
+check_input("${exo}\nLx = -1\nLy = -1" 1 "positive grid spacings")
+check_input("${exo}\nExosphericScaleHeight = 0 0" 1 "positive for active species")
+check_input("${exo}\nMacroParticleWeightRatio = 0 0" 1 "positive for active species")
+check_input("${exo}\nPhotoionizationFrequency = -1 -1" 1 "nonnegative for species")
+check_input("${exo}\nNeutralSurfaceDensity = 1 2" 1 "must match for paired species")
+check_input("${exo}\nqom = -64 1 1 1" 1 "opposite qom signs")
+check_input("${exo}\nNeutralSurfaceDensity = 1e12 1e12" 1 "exceeds the particle count range")
+check_input("${exo}\nNeutralSurfaceDensity = 1e308 1e308\nMaxExosphereParticlesPerSpecies = 1" 1
+            "peak rate must be positive and finite")
+check_input("${exo}\nPhotoionizationFrequency = 0 0" 0 "Input check passed"
+            "Species 2 [(]neutral 0[)]" "Species 3 [(]neutral 0[)]")
+check_input("${exo}\nns_solar_wind = 3\nns_planetary = 1\nNeutralSurfaceDensity = 1
+ExosphericScaleHeight = 1\nMacroParticleWeightRatio = 1\nPhotoionizationFrequency = 1" 0
+            "Input check passed")
+check_input("${exo}\nns_solar_wind = 1\nns_planetary = 3\nNeutralSurfaceDensity = 1 1 1
+ExosphericScaleHeight = 1 1 1\nMacroParticleWeightRatio = 1 1 1\nPhotoionizationFrequency = 1 1 1" 1
+            "one species or adjacent pairs")
 check_input("ParticlesOutputSpecies =" 1 "ParticlesOutputSpecies needs one number")
 check_input("MovingProbeOutputCycle = 2.5" 1 "MovingProbeOutputCycle needs one integer")
 check_input("StationaryProbeOutputCycle = 1\nStationaryProbeAverageCells = 1 2" 1

@@ -192,7 +192,7 @@ void EMfields3D::ConstantChargeOpenBC() {
   const FieldBoundarySpec& S = bc_.spec();
   const int* n = S.nodes;
   for (int is = 0; is < ns; is++) {
-    const double value = qom[is] / fabs(qom[is]) * rhoINIT[is] / FourPI;
+    const double value = fixedChargeDensity(is);
     double* rho = &rhons[is][0][0][0];
     for (int f = 0; f < kFaces; f++) {
       if (!S.face[f].open())
@@ -240,8 +240,8 @@ PinnedVector<int> EMfields3D::planetNodes() const {
   return nodes;
 }
 
-double EMfields3D::planetChargeDensity(int is) const {
-  return qom[is] / fabs(qom[is]) * rhoINIT[is] / FourPI;
+double EMfields3D::fixedChargeDensity(int is) const {
+  return iPic3D::chargeSign(qom[is]) * rhoINIT[is] / FourPI;
 }
 
 PinnedVector<int> EMfields3D::correctionMaskRows() const {
@@ -280,7 +280,7 @@ PinnedVector<int> EMfields3D::correctionMaskRows() const {
 void EMfields3D::ConstantChargePlanet() {
   const PinnedVector<int> nodes = planetNodes();
   for (int is = 0; is < ns; is++) {
-    const double val = planetChargeDensity(is);
+    const double val = fixedChargeDensity(is);
     double* rho = &rhons[is][0][0][0];
     for (int n : nodes)
       rho[n] = val;
@@ -754,7 +754,7 @@ void EMfields3D::initSpeciesCurrents(bool fromAmpere) {
   //     drift u0_s J_x / (N_u rho_s). ---
   double sumU = 0.0, sumV = 0.0, sumW = 0.0;
   for (int is = 0; is < ns; is++) {
-    const double qs = (col->getQOM(is) > 0.0) ? 1.0 : -1.0;
+    const double qs = iPic3D::chargeSign(col->getQOM(is));
     sumU += qs * col->getU0(is);
     sumV += qs * col->getV0(is);
     sumW += qs * col->getW0(is);
@@ -765,7 +765,7 @@ void EMfields3D::initSpeciesCurrents(bool fromAmpere) {
   }
 
   for (int is = 0; is < ns; is++) {
-    const double qs = (col->getQOM(is) > 0.0) ? 1.0 : -1.0;
+    const double qs = iPic3D::chargeSign(col->getQOM(is));
     const double wU = (sumU != 0.0) ? qs * col->getU0(is) / sumU : 0.0;
     const double wV = (sumV != 0.0) ? qs * col->getV0(is) / sumV : 0.0;
     const double wW = (sumW != 0.0) ? qs * col->getW0(is) / sumW : 0.0;
@@ -910,14 +910,14 @@ void EMfields3D::initGEMHarris() {
       // n_s T_s ~ rho_s vth_s^2 / |qom_s|; warn when the weights differ.
       double sumW = 0.0, sumP = 0.0;
       for (int is = 0; is < ns; is++) {
-        sumW += (col->getQOM(is) > 0.0 ? 1.0 : -1.0) * col->getW0(is);
+        sumW += iPic3D::chargeSign(col->getQOM(is)) * col->getW0(is);
         if (DriftSpecies[is])
           sumP += rhoINIT[is] * thermalSpeed2(col, is) / fabs(col->getQOM(is));
       }
       std::vector<double> weight(ns, 0.0);
       for (int is = 0; is < ns && sumW != 0.0; is++) {
         weight[is] =
-            (col->getQOM(is) > 0.0 ? 1.0 : -1.0) * col->getW0(is) / sumW;
+            iPic3D::chargeSign(col->getQOM(is)) * col->getW0(is) / sumW;
         if (!DriftSpecies[is] || sumP <= 0.0)
           continue;
         const double harris =
@@ -1169,7 +1169,7 @@ void EMfields3D::initTaylorGreen() {
           for (int is = 0; is < ns; is++) {
             rhons[is][i][j][k] = rhoINIT[is] / FourPI;
             const double flowAmp =
-                qom[is] / fabs(qom[is]) * ue0 * rhons[is][i][j][k];
+                iPic3D::chargeSign(qom[is]) * ue0 * rhons[is][i][j][k];
             Jxs[is][i][j][k] = flowAmp *
                                sin(2. * M_PI * grid->getXN(i, j, k) / Lx) *
                                cos(2. * M_PI * grid->getYN(i, j, k) / Ly) *

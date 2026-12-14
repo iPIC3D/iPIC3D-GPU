@@ -79,23 +79,27 @@ With `AddExosphereInjection = 1`, each cycle injects photoionised particles into
 
 | Key | Default | Description |
 |---|---|---|
-| `AddExosphereInjection` | `0` | `1` enables the source |
+| `AddExosphereInjection` | `0` | `0` disables the source and `1` enables it |
 | `ns_solar_wind` | `ns` | Number of solar-wind species |
 | `ns_planetary` | `0` | Number of planetary species; with the source on, `ns - ns_solar_wind` |
-| `RmaxExosphereInjection` | `3.0` | Outer radius of the source, from the planet centre. It must exceed `Planet_radius` (default `5.0`), else nothing is injected |
-| `MaxExosphereParticlesPerSpecies` | `0` | Particles injected per species, rank and cycle at most; `0`: no limit |
+| `RmaxExosphereInjection` | `3.0` | Outer radius of the source, from the planet centre. An enabled source with planetary species requires `0 <= Planet_radius < RmaxExosphereInjection` and distinct finite squared radii. The default `Planet_radius` is `5.0`, so set the radii explicitly |
+| `MaxExosphereParticlesPerSpecies` | `0` | Nonnegative maximum per species, rank and cycle. `0` leaves the user limit unset |
 | `NeutralSurfaceDensity` | required if `ns_planetary > 0` | N, per planetary species |
 | `ExosphericScaleHeight` | required if `ns_planetary > 0` | H, per planetary species |
 | `PhotoionizationFrequency` | required if `ns_planetary > 0` | ν, per planetary species |
 | `MacroParticleWeightRatio` | required if `ns_planetary > 0` | w, per planetary species |
 
+For one planetary species, injection produces that species alone. For multiple species, list adjacent electron–ion pairs. Each pair requires opposite `qom` signs and identical N, H, ν and w. Charge-to-mass magnitudes, thermal speeds and drifts may differ. The solver stores one neutral parent per pair and gives both partners the same random draws and particle limit. They enter at identical positions with opposite charges.
+
+N and ν must be nonnegative. Either may be zero to disable production. A producing source also requires positive H and w, a finite positive charge magnitude and a finite positive peak rate. Set a positive particle limit if the peak expected count per cell exceeds `INT_MAX`.
+
 In every active cell whose centre lies between `Planet_radius` (R) and `RmaxExosphereInjection`:
 
 - The neutral density follows the Chamberlain profile n(r) = N exp(−(r − R)/H).
-- The expected number of new particles is `npcel` · w · Δt · ν · n(r), with `npcel` the particles per cell of species 0. Its integer part is always injected, and the remainder is the probability of one more.
+- The expected number of new particles is `npcel` · w · Δt · ν · n(r), with `npcel` the particles per cell of species 0. The sampler limits this value to the remaining allowance, injects the integer part and uses the remainder as the probability of one more.
 - Each has charge sign(q/m) · V_cell / (`npcel` · 4π · w), a uniform position in the cell and a Maxwellian velocity with the species' thermal and drift speeds.
 
-Quasi-neutrality comes from the input. List the planetary species in pairs (the first and second, the third and fourth, ...) and give a pair identical neutral parameters: a pair shares its random numbers, so it injects the same number of particles at the same positions. When less than 30 % of the GPU memory is free, each planetary species is further limited to its share of 80 % of the free memory.
+After MPI exchange the solver estimates how many additional particles fit using up to 80% of currently free GPU memory. It accounts for incoming particles, existing storage, particle IDs, array growth, transfer buffers and sorting. This estimate applies at every memory level. An allowance of zero skips injection. Once a species reaches its allowance, sampling stops immediately. This can change the random sequence of later cycles compared with older capped runs.
 
 ## Test particles
 

@@ -257,12 +257,11 @@ void iPic3D::checkInput(int argc, char** argv) {
 
 c_Solver::c_Solver()
     : col(0), vct(0), grid(0), EMf(0), particlesCommInj(nullptr),
-      particlesHost(nullptr), testpart(nullptr), exosphereIonization(nullptr),
-      ioManager(0), heatFluxCalculationEnabled_(false),
-      heatFluxOutputEnabled_(false), heatFluxScheduledCycle_(-1),
-      heatFluxStream(nullptr), heatFluxReadDoneEvt(nullptr),
-      heatFluxHostDoneEvt(nullptr), heatFluxCUDAPtr(nullptr),
-      heatFluxBulkCUDAPtr(nullptr) {}
+      particlesHost(nullptr), testpart(nullptr), ioManager(0),
+      heatFluxCalculationEnabled_(false), heatFluxOutputEnabled_(false),
+      heatFluxScheduledCycle_(-1), heatFluxStream(nullptr),
+      heatFluxReadDoneEvt(nullptr), heatFluxHostDoneEvt(nullptr),
+      heatFluxCUDAPtr(nullptr), heatFluxBulkCUDAPtr(nullptr) {}
 
 /**
  * @brief Destroy the solver and release host-side runtime objects.
@@ -300,8 +299,6 @@ c_Solver::~c_Solver() {
       delete particlesHost[i];
     delete[] particlesHost;
   }
-
-  delete exosphereIonization;
 
   // The fields borrow the grid, topology and configuration until teardown.
   delete EMf;
@@ -524,13 +521,24 @@ int c_Solver::Init(int argc, char** argv) {
 #endif
 
   // ======= Exosphere ionization source =======
-  numSolarWindSpecies = col->getNumSolarWindSpecies();
-  numPlanetarySpecies = ns - numSolarWindSpecies;
-  if (col->getEnableExosphereInjection() && numPlanetarySpecies > 0) {
-    exosphereIonization = new ExosphereIonization(col, grid, vct);
-    exosphereTaskFutures.reserve(numPlanetarySpecies);
-  } else {
-    exosphereIonization = nullptr;
+  const auto& source = col->exosphere();
+  if (source.count) {
+    exosphereIonization = std::make_unique<ExosphereIonization>(col, grid, vct);
+    exosphereTaskFutures.resize(source.count);
+    exosphereAppends_.resize(ns);
+    for (int i = 0; i < ns; ++i) {
+      auto& plan = exosphereAppends_[i];
+      if (col->sortDemand(i) != Collective::SortDemand::None)
+        plan.sortCells = grid->sizes().cells();
+      if (i >= source.firstSpecies) {
+        const auto& parent = source.source(i);
+        // Even stochastic rounding cannot add more than ceil(peak) per cell.
+        const double perCell =
+            std::min(double(source.limit), std::ceil(parent.peak()));
+        plan.maxInjection = static_cast<int>(std::min(
+            double(source.limit), perCell * grid->sizes().interiorCells()));
+      }
+    }
   }
 
 #if defined(USE_CATALYST) && IPIC3D_COMPILE_DISK_OUTPUT
@@ -1053,10 +1061,7 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
         planetParticles_[i].reserveDiscard(ParticleArrayConfig::capacity(
             ParticleArrayConfig::PLANET_BUFFER_FRACTION *
             pclsArrayHostPtr[i]->getNOP()));
-        if (col->getQOM(i) < 0)
-          planetSets_[0].species.push_back(i);
-        else if (col->getQOM(i) > 0)
-          planetSets_[1].species.push_back(i);
+        planetSets_[col->getQOM(i) < 0 ? 0 : 1].species.push_back(i);
       }
       for (PlanetSetBuffers& set : planetSets_) {
         const size_t nSpecies = set.species.size();
@@ -1470,7 +1475,7 @@ void c_Solver::initParticleControl() {
   const int domainCells[3] = {col->getNxc(), col->getNyc(), col->getNzc()};
   const cudaParticleType start[3] = {g.xStart, g.yStart, g.zStart};
   const cudaParticleType d[3] = {g.dx, g.dy, g.dz};
-  for (int i = 0; i < col->getNumSolarWindSpecies(); i++) {
+  for (int i = 0; i < col->exosphere().firstSpecies; i++) {
     const uint32_t npcel = col->getNpcel(i);
     pclControlReference_[i] = npcel * keptCells;
     // The two particles of a split are one loading interval apart.
@@ -1962,10 +1967,10 @@ void c_Solver::processPlanetParticles(int cycle) {
  * point. */
 void c_Solver::reserveParticleCapacity(int species, uint32_t needed) {
   auto& particles = *pclsArrayHostPtr[species];
-  if (needed * ParticleArrayConfig::RESIZE_THRESHOLD >=
-      particles.getCapacity()) {
-    const auto capacity = particles.expand(
-        needed * ParticleArrayConfig::RESIZE_FACTOR, streams[species]);
+  const double target =
+      ParticleArrayConfig::growthTarget(particles.getCapacity(), needed);
+  if (target > particles.getCapacity()) {
+    const auto capacity = particles.expand(target, streams[species]);
     departures_[species].reserveDiscard(capacity);
   }
 }
@@ -3093,9 +3098,7 @@ void c_Solver::WriteConserved(int cycle) {
     for (int c = 0; c < 3; ++c)
       p[c] += sums[s].momentum[c];
   }
-  auto norm = [](const double a[3]) {
-    return std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-  };
+  auto norm = [](const double a[3]) { return std::hypot(a[0], a[1], a[2]); };
 
   // Header and rows have the same ordering, including each species block.
   constexpr int width = 16;
@@ -3427,50 +3430,47 @@ void c_Solver::injectExosphereParticles() {
     return;
   profiling::Range range(profiling::Region::Exosphere);
 
-  // Zero means unlimited. Low device memory can further limit the input cap.
-  int maxParticlesPerSpecies =
-      std::max(0, col->getMaxExosphereParticlesPerSpecies());
-  size_t gpuFree = 0, gpuTotal = 0;
-  if (cudaMemGetInfo(&gpuFree, &gpuTotal) == cudaSuccess && gpuTotal > 0) {
-    const double freeRatio = static_cast<double>(gpuFree) / gpuTotal;
+  // MPI arrivals are known. Sorting can rotate pointers but cannot change
+  // these capacities before the append, so no additional stream wait is needed.
+  for (int i = 0; i < ns; ++i) {
+    auto& plan = exosphereAppends_[i];
+    const auto& particles = *pclsArrayHostPtr[i];
+    plan.resident = particles.getNOP();
+    plan.capacity = particles.getCapacity();
+    plan.tracked = particles.tracksParticleID();
+    plan.incoming = particlesCommInj[i]->getCommNOP();
+    plan.staging = exchangeRecords_[i].size();
+    const auto& sorter = cellSorters[i];
+    if (sorter.initialized)
+      plan.sortAllocated = CellSort::bytes(
+          sorter.num_cells, sorter.buffers.sorted_indices.size());
+  }
+  size_t freeBytes, totalBytes;
+  cudaErrChk(cudaMemGetInfo(&freeBytes, &totalBytes));
+  const int limit =
+      ParticleStorage::injectionLimit(exosphereAppends_, freeBytes);
+  const int first = col->exosphere().firstSpecies;
 
-    constexpr double memoryPressureThreshold = 0.30;
-    if (freeRatio < memoryPressureThreshold) {
-      // Keep 20% of current free memory as safety margin
-      const size_t usableBytes = static_cast<size_t>(gpuFree * 0.80);
-      const size_t bytesPerParticle =
-          static_cast<size_t>(sizeof(SpeciesParticle) * 1.5);
-      // Init only creates the source when numPlanetarySpecies is positive.
-      const int gpuBudgetPerSpecies = static_cast<int>(
-          usableBytes / bytesPerParticle / numPlanetarySpecies);
-      if (!maxParticlesPerSpecies ||
-          gpuBudgetPerSpecies < maxParticlesPerSpecies)
-        maxParticlesPerSpecies = gpuBudgetPerSpecies;
+  for (int i = first; i < ns; ++i) {
+    const int count = std::min(limit, exosphereAppends_[i].maxInjection);
+    if (!count) {
+      // Clear the last sample without scheduling an empty task.
+      exosphereIonization->sampleIonizedParticles(i, 0);
+      continue;
     }
-  }
-
-  exosphereTaskFutures.clear();
-
-  for (int i = numSolarWindSpecies; i < ns; i++) {
-    exosphereTaskFutures.push_back(
-        threadPoolPtr->enqueue([this, i, maxParticlesPerSpecies]() {
+    exosphereTaskFutures[i - first] =
+        threadPoolPtr->enqueue([this, i, count]() {
           profiling::Range range(profiling::Region::ExosphereSample, i);
-          const std::vector<SpeciesParticle>& exosphereParticles =
-              exosphereIonization->sampleIonizedParticles(
-                  i, maxParticlesPerSpecies);
-
-          if (exosphereParticles.empty())
-            return;
-
+          const auto& particles =
+              exosphereIonization->sampleIonizedParticles(i, count);
           particlesCommInj[i]->appendFromAoS(
-              exosphereParticles.data(),
-              static_cast<int>(exosphereParticles.size()));
-        }));
+              particles.data(), static_cast<int>(particles.size()));
+        });
   }
 
-  for (size_t k = 0; k < exosphereTaskFutures.size(); k++)
-    awaitTask(exosphereTaskFutures[k], [&] {
-      return "exosphere injection of species " +
-             std::to_string(numSolarWindSpecies + k);
-    });
+  for (size_t k = 0; k < exosphereTaskFutures.size(); ++k)
+    if (exosphereTaskFutures[k].valid())
+      awaitTask(exosphereTaskFutures[k], [&] {
+        return "exosphere injection of species " + std::to_string(first + k);
+      });
 }

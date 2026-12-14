@@ -39,6 +39,7 @@ using std::string;
 #include "ExosphereIonization.h"
 #include "OutflowCurrent.h"
 #include "OutputTagConfig.h" // ParticleOutputArrays
+#include "ParticleAppend.cuh"
 #include "ParticleCommInjection.h"
 #include "ParticleGridLayout.cuh"
 #include "ParticleSoAHost.h"
@@ -352,13 +353,9 @@ private:
   ParticleSoAHost**
       particlesHost; // lightweight SoA host mirror (no communicator)
   ParticleSoAHost** testpart;
-  ExosphereIonization*
-      exosphereIonization; // exosphere photoionization source (CPU sampling)
-  int numSolarWindSpecies; // cached: col->getNumSolarWindSpecies()
-  int numPlanetarySpecies; // cached: ns - numSolarWindSpecies
-  std::vector<std::future<void>>
-      exosphereTaskFutures; // persistent future buffer (avoids
-                            // per-call allocation)
+  std::unique_ptr<ExosphereIonization> exosphereIonization;
+  std::vector<ParticleStorage::Append> exosphereAppends_;
+  std::vector<std::future<void>> exosphereTaskFutures;
   std::ofstream conserved_;
   std::ofstream pclNumCSV;
 

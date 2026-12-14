@@ -66,6 +66,27 @@ enum class CaseType {
   GEMHarris,
   Default // unknown string → default initialisation
 };
+
+// The input lists one row per planetary species. A pair shares one neutral
+// parent, its source coefficients and its random stream seed.
+struct ExosphereConfig {
+  struct Neutral {
+    double density, height, frequency, weight;
+    double rate = 0., chargeMagnitude = 0.;
+    double peak() const { return rate * density; }
+  };
+  int firstSpecies = 0; // also the number of solar wind species when disabled
+  int count = 0;        // enabled planetary species
+  int limit = 0;        // normalized per-species user limit
+  double maxRadius = 0.;
+  double innerSquared = 0., outerSquared = 0.;
+  std::vector<Neutral> parents;
+
+  static int parentIndex(int local) { return local / 2; }
+  const Neutral& source(int species) const {
+    return parents[parentIndex(species - firstSpecies)];
+  }
+};
 } // namespace iPic3D
 
 class ConfigFile;
@@ -92,8 +113,10 @@ private:
   /** Stops the run on every rank unless ok; rank 0 prints "ERROR: in input
    *  file <name> <fmt...>". */
   void requireInput(bool ok, const char* fmt, ...) const;
-  enum class SortDemand { None, Eager, Scheduled, Conditional };
-  SortDemand sortDemand(int species) const;
+  template <class T>
+  std::vector<T> speciesList(const ConfigFile& config, const char* key,
+                             int count, const char* whose) const;
+  void readExosphere(const ConfigFile& config);
   bool checkpointInRun() const;
   bool dueInRun(int interval) const;
 
@@ -162,26 +185,9 @@ public:
   // planet radii
   double getPlanetReflectMinRadius() const { return PlanetReflectMinRadius; }
 
-  // ── Exosphere / planet species parameters ──
-  int getNumSolarWindSpecies() const { return (numSolarWindSpecies); }
-  int getNumPlanetarySpecies() const { return (numPlanetarySpecies); }
-  int getEnableExosphereInjection() const { return (enableExosphereInjection); }
-  double getMaxInjectionRadius() const { return (maxInjectionRadius); }
-  int getMaxExosphereParticlesPerSpecies() const {
-    return (maxExosphereParticlesPerSpecies);
-  }
-  double getNeutralSurfaceDensity(int neutralSpecies) const {
-    return (neutralSurfaceDensity[neutralSpecies]);
-  }
-  double getExosphericScaleHeight(int neutralSpecies) const {
-    return (exosphericScaleHeight[neutralSpecies]);
-  }
-  double getPhotoionizationFrequency(int neutralSpecies) const {
-    return (photoionizationFrequency[neutralSpecies]);
-  }
-  double getMacroParticleWeightRatio(int neutralSpecies) const {
-    return (macroParticleWeightRatio[neutralSpecies]);
-  }
+  const iPic3D::ExosphereConfig& exosphere() const { return exosphere_; }
+  enum class SortDemand { None, Eager, Scheduled, Conditional };
+  SortDemand sortDemand(int species) const;
 
   int getNxc() const { return (nxc); }
   int getNyc() const { return (nyc); }
@@ -209,6 +215,7 @@ public:
   bool getPERIODICX_P() const { return periodicP[0]; }
   bool getPERIODICY_P() const { return periodicP[1]; }
   bool getPERIODICZ_P() const { return periodicP[2]; }
+  double cellVolume() const { return dx * dy * dz; }
   double getDx() const { return (dx); }
   double getDy() const { return (dy); }
   double getDz() const { return (dz); }
@@ -577,26 +584,7 @@ private:
    *  the centre, r being where its push ended: m (>= 1, default 1.05) */
   double PlanetReflectMinRadius;
 
-  // ── Exosphere / planet species parameters ──
-  /*! number of solar wind species */
-  int numSolarWindSpecies;
-  /*! number of planetary species (exosphere) */
-  int numPlanetarySpecies;
-  /*! flag to enable exosphere ionization injection (0=off, 1=on) */
-  int enableExosphereInjection;
-  /*! maximum radial distance from planet for exosphere injection */
-  double maxInjectionRadius;
-  /*! max exosphere particles per species per timestep (0 = unlimited) */
-  int maxExosphereParticlesPerSpecies;
-  /*! neutral surface density per planetary neutral species [n_sw] */
-  std::unique_ptr<double[]> neutralSurfaceDensity;
-  /*! exospheric scale height per neutral species [d_i] */
-  std::unique_ptr<double[]> exosphericScaleHeight;
-  /*! photoionization frequency per neutral species [wpi] */
-  std::unique_ptr<double[]> photoionizationFrequency;
-  /*! weight factor (planet-to-SW macro-particle weight ratio) per neutral
-   * species */
-  std::unique_ptr<double[]> macroParticleWeightRatio;
+  iPic3D::ExosphereConfig exosphere_;
   // number of cells per direction of problem domain
   int nxc;
   int nyc;

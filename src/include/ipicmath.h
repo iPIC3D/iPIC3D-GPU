@@ -29,6 +29,9 @@
 namespace iPic3D {
 inline constexpr double FourPI = 4.0 * M_PI;
 
+// Physical species have finite, nonzero qom, validated by Collective.
+constexpr double chargeSign(double qom) { return qom < 0.0 ? -1.0 : 1.0; }
+
 // Validation and rejection must round the same way on host and device.
 // With zero thermal spread a rejected velocity can never change on retry.
 __host__ __device__ inline double speedSquared(double u, double v, double w) {

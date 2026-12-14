@@ -183,6 +183,115 @@ void Collective::requireInput(bool ok, const char* fmt, ...) const {
   MPIdata::exit(1);
 }
 
+template <class T>
+std::vector<T> Collective::speciesList(const ConfigFile& config,
+                                       const char* key, int count,
+                                       const char* whose) const {
+  const auto text = config.read<std::string>(key, "");
+  std::vector<T> values;
+  requireInput(ConfigFile::readList(text, values) &&
+                   values.size() == size_t(count),
+               "%s needs %d value%s, one per %s, not \"%s\"", key, count,
+               count == 1 ? "" : "s", whose, text.c_str());
+  return values;
+}
+
+// Called once grid spacing, species counts and qom are known, including for
+// --check. Only the species partition is needed with injection switched off.
+void Collective::readExosphere(const ConfigFile& config) {
+  auto& source = exosphere_;
+  source = {};
+  source.firstSpecies = config.read<int>("ns_solar_wind", ns);
+  const int count = config.read<int>("ns_planetary", 0);
+  bool enabled = false;
+  config.readSwitch("AddExosphereInjection", enabled);
+  source.maxRadius = config.read<double>("RmaxExosphereInjection", 3.);
+  const int cap = config.read<int>("MaxExosphereParticlesPerSpecies", 0);
+  requireInput(cap >= 0, "MaxExosphereParticlesPerSpecies must be nonnegative");
+  source.limit = cap ? cap : INT_MAX;
+  requireInput(source.firstSpecies >= 0 && source.firstSpecies <= ns &&
+                   count >= 0,
+               "ns_solar_wind must be from 0 to ns (%d) and ns_planetary at "
+               "least 0, not %d and %d",
+               ns, source.firstSpecies, count);
+  requireInput(!enabled || count == ns - source.firstSpecies,
+               "AddExosphereInjection = 1 needs ns_planetary = ns - "
+               "ns_solar_wind = %d, not %d",
+               ns - source.firstSpecies, count);
+  if (!count)
+    return;
+
+  const auto read = [&](const char* key) {
+    auto values = speciesList<double>(config, key, count, "planetary species");
+    if (enabled)
+      for (int i = 1; i < count; i += 2)
+        requireInput(values[i] == values[i - 1],
+                     "%s must match for paired species %d and %d", key,
+                     source.firstSpecies + i - 1, source.firstSpecies + i);
+    return values;
+  };
+  const auto density = read("NeutralSurfaceDensity");
+  const auto height = read("ExosphericScaleHeight");
+  const auto frequency = read("PhotoionizationFrequency");
+  const auto weight = read("MacroParticleWeightRatio");
+  if (!enabled)
+    return;
+
+  requireInput(count == 1 || count % 2 == 0,
+               "exosphere injection needs one species or adjacent pairs");
+  source.count = count;
+  source.parents.reserve(source.parentIndex(count - 1) + 1);
+  source.innerSquared = Planet_radius * Planet_radius;
+  source.outerSquared = source.maxRadius * source.maxRadius;
+  requireInput(Planet_radius >= 0. && source.maxRadius > Planet_radius &&
+                   std::isfinite(source.outerSquared) &&
+                   source.outerSquared > source.innerSquared,
+               "exosphere needs 0 <= Planet_radius < RmaxExosphereInjection "
+               "with finite, distinct squared radii");
+  const int ppc = getNpcel(0);
+  requireInput(ppc > 0,
+               "AddExosphereInjection needs particles per cell for species 0");
+  const double volume = cellVolume();
+  // Two reversed axes give a positive volume but invalid sampling bounds.
+  requireInput(dx > 0. && dy > 0. && dz > 0. && volume > 0. &&
+                   std::isfinite(volume),
+               "exosphere needs positive grid spacings and finite positive "
+               "cell volume");
+  for (int i = 0; i < count; i += 2) {
+    const int s = source.firstSpecies + i;
+    if (count > 1)
+      requireInput(iPic3D::chargeSign(qom[s]) != iPic3D::chargeSign(qom[s + 1]),
+                   "paired species %d and %d need opposite qom signs", s,
+                   s + 1);
+    source.parents.push_back({density[i], height[i], frequency[i], weight[i]});
+    auto& parent = source.parents.back();
+    requireInput(parent.density >= 0. && parent.frequency >= 0.,
+                 "NeutralSurfaceDensity and PhotoionizationFrequency must be "
+                 "nonnegative for species %d",
+                 s);
+    if (!parent.density || !parent.frequency)
+      continue;
+    requireInput(parent.height > 0. && parent.weight > 0.,
+                 "ExosphericScaleHeight and MacroParticleWeightRatio must be "
+                 "positive for active species %d",
+                 s);
+    parent.chargeMagnitude = volume / (ppc * iPic3D::FourPI * parent.weight);
+    parent.rate = ppc * parent.weight * dt * parent.frequency;
+    // The exponential is at most one everywhere outside the planet.
+    const double peak = parent.peak();
+    requireInput(parent.chargeMagnitude > 0. &&
+                     std::isfinite(parent.chargeMagnitude) && peak > 0. &&
+                     std::isfinite(peak),
+                 "exosphere charge and peak rate must be positive and finite "
+                 "for species %d",
+                 s);
+    requireInput(cap || peak <= INT_MAX,
+                 "exosphere rate exceeds the particle count range for species "
+                 "%d, set MaxExosphereParticlesPerSpecies",
+                 s);
+  }
+}
+
 /*! Read the input before deriving grid spacing and selecting a checkpoint. */
 void Collective::ReadInput(string inputfile) {
   ConfigFile config(inputfile);
@@ -191,19 +300,10 @@ void Collective::ReadInput(string inputfile) {
 
 void Collective::ReadInput(const ConfigFile& config) try {
   using namespace std;
-  // A list of a required key of exactly count values, one per species in
-  // order (of `whose`: species, test-particle species, ...), into values; a
-  // missing key, another number of values, or a value that is not a number
-  // of the type stops the run.
   const auto readExactList = [&](const char* key, int count, const char* whose,
                                  auto& values) {
     using T = typename std::decay_t<decltype(values)>::element_type;
-    // a missing key reads as an empty list (count is at least 1)
-    const string text = config.read<string>(key, "");
-    std::vector<T> read;
-    requireInput(ConfigFile::readList(text, read) && (int)read.size() == count,
-                 "%s needs %d value%s, one per %s, not \"%s\"", key, count,
-                 count == 1 ? "" : "s", whose, text.c_str());
+    const auto read = speciesList<T>(config, key, count, whose);
     values = std::make_unique<T[]>(count);
     std::copy(read.begin(), read.end(), values.get());
   };
@@ -601,50 +701,6 @@ void Collective::ReadInput(const ConfigFile& config) try {
                "PlanetReflectMinRadius must be at least 1, not %g",
                PlanetReflectMinRadius);
 
-  // ── Exosphere / planet species parameters ──
-  numSolarWindSpecies =
-      config.read<int>("ns_solar_wind", ns); // default: all species are SW
-  numPlanetarySpecies =
-      config.read<int>("ns_planetary", 0); // default: no planetary species
-  enableExosphereInjection =
-      config.read<int>("AddExosphereInjection", 0); // 0=off, 1=on
-  maxInjectionRadius = config.read<double>("RmaxExosphereInjection", 3.0);
-  maxExosphereParticlesPerSpecies =
-      config.read<int>("MaxExosphereParticlesPerSpecies", 0); // 0 = unlimited
-  // the solver injects into the species from ns_solar_wind on, whose
-  // neutral parameters (below) are ns_planetary
-  requireInput(numSolarWindSpecies >= 0 && numSolarWindSpecies <= ns &&
-                   numPlanetarySpecies >= 0,
-               "ns_solar_wind must be from 0 to ns (%d) and ns_planetary at "
-               "least 0, not %d and %d",
-               ns, numSolarWindSpecies, numPlanetarySpecies);
-  requireInput(!enableExosphereInjection ||
-                   numPlanetarySpecies == ns - numSolarWindSpecies,
-               "AddExosphereInjection = 1 needs ns_planetary = ns - "
-               "ns_solar_wind = %d, not %d",
-               ns - numSolarWindSpecies, numPlanetarySpecies);
-
-  // the neutral parameters of the planetary species, one value each; without
-  // planetary species one entry of defaults (the arrays are never null)
-  if (numPlanetarySpecies == 0) {
-    neutralSurfaceDensity = std::make_unique<double[]>(1);
-    exosphericScaleHeight = std::make_unique<double[]>(1);
-    photoionizationFrequency = std::make_unique<double[]>(1);
-    macroParticleWeightRatio = std::make_unique<double[]>(1);
-    exosphericScaleHeight[0] = 1.0;
-    macroParticleWeightRatio[0] = 1.0;
-  } else {
-    const char* planetary = "planetary species";
-    readExactList("NeutralSurfaceDensity", numPlanetarySpecies, planetary,
-                  neutralSurfaceDensity);
-    readExactList("ExosphericScaleHeight", numPlanetarySpecies, planetary,
-                  exosphericScaleHeight);
-    readExactList("PhotoionizationFrequency", numPlanetarySpecies, planetary,
-                  photoionizationFrequency);
-    readExactList("MacroParticleWeightRatio", numPlanetarySpecies, planetary,
-                  macroParticleWeightRatio);
-  }
-
   readExactList("uth", ns, "species", uth);
   readExactList("vth", ns, "species", vth);
   readExactList("wth", ns, "species", wth);
@@ -676,7 +732,6 @@ void Collective::ReadInput(const ConfigFile& config) try {
                          SIZE_MAX / layout.bytes(HeatFlux::ComponentCount),
                  "species heat flux exceeds the supported range");
   // A zero per-cell count is allowed for species that start empty.
-  // Nonempty fresh species also need a charge sign (checked below).
   for (int is = 0; is < ns + nstestpart; is++) {
     requireInput(npcelx[is] >= 0 && npcely[is] >= 0 && npcelz[is] >= 0,
                  "npcelx, npcely and npcelz of species %d must be at least 0, "
@@ -687,6 +742,13 @@ void Collective::ReadInput(const ConfigFile& config) try {
                  "particles per cell of species %d exceed the supported count",
                  is);
     const int ppc = getNpcel(is);
+    // Bulk diagnostics include empty physical species. Restart and injection
+    // can populate them independently of the initial particles per cell.
+    if (is < ns || ppc)
+      requireInput(
+          qom[is] != 0. && std::isfinite(1. / qom[is]),
+          "species %d needs nonzero qom with a finite reciprocal, got %g", is,
+          qom[is]);
     if (!ppc)
       continue;
     // Leave room for host vector alignment before converting to int.
@@ -698,9 +760,6 @@ void Collective::ReadInput(const ConfigFile& config) try {
         "initial particle count of species %d exceeds the supported count per "
         "rank",
         is);
-    if (!RESTART1 || is >= ns)
-      requireInput(qom[is] != 0.,
-                   "particle loading needs nonzero qom for species %d", is);
     if (is >= ns)
       requireInput(energy[is - ns] >= 0.,
                    "test-particle energy must be nonnegative for species %d",
@@ -718,14 +777,6 @@ void Collective::ReadInput(const ConfigFile& config) try {
                  "particles",
                  is, rhoINIT[is], rhoINJECT[is]);
   }
-  // the exosphere sizes its particles by those per cell of species 0
-  // (ExosphereIonization)
-  requireInput(!enableExosphereInjection || numPlanetarySpecies == 0 ||
-                   getNpcel(0) > 0,
-               "AddExosphereInjection = 1 sizes the injected particles by "
-               "npcelx * npcely * npcelz of species 0, which is 0: it would "
-               "inject none");
-
   const auto validateCode = [&](const std::string& key, int code,
                                 const auto& names) {
     if (code >= 0 && static_cast<size_t>(code) < std::size(names))
@@ -752,8 +803,6 @@ void Collective::ReadInput(const ConfigFile& config) try {
     for (int is = 0; is < ns; ++is) {
       if (rhoINJECT[is] == 0.)
         continue;
-      requireInput(qom[is] != 0.,
-                   "open inflow needs nonzero qom for injected species %d", is);
       // Components with zero thermal spread are fixed in the velocity sampler.
       const double u = uth[is] == 0. ? u0[is] : 0.;
       const double v = vth[is] == 0. ? v0[is] : 0.;
@@ -810,6 +859,7 @@ void Collective::ReadInput(const ConfigFile& config) try {
   dy = Ly / (double)nyc;
   /*! dz = space step - Z direction */
   dz = Lz / (double)nzc;
+  readExosphere(config);
 
   if (RESTART1) {
     restart_ = std::make_unique<RestartReader>(
@@ -1402,7 +1452,8 @@ Collective::SortDemand Collective::sortDemand(int s) const {
     return SortDemand::Conditional;
   }
   // The first decision follows a completed cycle, for the next mover.
-  if (ParticleMerging && ncycles > 1 && s < numSolarWindSpecies && getNpcel(s))
+  if (ParticleMerging && ncycles > 1 && s < exosphere_.firstSpecies &&
+      getNpcel(s))
     return SortDemand::Conditional;
   return SortDemand::None;
 }
@@ -1569,17 +1620,6 @@ void Collective::Print() {
          << " is not below ParticleMergingThreshold = "
          << ParticleMergingThreshold
          << ": splitting and merging undo each other" << endl;
-  // Empty and restored physical species can still have qom = 0.
-  for (int is = 0; is < ns; is++) {
-    if (qom[is] == 0.0)
-      cout << "WARNING: qom of species " << is
-           << " is 0: its charge sign and mass (q/qom) are not defined: its "
-              "particles, or a charge held fixed for it (a Dipole or Dipole2D "
-              "planet, the open faces of a TaylorGreen restart), make the "
-              "field solve non-finite; with neither, its bulk-flow energy in "
-              "ConservedQuantities.txt is nan"
-           << endl;
-  }
   // the particles written per species (ParticlesOutputTrackedFraction,
   // ParticlesOutputMaxPerCell)
   bool anySet = false;
@@ -1799,27 +1839,29 @@ void Collective::Print() {
   cout << "---------------------" << endl;
   cout << "Exosphere Ionization" << endl;
   cout << "---------------------" << endl;
-  if (enableExosphereInjection && numPlanetarySpecies > 0) {
+  if (exosphere_.count > 0) {
     cout << "Status                     : enabled" << endl;
-    cout << "Solar wind species         : " << numSolarWindSpecies
-         << " (indices 0.." << numSolarWindSpecies - 1 << ")" << endl;
-    cout << "Planetary species          : " << numPlanetarySpecies
-         << " (indices " << numSolarWindSpecies << ".." << ns - 1 << ")"
-         << endl;
-    cout << "Max injection radius       : " << maxInjectionRadius << " d_i"
+    cout << "Solar wind species         : " << exosphere_.firstSpecies;
+    if (exosphere_.firstSpecies)
+      cout << " (indices 0.." << exosphere_.firstSpecies - 1 << ")";
+    cout << endl;
+    cout << "Planetary species          : " << exosphere_.count << " (indices "
+         << exosphere_.firstSpecies << ".." << ns - 1 << ")" << endl;
+    cout << "Max injection radius       : " << exosphere_.maxRadius << " d_i"
          << endl;
     cout << "Planet radius              : " << Planet_radius << " d_i" << endl;
-    for (int i = 0; i < numPlanetarySpecies; i++) {
-      int globalIdx = numSolarWindSpecies + i;
-      cout << "  Species " << globalIdx << " (neutral " << i << "):" << endl;
-      cout << "    NeutralSurfaceDensity    = " << neutralSurfaceDensity[i]
-           << " n_sw" << endl;
-      cout << "    ExosphericScaleHeight    = " << exosphericScaleHeight[i]
-           << " d_i" << endl;
-      cout << "    PhotoionizationFrequency = " << photoionizationFrequency[i]
-           << " wci" << endl;
-      cout << "    MacroParticleWeightRatio = " << macroParticleWeightRatio[i]
+    for (int i = 0; i < exosphere_.count; i++) {
+      const int globalIdx = exosphere_.firstSpecies + i;
+      const auto& neutral = exosphere_.source(globalIdx);
+      cout << "  Species " << globalIdx << " (neutral "
+           << exosphere_.parentIndex(i) << "):" << endl;
+      cout << "    NeutralSurfaceDensity    = " << neutral.density << " n_sw"
            << endl;
+      cout << "    ExosphericScaleHeight    = " << neutral.height << " d_i"
+           << endl;
+      cout << "    PhotoionizationFrequency = " << neutral.frequency << " wci"
+           << endl;
+      cout << "    MacroParticleWeightRatio = " << neutral.weight << endl;
       cout << "    qom                      = " << qom[globalIdx] << endl;
       cout << "    uth/vth/wth              = " << uth[globalIdx] << " / "
            << vth[globalIdx] << " / " << wth[globalIdx] << endl;

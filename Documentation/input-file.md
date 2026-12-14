@@ -82,7 +82,7 @@ The run stops at startup, naming the key, for:
 - a negative `npcel*`, `rhoINIT` or `rhoINJECT`;
 - a species with `rhoINIT` or `rhoINJECT` above 0 but `npcelx * npcely * npcelz = 0`. A species with neither density may load none, as planetary species do.
 
-A nonempty fresh species and a species injected through open faces require nonzero `qom`. The loader uses its sign for charge. An empty or restored physical species with zero `qom` still triggers a warning because charge and mass diagnostics can become nonfinite. Test particles with a positive count require nonnegative `energy`. The parser also rejects counts exceeding the local index or allocation limits.
+Every physical species requires a finite, nonzero `qom` with a finite reciprocal. This includes initially empty species and restarts. The solver uses the sign for charge and the reciprocal for mass diagnostics. To start a species empty, set its density and particles per cell to zero and keep its physical `qom`. Test species with a positive particle count follow the same `qom` rule and require nonnegative `energy`. The parser also rejects counts exceeding the local index or allocation limits.
 
 ## Fields and boundaries
 

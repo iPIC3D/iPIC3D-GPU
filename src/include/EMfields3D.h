@@ -211,7 +211,7 @@ public:
 
   /**
    * @brief Constant-charge planet (Dipole, Dipole2D): the species densities
-   *        set to planetChargeDensity on the nodes of planetNodes.
+   *        set to fixedChargeDensity on the nodes of planetNodes.
    */
   void ConstantChargePlanet();
   /** @brief Impose a constant charge, sign(q) rhoINIT / 4pi, on the four
@@ -692,7 +692,7 @@ public:
   void gpuInterpDensitiesN2C();
 
   // ---- GPU Solver: ConstantChargePlanet ----
-  /** GPU ConstantChargePlanet (Dipole, Dipole2D): rhons = planetChargeDensity
+  /** GPU ConstantChargePlanet (Dipole, Dipole2D): rhons = fixedChargeDensity
    *  on the planet nodes (d_planetNodes_, the host planetNodes list). */
   void gpuConstantChargePlanet();
 
@@ -859,8 +859,8 @@ private: // initialization helpers
    *  device compiler contracts into multiply-adds.  Page-locked: copied to
    *  the device. */
   PinnedVector<int> planetNodes() const;
-  /** sign(q) rhoINIT / 4 pi of species is: its planet charge density. */
-  double planetChargeDensity(int is) const;
+  /** Signed initial charge density held at the planet and open faces. */
+  double fixedChargeDensity(int is) const;
   /** Packed interior cells excluded from the div(E) source by the planet
    *  and open particle layer masks. */
   PinnedVector<int> correctionMaskRows() const;

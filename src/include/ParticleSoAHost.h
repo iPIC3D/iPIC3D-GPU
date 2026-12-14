@@ -304,7 +304,7 @@ public:
 
 private:
   // Used only by nonempty loaders and inflows, validated by Collective.
-  double chargeSign() const { return chargeOverMass_ < 0. ? -1. : 1.; }
+  double chargeSign() const { return iPic3D::chargeSign(chargeOverMass_); }
   double domainLength(int a) const {
     return a == 0 ? domainLengthX_ : a == 1 ? domainLengthY_ : domainLengthZ_;
   }

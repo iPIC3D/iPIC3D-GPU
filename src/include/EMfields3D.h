@@ -379,13 +379,14 @@ public:
    *  advances (the node B is its interpolation, which filters the
    *  grid-scale part) and B_ext averaged from the 8 corner nodes */
   double getLocalBenergy();
-  /*! electric field energy, summed over the ranks */
-  double getEenergy();
-  /*! magnetic field energy, summed over the ranks */
-  double getBenergy();
-  /*! bulk kinetic energy of species is, summed over the ranks (owned nodes
-   *  with the weights of getLocalEenergy) */
-  double getBulkEnergy(int is);
+  struct FieldDiagnostics {
+    double electricEnergy, magneticEnergy, gaussRms;
+    const double* bulkEnergy; // per species, valid until the next report
+  };
+  /** Global energies and RMS of div(E^n) - 4 pi rho_c on physical cells.
+   *  Requires the host E, cell B and species densities and currents copied
+   *  for conserved output. */
+  FieldDiagnostics getFieldDiagnostics();
   /*! Last node this rank owns along x, y, z; the owned nodes are [1, end].
    *  end = n-3 where the next rank or the periodic image holds node n-2,
    *  end = n-2 on a non-periodic last rank (node n-2 is the boundary node),
@@ -706,6 +707,8 @@ public:
   void gpuPoissonImageLocal(cudaSolverType* d_im, cudaSolverType* d_vec);
 
 private:
+  /** Pack the Gauss residual before masking or projection. */
+  void gpuGaussResidual(cudaSolverType* residual, const cudaSolverType invd[3]);
   /** div(E) cleaning (PoissonCorrection, on its cycles; gpuCalculateE):
    *  solve divN2C(gradC2N phi) = divN2C(E) - 4 pi rho with the ghosts of
    *  GhostSet::Phi (odd on a perfect conductor: phi = 0 on the wall), then
@@ -946,6 +949,9 @@ private:
   double delt;
   /*! number of particles species */
   int ns;
+  std::vector<double> nodeWeights_[3]; // fixed by the rank's grid and faces
+  std::vector<double> fieldSums_;      // bulk terms, E, B, squared Gauss norm
+  double localBulkTerm(int species) const; // divide by q/m after reduction
   /*! GEM challenge parameters */
   double B0x, B0y, B0z, delta;
   /** Earth Model parameters */

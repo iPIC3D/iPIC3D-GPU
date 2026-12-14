@@ -789,6 +789,13 @@ void testReconnection(const Build& build) {
         "diagnostics finite up to cycle 10, last " +
             std::to_string(first.lastCycle()));
   if (first.finite()) {
+    const size_t gauss = first.column("Gauss_RMS");
+    check(
+        gauss == first.column("Pz") + 1 &&
+            std::all_of(first.rows.begin(), first.rows.end(),
+                        [gauss](const auto& row) { return row[gauss] >= 0; }) &&
+            first.rows.back()[gauss] > 0,
+        "conserved output includes the Gauss RMS after Pz");
     const size_t total = first.column("Total_Energy");
     const double drift =
         std::fabs(first.rows.back()[total] / first.rows[0][total] - 1);
@@ -840,10 +847,23 @@ void testRestart(const Build& build) {
   writeTrajectory(whole, text);
   writeTrajectory(cut, text);
   if (!runSolver(build, whole, kGem2D, gemKeys(2, 2, 8) + common, kRanks) ||
-      !runSolver(build, cut, kGem2D, gemKeys(2, 2, 4) + common, kRanks) ||
-      !runSolver(build, cut, kGem2D, gemKeys(2, 2, 4) + common, kRanks, true))
+      !runSolver(build, cut, kGem2D, gemKeys(2, 2, 4) + common, kRanks))
+    return;
+
+  // A checkpoint from a version without Gauss_RMS can have an older
+  // conserved table and a backup from a previous restart at this cycle.
+  const auto data = cut / "data";
+  const auto backup = data / "ConservedQuantities_before_cycle4.txt";
+  std::ofstream(data / "ConservedQuantities.txt") << "Cycle Pz\n0 0\n";
+  std::ofstream(backup) << "earlier backup\n";
+  if (!runSolver(build, cut, kGem2D, gemKeys(2, 2, 4) + common, kRanks, true))
     return;
   const Table a = readConserved(whole), b = readConserved(cut);
+  check(
+      a.names == b.names && b.rowAt(4) && !b.rowAt(0) &&
+          lineWith(backup, "earlier backup") == "earlier backup" &&
+          readTable(data / "ConservedQuantities_before_cycle4_2.txt").rowAt(0),
+      "restart preserves both older tables and writes the new columns");
   const double exact = energyDifference(a, b, 4, {"Eenergy", "Kenergy"});
   check(exact < kMaxRestartDifference,
         "E and particle energies at the restart cycle: " + sci(exact));

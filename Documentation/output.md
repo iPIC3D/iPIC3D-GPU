@@ -237,7 +237,17 @@ With `AsyncOutput = 1`, the particle outputs, checkpoints, `shdf5` field outputs
 
 ## Energy diagnostics
 
-Every `DiagnosticsOutputCycle` cycles, the last MPI rank appends a row to `ConservedQuantities.txt`, with the columns `Cycle`, `Total_Energy`, `Momentum`, `Eenergy`, `Benergy`, `Kenergy`, `Total_Charge`, then `Ke[0…ns−1]`, `BulkE[0…ns−1]`, `Mom[0…ns−1]`, `Q[0…ns−1]`, and `Px`, `Py`, `Pz`. A restart appends, so the rows of the cycles it repeats appear twice; `particleNum<rank>.csv` is appended to the same way, with a header line from each restart. A file with other columns is renamed `ConservedQuantities.txt.before_cycle_<cycle>` and a new one starts.
+Every `DiagnosticsOutputCycle` cycles, the last MPI rank appends a row to `ConservedQuantities.txt`, with the columns `Cycle`, `Total_Energy`, `Momentum`, `Eenergy`, `Benergy`, `Kenergy`, `Total_Charge`, then `Ke[0…ns−1]`, `BulkE[0…ns−1]`, `Mom[0…ns−1]`, `Q[0…ns−1]`, then `Px`, `Py`, `Pz` and `Gauss_RMS`. A restart appends to a matching file, so a repeated cycle appears twice. If the columns differ, the first report preserves the old file as `ConservedQuantities_before_cycle<N>.txt` (adding `_2`, `_3`, … if needed) and starts a new one. `particleNum<rank>.csv` gets a header on each restart.
+
+`Gauss_RMS` is the absolute root-mean-square error in Gauss's law over all $N$ physical cells across all ranks.
+
+$$
+\mathrm{Gauss\_RMS} =
+\sqrt{\frac{1}{N}\sum_c
+\left[\mathrm{divN2C}(\mathbf{E}^{n})_c - 4\pi\rho_c^n\right]^2}.
+$$
+
+The diagnostic uses the same node-to-cell divergence and cell charge density (including configured smoothing) as the [electric field correction](field-solver.md#e-correction). It samples $E^n$ after any scheduled correction and boundary updates. It includes cells excluded from correction and omits ghost cells. The column is also written with `PoissonCorrection = no`.
 
 - `Total_Energy` is `Eenergy + Benergy + Kenergy`. `Q[s]` is the sum of the particle charges of species s, and `Total_Charge` their sum.
 - `Eenergy` is the node sum $\sum w\,\tfrac12\Delta V|\mathbf E|^2/4\pi$.

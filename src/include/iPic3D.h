@@ -359,14 +359,7 @@ private:
   std::vector<std::future<void>>
       exosphereTaskFutures; // persistent future buffer (avoids
                             // per-call allocation)
-  double* Ke; // kinetic energy of each species (relativistic in the Dipole
-              // cases, particleSums.cuh)
-  double* BulkEnergy; // bulk kinetic energy of each species, consider the bulk
-                      // motion
-  double* momentum;   // |momentum vector| of each species
-  double* Qtot;       // total charge per species (sum of particle weights)
-  double* Qremoved;   // array of double, with species length, removed charges
-                      // from the depopulation area
+  std::ofstream conserved_;
   std::ofstream pclNumCSV;
 
   IOManager* ioManager; // modular I/O manager (owns backends)
@@ -500,7 +493,6 @@ private:
   string RestartDirName;
   string cq;
   string ds;
-  string num_proc_str;
   int restart_status;
   int first_cycle;
   int ns;
@@ -508,10 +500,6 @@ private:
   int nprocs;
   int myrank;
   int nDistributionBins;
-  double Eenergy;
-  double Benergy;
-  double TOTenergy;
-  double TOTmomentum; // |total momentum vector|
 
   // ======= Particle count control (splitting and merging) =======
   // Per species: the reference count of this rank (particles per cell times

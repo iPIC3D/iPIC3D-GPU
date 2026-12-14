@@ -262,8 +262,7 @@ c_Solver::c_Solver()
       heatFluxOutputEnabled_(false), heatFluxScheduledCycle_(-1),
       heatFluxStream(nullptr), heatFluxReadDoneEvt(nullptr),
       heatFluxHostDoneEvt(nullptr), heatFluxCUDAPtr(nullptr),
-      heatFluxBulkCUDAPtr(nullptr), Ke(0), BulkEnergy(0), momentum(0), Qtot(0),
-      Qremoved(0) {}
+      heatFluxBulkCUDAPtr(nullptr) {}
 
 /**
  * @brief Destroy the solver and release host-side runtime objects.
@@ -303,12 +302,6 @@ c_Solver::~c_Solver() {
   }
 
   delete exosphereIonization;
-
-  delete[] Ke;
-  delete[] BulkEnergy;
-  delete[] momentum;
-  delete[] Qtot;
-  delete[] Qremoved;
 
   // The fields borrow the grid, topology and configuration until teardown.
   delete EMf;
@@ -380,11 +373,6 @@ int c_Solver::Init(int argc, char** argv) {
   }
   // We create a new communicator with a 3D virtual Cartesian topology
   vct->setup_vctopology(MPIdata::get_PicGlobalComm());
-  {
-    stringstream num_proc_ss;
-    num_proc_ss << vct->getCartesian_rank();
-    num_proc_str = num_proc_ss.str();
-  }
 #ifdef BATSRUS
   // set index offset for each processor
   col->setGlobalStartIndex(vct);
@@ -527,18 +515,12 @@ int c_Solver::Init(int argc, char** argv) {
   ioManager = new IOManager;
   ioManager->init(col, vct, grid, EMf, particlesHost, testpart, first_cycle);
 
-  Ke = new double[ns];
-  BulkEnergy = new double[ns];
-  momentum = new double[ns];
-  Qtot = new double[ns];
   cq = SaveDirName + "/ConservedQuantities.txt";
   // Restarts append to the existing file; fresh runs start a new one.
   if (myrank == 0 && restart_status == 0) {
     ofstream my_file(cq.c_str());
     my_file.close();
   }
-
-  Qremoved = new double[ns];
 #endif
 
   // ======= Exosphere ionization source =======
@@ -3058,95 +3040,105 @@ void c_Solver::sumParticlesAsync() {
                              outputStream));
 }
 
+#if IPIC3D_COMPILE_DISK_OUTPUT
+// Check the schema once, on the first diagnostic cycle. Leave a restart
+// with no reports untouched. A failed read or backup must stop the append.
+[[gnu::cold, gnu::noinline]] static void
+openConserved(std::ofstream& out, const std::string& path,
+              const std::string& header, int cycle) {
+  bool append = false;
+  if (std::filesystem::exists(path) && std::filesystem::file_size(path)) {
+    std::ifstream in(path);
+    std::string old;
+    if (!std::getline(in, old))
+      eprintf("Cannot read conserved diagnostics %s", path.c_str());
+    append = old == header && !in.eof();
+    in.close();
+    if (!append) {
+      keepAside({path}, cycle);
+      std::cout << "Kept incompatible conserved diagnostics before cycle "
+                << cycle << std::endl;
+    }
+  }
+  out.open(path, std::ios::app);
+  if (!append)
+    out << header << '\n';
+  out << std::left << std::scientific << std::setprecision(6);
+}
+#endif
+
 /**
  * @brief Append conserved-quantity diagnostics to the rank-selected text file.
  * @param cycle Simulation cycle being written.
  */
 void c_Solver::WriteConserved(int cycle) {
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  if (col->diagnostics_due(cycle)) {
-    // The particle sums of the cycle, computed on the GPU by
-    // outputCopyAsync(cycle - 1) on outputStream (primed in Init for the
-    // first cycle): eventOutputCopy follows them. The mover launched just
-    // before WriteOutput() only waits for it on the GPU, so wait here.
-    awaitOutputCopy();
-    std::vector<ParticleSums> sums(ns);
-    MPI_Allreduce(particleSumsHostPtr, sums.data(), kParticleSumsValues * ns,
-                  MPI_DOUBLE, MPI_SUM, vct->getParticleComm());
-    Eenergy = EMf->getEenergy();
-    Benergy = EMf->getBenergy();
-    TOTenergy = 0.0;
-    double TOTcharge = 0.0;
-    double P[3] = {0.0, 0.0, 0.0}; // total momentum vector
-    auto norm = [](const double a[3]) {
-      return std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-    };
-    for (int is = 0; is < ns; is++) {
-      Ke[is] = sums[is].energy;
-      BulkEnergy[is] = EMf->getBulkEnergy(is);
-      TOTenergy += Ke[is];
-      momentum[is] = norm(sums[is].momentum);
-      for (int c = 0; c < 3; c++)
-        P[c] += sums[is].momentum[c];
-      Qtot[is] = sums[is].charge;
-      TOTcharge += Qtot[is];
-    }
-    TOTmomentum = norm(P);
-    if (myrank == (nprocs - 1)) {
-      const int cw = 16; // column width
-      std::ostringstream h;
-      h << std::left << std::setw(8) << "Cycle" << std::setw(cw)
-        << "Total_Energy" << std::setw(cw) << "Momentum" << std::setw(cw)
-        << "Eenergy" << std::setw(cw) << "Benergy" << std::setw(cw) << "Kenergy"
-        << std::setw(cw) << "Total_Charge";
-      for (int is = 0; is < ns; is++)
-        h << std::setw(cw) << ("Ke[" + std::to_string(is) + "]");
-      for (int is = 0; is < ns; is++)
-        h << std::setw(cw) << ("BulkE[" + std::to_string(is) + "]");
-      for (int is = 0; is < ns; is++)
-        h << std::setw(cw) << ("Mom[" + std::to_string(is) + "]");
-      for (int is = 0; is < ns; is++)
-        h << std::setw(cw) << ("Q[" + std::to_string(is) + "]");
-      h << std::setw(cw) << "Px" << std::setw(cw) << "Py" << std::setw(cw)
-        << "Pz";
-      const std::string header = h.str();
-      // The header starts a new file: a fresh run, or a restart without the
-      // file.  A file with other columns (a restart of a run written by
-      // another version) is kept under another name, not appended to.
-      std::string existingHeader;
-      {
-        std::ifstream existing(cq);
-        std::getline(existing, existingHeader);
-      }
-      if (!existingHeader.empty() && existingHeader != header) {
-        const std::string kept = cq + ".before_cycle_" + std::to_string(cycle);
-        std::rename(cq.c_str(), kept.c_str());
-        std::cout << "ConservedQuantities.txt had other columns; kept as "
-                  << kept << std::endl;
-        existingHeader.clear();
-      }
-      ofstream my_file(cq.c_str(), fstream::app);
-      my_file << std::scientific << std::setprecision(6);
-      if (existingHeader.empty())
-        my_file << header << endl;
-      my_file << std::left << std::setw(8) << cycle << std::setw(cw)
-              << (Eenergy + Benergy + TOTenergy) << std::setw(cw) << TOTmomentum
-              << std::setw(cw) << Eenergy << std::setw(cw) << Benergy
-              << std::setw(cw) << TOTenergy << std::setw(cw) << TOTcharge;
-      for (int is = 0; is < ns; is++)
-        my_file << std::setw(cw) << Ke[is];
-      for (int is = 0; is < ns; is++)
-        my_file << std::setw(cw) << BulkEnergy[is];
-      for (int is = 0; is < ns; is++)
-        my_file << std::setw(cw) << momentum[is];
-      for (int is = 0; is < ns; is++)
-        my_file << std::setw(cw) << Qtot[is];
-      for (int c = 0; c < 3; c++)
-        my_file << std::setw(cw) << P[c];
-      my_file << endl;
-      my_file.close();
-    }
+  if (!col->diagnostics_due(cycle))
+    return;
+
+  // The event follows the per-species sums on outputStream. The next
+  // outputCopyAsync overwrites them, so reduce this cycle in place.
+  awaitOutputCopy();
+  auto* const sums = particleSumsHostPtr;
+  MPI_Allreduce(MPI_IN_PLACE, sums, kParticleSumsValues * ns, MPI_DOUBLE,
+                MPI_SUM, vct->getParticleComm());
+  const auto fields = EMf->getFieldDiagnostics();
+  if (myrank != nprocs - 1)
+    return;
+
+  double kinetic = 0.0, charge = 0.0, p[3] = {};
+  for (int s = 0; s < ns; ++s) {
+    kinetic += sums[s].energy;
+    charge += sums[s].charge;
+    for (int c = 0; c < 3; ++c)
+      p[c] += sums[s].momentum[c];
   }
+  auto norm = [](const double a[3]) {
+    return std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+  };
+
+  // Header and rows have the same ordering, including each species block.
+  constexpr int width = 16;
+  const auto columns = [&](auto emit) {
+    emit("Total_Energy",
+         fields.electricEnergy + fields.magneticEnergy + kinetic);
+    emit("Momentum", norm(p));
+    emit("Eenergy", fields.electricEnergy);
+    emit("Benergy", fields.magneticEnergy);
+    emit("Kenergy", kinetic);
+    emit("Total_Charge", charge);
+    for (int s = 0; s < ns; ++s)
+      emit("Ke", sums[s].energy, s);
+    for (int s = 0; s < ns; ++s)
+      emit("BulkE", fields.bulkEnergy[s], s);
+    for (int s = 0; s < ns; ++s)
+      emit("Mom", norm(sums[s].momentum), s);
+    for (int s = 0; s < ns; ++s)
+      emit("Q", sums[s].charge, s);
+    emit("Px", p[0]);
+    emit("Py", p[1]);
+    emit("Pz", p[2]);
+    emit("Gauss_RMS", fields.gaussRms);
+  };
+  if (!conserved_.is_open()) {
+    std::ostringstream header;
+    header << std::left << std::setw(8) << "Cycle";
+    columns([&](const char* name, double, int s = -1) {
+      header << std::setw(width);
+      if (s < 0)
+        header << name;
+      else
+        header << (std::string(name) + "[" + std::to_string(s) + "]");
+    });
+    openConserved(conserved_, cq, header.str(), cycle);
+  }
+  conserved_ << std::setw(8) << cycle;
+  columns([&](const char*, double value, int = -1) {
+    conserved_ << std::setw(width) << value;
+  });
+  conserved_ << std::endl;
+  if (!conserved_)
+    eprintf("Cannot append conserved diagnostics to %s", cq.c_str());
 #else
   (void)cycle;
   return;

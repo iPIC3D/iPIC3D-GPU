@@ -48,6 +48,7 @@
 #include "cudaTypeDef.cuh"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -161,6 +162,10 @@ static auto reserveVectors(std::array<DeviceArray<cudaSolverType>, N>& vectors,
   return ptrs;
 }
 
+static std::array<cudaSolverType, 3> inverseSpacing(const Grid& grid) {
+  return {grid.get_invdx(), grid.get_invdy(), grid.get_invdz()};
+}
+
 void EMfields3D::gpuSolverAllocate() {
   if (gpuSolverAllocated_)
     return;
@@ -246,25 +251,29 @@ void EMfields3D::gpuSolverAllocate() {
     imageBoxes_ =
         maxwellImageBoxes(nCell, cellStart, cellEnd, flat, solver_.haloOverlap);
 
+    // Diagnostics need the packed cell rows even when Poisson correction is
+    // disabled. Only an enabled solve needs vectors and a correction mask.
+    const Grid* grid = &get_grid();
+    const auto invd = inverseSpacing(*grid);
+    const double invh2[3] = {invd[0] * invd[0], invd[1] * invd[1],
+                             invd[2] * invd[2]};
+    const bool noFaces[6] = {};
+    const int cellRows[3] = {nxc - 2, nyc - 2, nzc - 2};
+    divE_.op = lap27Op(cellRows, invh2, flat, noFaces, noFaces, false);
+
     // The cleaning solves (GPUCleaning.cuh), when on.  Null spaces: the
     // constants for div(E) with every axis periodic and for div(B) when every
     // face is periodic or a perfect conductor; the checkerboards of two axes
     // each periodic with an even cell count or, for div(E), between two
     // perfect conductors (the odd ghosts of phi).
     if (solver_.cleaningEnabled()) {
-      const Grid* grid = &get_grid();
-      const double invh2[3] = {grid->get_invdx() * grid->get_invdx(),
-                               grid->get_invdy() * grid->get_invdy(),
-                               grid->get_invdz() * grid->get_invdz()};
       const bool* periodic = bs.periodic;
       const int N[3] = {col->getNxc(), col->getNyc(), col->getNzc()};
       const int offset[3] = {grid->getCellOffsetX(), grid->getCellOffsetY(),
                              grid->getCellOffsetZ()};
       if (solver_.divE.enabled) {
-        const bool none[6] = {}, notShared[3] = {};
-        const int cellRows[3] = {nxc - 2, nyc - 2, nzc - 2};
+        const bool notShared[3] = {};
         CleaningSolve& s = divE_;
-        s.op = lap27Op(cellRows, invh2, flat, none, none, false);
         s.rows = lap27Rows(nCell, flat, solver_.haloOverlap);
         s.null = cleaningNullSpace(s.op, false, N, offset, periodic, notShared,
                                    bs.conductorAxis,
@@ -2731,6 +2740,38 @@ bool EMfields3D::cleaningAtRoundOff(const cudaSolverType* d_b, int n,
   return norm2[0] <= floor * floor * norm2[1];
 }
 
+void EMfields3D::gpuGaussResidual(cudaSolverType* residual,
+                                  const cudaSolverType invd[3]) {
+  gpuDivN2CRhoToKrylov(residual, d_Ex.devPtr(), d_Ey.devPtr(), d_Ez.devPtr(),
+                       d_rhoc.devPtr(), -FourPI, nyn, nzn, invd, divE_.op,
+                       solverStream_);
+}
+
+EMfields3D::FieldDiagnostics EMfields3D::getFieldDiagnostics() {
+  // The Maxwell solve has finished. Reuse its cell and reduction scratch
+  // while the CPU sums the energies of the same output cycle.
+  gpuGaussResidual(d_divE_work.devPtr(), inverseSpacing(get_grid()).data());
+  gpuNorm2_async(d_divE_work.devPtr(), _grid.sizes().interiorCells(),
+                 d_blasScratch, h_gmresReduceLocal, solverStream_);
+  double* const bulk = fieldSums_.data();
+  double* const sums = bulk + ns;
+  sums[0] = getLocalEenergy();
+  sums[1] = getLocalBenergy();
+  for (int s = 0; s < ns; ++s)
+    bulk[s] = localBulkTerm(s);
+  cudaErrChk(cudaStreamSynchronize(solverStream_));
+  sums[2] = h_gmresReduceLocal[0];
+  MPI_Allreduce(MPI_IN_PLACE, fieldSums_.data(), int(fieldSums_.size()),
+                MPI_DOUBLE, MPI_SUM, get_vct().getFieldComm());
+  for (int s = 0; s < ns; ++s)
+    bulk[s] /= qom[s];
+
+  // A rank can own fewer cells than its neighbours.
+  const auto& col = get_col();
+  const double cells = double(col.getNxc()) * col.getNyc() * col.getNzc();
+  return {sums[0], sums[1], std::sqrt(sums[2] / cells), bulk};
+}
+
 // =========================================================================
 //  gpuPoissonCorrection (div(E) cleaning)
 // =========================================================================
@@ -2740,15 +2781,11 @@ void EMfields3D::gpuPoissonCorrection(int cycle) {
     return;
   profiling::Range range(profiling::Region::PoissonCorrection);
 
-  const Grid* grid = &get_grid();
-  const cudaSolverType invd[3] = {grid->get_invdx(), grid->get_invdy(),
-                                  grid->get_invdz()};
+  const auto invd = inverseSpacing(get_grid());
 
   // b = divN2C(E) - 4π rho on the centres; a b at the round-off of div(E)
   // and of the species charge leaves nothing to clean
-  gpuDivN2CRhoToKrylov(divE_.b.devPtr(), d_Ex.devPtr(), d_Ey.devPtr(),
-                       d_Ez.devPtr(), d_rhoc.devPtr(), -FourPI, nyn, nzn, invd,
-                       divE_.op, solverStream_);
+  gpuGaussResidual(divE_.b.devPtr(), invd.data());
   // Omit these source terms before the null-space projection.
   gpuSetNodesKernel(divE_.b.devPtr(), d_correctionMaskRows_.devPtr(),
                     d_correctionMaskRows_.size(), 0.0, solverStream_);
@@ -2772,7 +2809,7 @@ void EMfields3D::gpuPoissonCorrection(int cycle) {
                       solverStream_);
   exchangeAndFill(GhostSet::Phi, phi, 1);
   gpuSubGradC2N(d_Ex.devPtr(), d_Ey.devPtr(), d_Ez.devPtr(), d_PHI.devPtr(),
-                nxn, nyn, nzn, invd, solverStream_);
+                nxn, nyn, nzn, invd.data(), solverStream_);
   // The values of the identity rows: on a wall the correction leaves E_t at
   // round-off (the odd ghost cancels the tangential differences only to the
   // rounding of their sum), on an inflow face it changes E0.  Then the
@@ -2799,14 +2836,13 @@ void EMfields3D::gpuPoissonCorrection(int cycle) {
 
 void EMfields3D::gpuApplyDivBCleaning(int cycle) {
   profiling::Range range(profiling::Region::DivBCleaning);
-  const Grid* grid = &get_grid();
-  const cudaSolverType invd[3] = {grid->get_invdx(), grid->get_invdy(),
-                                  grid->get_invdz()};
+  const auto invd = inverseSpacing(get_grid());
 
   // b = divC2N(Bc) on the nodes (0 on the face rows); at round-off, about
   // eps |Bc| / h, there is nothing to clean
   gpuDivC2NToKrylov(divB_.b.devPtr(), d_Bxc.devPtr(), d_Byc.devPtr(),
-                    d_Bzc.devPtr(), nyc, nzc, invd, divB_.op, solverStream_);
+                    d_Bzc.devPtr(), nyc, nzc, invd.data(), divB_.op,
+                    solverStream_);
   const size_t cells = _grid.sizes().cells();
   const double invh2 =
       invd[0] * invd[0] + invd[1] * invd[1] + invd[2] * invd[2];
@@ -2824,7 +2860,7 @@ void EMfields3D::gpuApplyDivBCleaning(int cycle) {
   gpuSolver2PhysLap27(d_PSI.devPtr(), divB_.x.devPtr(), nyn, nzn, divB_.op,
                       solverStream_);
   gpuSubGradN2C(d_Bxc.devPtr(), d_Byc.devPtr(), d_Bzc.devPtr(), d_PSI.devPtr(),
-                nxc, nyc, nzc, invd, solverStream_);
+                nxc, nyc, nzc, invd.data(), solverStream_);
   // (GhostSet::BCell, and BCellWall with a case wall; the cleaning keeps B_n
   // of the wall cells, zero normal gradient of psi on a conductor, so the
   // conductor ghosts keep the wall value)

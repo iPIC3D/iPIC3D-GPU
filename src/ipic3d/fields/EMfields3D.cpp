@@ -74,10 +74,10 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
       invVOL(grid->getInvVOL()), xStart(grid->getXstart()),
       xEnd(grid->getXend()), yStart(grid->getYstart()), yEnd(grid->getYend()),
       zStart(grid->getZstart()), zEnd(grid->getZend()), Lx(col->getLx()),
-      Ly(col->getLy()), Lz(col->getLz()), ns(col->getNs()), c(col->getC()),
-      dt(col->getDt()), th(col->getTh()), ue0(col->getU0(0)),
-      ve0(col->getV0(0)), we0(col->getW0(0)),
-      x_center_dipole(col->getx_center_dipole()),
+      Ly(col->getLy()), Lz(col->getLz()), ns(col->getNs()),
+      fieldSums_(size_t(ns) + 3), c(col->getC()), dt(col->getDt()),
+      th(col->getTh()), ue0(col->getU0(0)), ve0(col->getV0(0)),
+      we0(col->getW0(0)), x_center_dipole(col->getx_center_dipole()),
       y_center_dipole(col->gety_center_dipole()),
       z_center_dipole(col->getz_center_dipole()),
       x_center_planet(col->getx_center_planet()),
@@ -112,6 +112,8 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
       //
       // external magnetic field
       Bx_ext(nxn, nyn, nzn), By_ext(nxn, nyn, nzn), Bz_ext(nxn, nyn, nzn) {
+  ownedNodeWeights(nodeWeights_);
+
   // External imposed fields
   //
   B1x = col->getB1x();
@@ -389,8 +391,7 @@ void EMfields3D::ownedNodeWeights(std::vector<double> w[3]) const {
 }
 
 double EMfields3D::getLocalEenergy() {
-  std::vector<double> w[3];
-  ownedNodeWeights(w);
+  const auto& w = nodeWeights_;
   const int ni = (int)w[0].size(), nj = (int)w[1].size(), nk = (int)w[2].size();
   const double *wx = w[0].data(), *wy = w[1].data(), *wz = w[2].data();
   const double *ex = Ex.get_arr(), *ey = Ey.get_arr(), *ez = Ez.get_arr();
@@ -438,26 +439,8 @@ double EMfields3D::getLocalBenergy() {
   return .5 * dx * dy * dz * sum / FourPI;
 }
 
-double EMfields3D::getEenergy() {
-  double localEenergy = getLocalEenergy();
-  double totalEenergy = 0.0;
-  MPI_Allreduce(&localEenergy, &totalEenergy, 1, MPI_DOUBLE, MPI_SUM,
-                (&get_vct())->getFieldComm());
-  return totalEenergy;
-}
-
-double EMfields3D::getBenergy() {
-  double localBenergy = getLocalBenergy();
-  double totalBenergy = 0.0;
-  MPI_Allreduce(&localBenergy, &totalBenergy, 1, MPI_DOUBLE, MPI_SUM,
-                (&get_vct())->getFieldComm());
-  return totalBenergy;
-}
-
-/*! get bulk kinetic energy*/
-double EMfields3D::getBulkEnergy(int is) {
-  std::vector<double> w[3];
-  ownedNodeWeights(w);
+double EMfields3D::localBulkTerm(int is) const {
+  const auto& w = nodeWeights_;
   const int ni = (int)w[0].size(), nj = (int)w[1].size(), nk = (int)w[2].size();
   const double *wx = w[0].data(), *wy = w[1].data(), *wz = w[2].data();
   const size_t species = size_t(is) * _grid.sizes().nodes();
@@ -480,11 +463,7 @@ double EMfields3D::getBulkEnergy(int is) {
       }
       sum += wx[i] * wy[j] * s;
     }
-  const double localBenergy = 0.5 * dx * dy * dz * sum;
-  double totalBenergy = 0.0;
-  MPI_Allreduce(&localBenergy, &totalBenergy, 1, MPI_DOUBLE, MPI_SUM,
-                (&get_vct())->getFieldComm());
-  return (totalBenergy / qom[is]);
+  return 0.5 * dx * dy * dz * sum;
 }
 
 /*! Print info about electromagnetic field */

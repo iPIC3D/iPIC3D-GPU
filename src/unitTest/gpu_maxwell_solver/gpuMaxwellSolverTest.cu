@@ -1079,6 +1079,15 @@ void checkUniformElectric(EMfields3D& fields, Check& check) {
   fields.gpuSolverSyncD2H(FieldOutputArrays::all(), stream);
   checkElectric(electric, check, fullBounds(electric[0]), kUniformLabels,
                 [](size_t, size_t, size_t) { return kUniformElectric; });
+
+  // No Poisson solve in this case. A uniform E has zero divergence, so
+  // a constant charge tests the absolute scale and the unprojected mean.
+  fields.gpuRhoc().setAll(0.25, stream);
+  check.near("Gauss RMS without cleaning",
+             fields.getFieldDiagnostics().gaussRms, M_PI, 0, 0, 0);
+  fields.gpuRhoc().setAll(0.0, stream);
+  check.near("neutral Gauss RMS", fields.getFieldDiagnostics().gaussRms, 0.0, 0,
+             0, 0);
 }
 
 // Use the physical order independently of the production mapping. A swapped
@@ -1363,12 +1372,23 @@ void runConductorWallCase(EMfields3D& fields, Grid3DCU& grid,
         toHost(gauss.devPtr(), cells, stream);
     const PinnedVector<cudaSolverType> rho =
         toHost(fields.gpuRhoc().devPtr(), cells, stream);
-    double r = 0.0;
+    double r = 0.0, sum = 0.0;
     for (int i = 1; i < nxc - 1; i++)
       for (int j = 1; j < nyc - 1; j++)
-        for (int k = 1; k < nzc - 1; k++)
-          r = std::max(
-              r, std::fabs(d[cell(i, j, k)] - 4.0 * M_PI * rho[cell(i, j, k)]));
+        for (int k = 1; k < nzc - 1; k++) {
+          const auto p = cell(i, j, k);
+          const double residual = d[p] - 4.0 * M_PI * rho[p];
+          r = std::max(r, std::fabs(residual));
+          sum += residual * residual;
+        }
+    MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPI_DOUBLE, MPI_SUM,
+                  vct.getFieldComm());
+    const double count = double(input.nxc) * input.nyc * input.nzc;
+    FieldOutputArrays mask;
+    mask.E = mask.cellB = mask.speciesRho = mask.speciesJ = true;
+    fields.gpuSolverSyncD2H(mask, stream);
+    check.near("Gauss RMS", fields.getFieldDiagnostics().gaussRms,
+               std::sqrt(sum / count), 0, 0, 0);
     return r;
   };
   GPUFieldArray3* const storedE[3] = {&fields.gpuEx(), &fields.gpuEy(),

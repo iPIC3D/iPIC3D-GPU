@@ -2,9 +2,9 @@
 #define ARRAY_CUDA_CUH
 
 #include "cudaTypeDef.cuh"
+#include "errors.h"
 #include <cstddef>
 #include <limits>
-#include <stdexcept>
 #include <utility>
 
 /** One contiguous device allocation. The host owns it and kernels use devPtr().
@@ -50,6 +50,7 @@ public:
   T* devPtr() { return ptr_; }
   const T* devPtr() const { return ptr_; }
   size_t size() const { return size_; }
+  size_t bytes() const { return size_ * sizeof(T); }
 
   /** Hand off the current allocation, optionally taking ownership of another.
    *  The cell sorter exchanges its scratch allocation with a live SoA field. */
@@ -73,12 +74,12 @@ public:
     if (factor > 1.0) {
       const double scaled = n * factor;
       if (scaled >= static_cast<double>(std::numeric_limits<size_t>::max()))
-        throw std::length_error(
+        diagnostics::throwLengthError(
             "Device array growth exceeds addressable memory");
       capacity = static_cast<size_t>(scaled);
     }
     if (capacity > std::numeric_limits<size_t>::max() / sizeof(T))
-      throw std::length_error("Device array exceeds addressable memory");
+      diagnostics::throwLengthError("Device array exceeds addressable memory");
     free();
     T* next = nullptr;
     cudaErrChk(cudaMalloc(&next, capacity * sizeof(T)));

@@ -2,6 +2,7 @@
 #define PARTICLE_SOA_DEVICE_CUH
 
 #include "cudaTypeDef.cuh"
+#include <array>
 
 /**
  * @brief Lightweight POD descriptor for SoA particle data on the GPU.
@@ -48,5 +49,19 @@ struct ParticleSoADevice {
 };
 
 static_assert(std::is_trivially_copyable_v<ParticleSoADevice>);
+
+namespace ParticleStorage {
+// The floating-point arrays are allocated together on both host and device.
+// The optional integer ID is separate and has its own element type.
+template <class SoA> constexpr auto values(SoA& a) {
+  return std::array{&a.u, &a.v, &a.w, &a.q, &a.x, &a.y, &a.z};
+}
+
+constexpr size_t bytes(size_t capacity, bool tracked) {
+  constexpr ParticleSoADevice view{};
+  return capacity * (values(view).size() * sizeof(cudaParticleType) +
+                     (tracked ? sizeof(cudaPclType_ID) : 0));
+}
+} // namespace ParticleStorage
 
 #endif // PARTICLE_SOA_DEVICE_CUH

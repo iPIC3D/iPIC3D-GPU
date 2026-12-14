@@ -151,6 +151,7 @@ public:
 private:
   c_Solver& solver;
   const DataAnalysisInput input;
+  std::vector<int> sortMask;
   // the GPU work of the analyses, below the field solve it overlaps; null
   // when no analysis is on
   OwnedStream stream;
@@ -304,6 +305,11 @@ void dataAnalysisPipelineImpl::initAnalyses() {
     printBins("spectra", partition.M,
               macrocellSpectra::kSpectraBins *
                   sizeof(macrocellSpectra::macrocellHistType));
+  }
+  if (macrocellHistogram || macrocellHist) {
+    sortMask.resize(solver.ns);
+    for (int s = 0; s < solver.ns; ++s)
+      sortMask[s] = input.sortsSpecies(s);
   }
 }
 
@@ -596,13 +602,9 @@ void dataAnalysisPipelineImpl::analysisEntry(int cycle) {
  *  from the mover's field buffer: pack the current field (the buffer holds
  *  the B of before the last CalculateB). */
 void dataAnalysisPipelineImpl::prepareAnalysis(int cycle) {
-  if (!input.runsAt(cycle) || !(macrocellHist || macrocellHistogram))
+  if (!input.runsAt(cycle) || sortMask.empty())
     return;
-  std::vector<int> sort(solver.ns);
-  for (int s = 0; s < solver.ns; s++)
-    sort[s] = (macrocellHistogram && input.histogramSpecies[s]) ||
-              (macrocellHist && input.spectraSpecies[s]);
-  solver.sortSpecies(sort);
+  solver.sortSpecies(sortMask);
   if (macrocellHist)
     solver.refreshFieldForPclsDeviceBuffer(true);
 }

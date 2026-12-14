@@ -342,10 +342,9 @@ void ParticleCommInjection::appendFromAoS(const SpeciesParticle* buffer,
                                           int count) {
   if (count <= 0)
     return;
-  const int newTotalNOP = getCommNOP() + count;
-  const int padded = roundup_to_multiple(newTotalNOP, DVECWIDTH);
-  commPcls.reserve(padded);
   const int oldSize = commPcls.size();
+  if (count > commPcls.maxCapacity - oldSize)
+    eprintf("Particle communication buffer exceeds the supported capacity");
   commPcls.resize(oldSize + count);
   memcpy(commPcls.getList() + oldSize, buffer, count * sizeof(SpeciesParticle));
 }

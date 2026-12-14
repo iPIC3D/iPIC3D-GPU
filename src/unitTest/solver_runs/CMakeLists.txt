@@ -35,6 +35,7 @@ unit_test_environment(launch_environment)
 add_test(NAME solver_input
          COMMAND ${CMAKE_COMMAND} -DLAUNCH=${CMAKE_CURRENT_SOURCE_DIR}/../launch.sh
                  -DEXE=$<TARGET_FILE:iPIC3D> -DDECK=${config_deck}
+                 -DHDF5=${USE_HDF5} -DADIOS2=${USE_ADIOS2}
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/checkInput.cmake)
 set_tests_properties(solver_input PROPERTIES TIMEOUT 90 PROCESSORS 2
                                              ENVIRONMENT "${launch_environment}")

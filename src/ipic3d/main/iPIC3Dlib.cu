@@ -36,6 +36,7 @@
 #include "RestartRemapPlan.h"
 #include "VCtopology3D.h"
 #include "debug.h"
+#include "errors.h"
 #include "iPic3D.h"
 #include "ipicdefs.h"
 #include "mpi.h"
@@ -87,8 +88,10 @@ constexpr double SCRATCH_GROWTH_FACTOR =
 // Shift per cycle of the parents the particle splitting takes: 2^32 over the
 // golden ratio, so that the shifts of successive cycles are far apart.
 constexpr uint32_t SPLIT_PARENT_STRIDE = 2654435761u;
+#if IPIC3D_COMPILE_DIAGNOSTIC_CALCULATIONS
 // smallest density of the heat flux (the bulk velocity J / rho)
 constexpr cudaMomentType HEAT_FLUX_RHO_FLOOR = 1.0e-30;
+#endif
 // Salt of the keys of ParticlesOutputTrackedFraction and
 // ParticlesOutputMaxPerCell (particleOutputSelect.cuh),
 // times species + 1: the species are chosen independently.
@@ -102,17 +105,6 @@ struct ProbedField {
   GPUFieldArray3& (EMfields3D::*main)();
   GPUFieldArray3& (EMfields3D::*background)();
 };
-// A moment of every species: its columns <name>_<species>, the factor
-// between it and the one written, and its array.
-struct ProbedMoment {
-  const char* name;
-  double scale;
-  GPUFieldArray4& (EMfields3D::*array)();
-};
-// The columns in the order they are written: the fields, then the moments of
-// each species. B is the node B plus the external B (zero in the cases
-// without one); the density is written as in the field output. A new value
-// is a line here.
 constexpr ProbedField PROBED_FIELDS[] = {
     {"Ex", &EMfields3D::gpuEx, nullptr},
     {"Ey", &EMfields3D::gpuEy, nullptr},
@@ -121,40 +113,7 @@ constexpr ProbedField PROBED_FIELDS[] = {
     {"By", &EMfields3D::gpuByn, &EMfields3D::gpuBy_ext},
     {"Bz", &EMfields3D::gpuBzn, &EMfields3D::gpuBz_ext},
 };
-constexpr ProbedMoment PROBED_MOMENTS[] = {
-    {"rho", kOutputDensityScale, &EMfields3D::gpuRhons},
-    {"Jx", 1.0, &EMfields3D::gpuJxs},
-    {"Jy", 1.0, &EMfields3D::gpuJys},
-    {"Jz", 1.0, &EMfields3D::gpuJzs},
-    {"PXX", 1.0, &EMfields3D::gpuPXXsn},
-    {"PXY", 1.0, &EMfields3D::gpuPXYsn},
-    {"PXZ", 1.0, &EMfields3D::gpuPXZsn},
-    {"PYY", 1.0, &EMfields3D::gpuPYYsn},
-    {"PYZ", 1.0, &EMfields3D::gpuPYZsn},
-    {"PZZ", 1.0, &EMfields3D::gpuPZZsn},
-};
-
 using namespace iPic3D;
-
-/**
- * @brief Copy the input file into the output folder, so the folder holds the
- *        input next to the build identity of the run. A fresh run keeps the
- *        input's name; a restart adds ".restart<cycle>" so every run segment
- *        keeps its own input. A failure is reported, not fatal.
- * @return The copy's path, or an empty string if nothing was copied.
- */
-/** The columns of the probes for ns species (PROBED_FIELDS, then
- *  PROBED_MOMENTS of each species). */
-static std::vector<ProbeColumn> probeColumns(int ns) {
-  std::vector<ProbeColumn> columns;
-  for (const ProbedField& field : PROBED_FIELDS)
-    columns.push_back({field.name, 1.0});
-  for (int s = 0; s < ns; s++)
-    for (const ProbedMoment& moment : PROBED_MOMENTS)
-      columns.push_back(
-          {std::string(moment.name) + "_" + std::to_string(s), moment.scale});
-  return columns;
-}
 
 /** Their node arrays on the GPU as they are now, in the same order. */
 static void setProbeArrays(EMfields3D& fields, int ns, ProbeArrays* arrays) {
@@ -163,10 +122,34 @@ static void setProbeArrays(EMfields3D& fields, int ns, ProbeArrays* arrays) {
                  field.background ? (fields.*field.background)().devPtr()
                                   : nullptr};
   for (int s = 0; s < ns; s++)
-    for (const ProbedMoment& moment : PROBED_MOMENTS)
-      *arrays++ = {(fields.*moment.array)().speciesPtr(s), nullptr};
+    for (auto* plane : fields.speciesMoments(s))
+      *arrays++ = {plane, nullptr};
 }
 
+#if IPIC3D_COMPILE_DISK_OUTPUT
+static std::vector<ProbeColumn> probeColumns(int ns) {
+  // Probe files use uppercase tensor indices in the species moment order.
+  std::vector<ProbeColumn> columns;
+  for (const ProbedField& field : PROBED_FIELDS)
+    columns.push_back({field.name, 1.0});
+  for (int s = 0; s < ns; ++s)
+    for (int c = 0; c < Moments::Count; ++c) {
+      const auto* name = c < Moments::BulkCount
+                             ? Moments::Names.diagnostic[c]
+                             : Moments::Names.pressure[c - Moments::BulkCount];
+      columns.push_back({std::string(name) + "_" + std::to_string(s),
+                         c == Moments::Rho ? kOutputDensityScale : 1.0});
+    }
+  return columns;
+}
+
+/**
+ * @brief Copy the input file into the output folder, so the folder holds the
+ *        input next to the build identity of the run. A fresh run keeps the
+ *        input's name; a restart adds ".restart<cycle>" so every run segment
+ *        keeps its own input. A failure is reported, not fatal.
+ * @return The copy's path, or an empty string if nothing was copied.
+ */
 static std::string copyInputToOutput(const std::string& input,
                                      const std::string& outputDir, bool restart,
                                      int firstCycle) {
@@ -188,6 +171,7 @@ static std::string copyInputToOutput(const std::string& input,
   }
   return dst.string();
 }
+#endif
 
 /**
  * @brief Print the startup report and return its provenance section for
@@ -366,7 +350,7 @@ int c_Solver::Init(int argc, char** argv) {
   // Restart labels identify the loop cycle to resume. Periodic checkpoints are
   // written before that cycle completes, so a checkpoint labeled N must restart
   // by executing cycle N again. Fresh runs start at cycle 0.
-  first_cycle = (restart_status != 0) ? col->getLast_cycle() : 0;
+  first_cycle = col->firstCycle();
   // initialize the virtual cartesian topology
   vct = new VCtopology3D(*col);
   // Check if we can map the processes into a matrix ordering defined in
@@ -871,19 +855,9 @@ void c_Solver::loadDeviceParticles(const std::vector<loading::Initial>& loads) {
 void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
   profiling::Range range(profiling::Region::InitDevice);
   const bool freshDeviceLoad = col->loadPhysicalParticlesOnDevice();
-  const bool heatFluxRequested =
-      Parameters::get_doWriteOutput() && col->heatFluxRequested();
-
-  // Mode 0 calculates heat flux only when a real field-output backend consumes
-  // it. Mode 1 retains the requested device calculation while compiling out
-  // its D2H, ghost-preparation, and write stages. Mode 2 enables neither path.
-  heatFluxOutputEnabled_ = false;
-  if constexpr (BenchmarkConfig::DISK_OUTPUT_ENABLED) {
-    heatFluxOutputEnabled_ = heatFluxRequested && ioManager;
-  }
-  heatFluxCalculationEnabled_ =
-      heatFluxOutputEnabled_ ||
-      (BenchmarkConfig::MODE == 1 && heatFluxRequested);
+  // Mode 1 retains the device calculation and omits the output mirror.
+  heatFluxOutputEnabled_ = col->writeHeatFlux();
+  heatFluxCalculationEnabled_ = col->calculateHeatFlux();
   heatFluxScheduledCycle_ = -1;
 
   // ======= Create per-species streams and async launcher state =======
@@ -942,9 +916,9 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
           departureArrayElementType::HASHED_SUM_NUM);
       departureCounts_[i].setZero(streams[i]);
 
-      const size_t aux =
-          particleCapacity(ParticleArrayConfig::AUX_BUFFER_FRACTION *
-                           pclsArrayHostPtr[i]->getNOP());
+      const size_t aux = ParticleArrayConfig::capacity(
+          ParticleArrayConfig::AUX_BUFFER_FRACTION *
+          pclsArrayHostPtr[i]->getNOP());
       exchangeRecords_[i].reserveDiscard(aux);
       fillers_[i].reserveDiscard(aux);
     }
@@ -968,43 +942,35 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
   initOutflowCurrent();
 
   // ======= Allocate device moment buffers =======
-  auto gridSize = grid->getNXN() * grid->getNYN() * grid->getNZN();
+  momentLayout_ = {size_t(grid->sizes().nodes())};
   momentsCUDAPtr = new cudaTypeArray1<cudaMomentType>[ns];
-  // for(int i=0; i<ns; i++)cudaMallocAsync(&(momentsCUDAPtr[i]),
-  // gridSize*10*sizeof(cudaMomentType), streams[i]);
   for (int i = 0; i < ns; i++)
-    cudaErrChk(cudaMalloc(&(momentsCUDAPtr[i]),
-                          gridSize * 10 * sizeof(cudaMomentType)));
+    cudaErrChk(cudaMalloc(&momentsCUDAPtr[i], momentLayout_.bytes()));
 
-  heatFluxCUDAPtr = nullptr;
-  heatFluxBulkCUDAPtr = nullptr;
   if (heatFluxCalculationEnabled_) {
     heatFluxCUDAPtr = new cudaTypeArray1<cudaMomentType>[ns];
     heatFluxBulkCUDAPtr = new cudaTypeArray1<cudaMomentType>[ns];
     for (int i = 0; i < ns; i++) {
-      cudaErrChk(cudaMalloc(&(heatFluxCUDAPtr[i]),
-                            gridSize * HeatFlux::ComponentCount *
-                                sizeof(cudaMomentType)));
-      cudaErrChk(cudaMalloc(&(heatFluxBulkCUDAPtr[i]),
-                            gridSize * 4 * sizeof(cudaMomentType)));
+      cudaErrChk(cudaMalloc(&heatFluxCUDAPtr[i],
+                            momentLayout_.bytes(HeatFlux::ComponentCount)));
+      cudaErrChk(cudaMalloc(&heatFluxBulkCUDAPtr[i],
+                            momentLayout_.bytes(Moments::BulkCount)));
     }
   }
 
-  // cudaMallocAsync(&fieldForPclCUDAPtr, gridSize*8*sizeof(cudaCommonType), 0);
-
-  const int fieldSize =
-      grid->getNZN() * (grid->getNYN() - 1) * (grid->getNXN() - 1);
-
-  // cudaMallocAsync(&fieldForPclCUDAPtr, fieldSize * 24 *
-  // sizeof(cudaFieldType), 0);
+  packedRecords_ =
+      PackedField::records(gridCUDA.nxn, gridCUDA.nyn, gridCUDA.nzn);
   cudaErrChk(
-      cudaMalloc(&fieldForPclCUDAPtr, fieldSize * 24 * sizeof(cudaFieldType)));
+      cudaMalloc(&fieldForPclCUDAPtr, PackedField::bytes(packedRecords_)));
 
   // Clear any stale CUDA error before GPU solver init
   cudaGetLastError();
 
   // Allocate GPU solver field arrays and perform initial H2D sync.
   EMf->gpuSolverAllocate();
+  if (myrank == 0)
+    cout << "Device halo, boundary plans and masks on rank 0 = "
+         << EMf->planBytes() << " bytes" << endl;
   EMf->gpuSolverSyncH2D(EMf->gpuSolverStream());
 
   if (freshDeviceLoad || (nstestpart && col->loadParticlesOnDevice()))
@@ -1092,11 +1058,9 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
   sortingCycle_ = col->getSortingCycle();
   sortThisCycle_ = false;
   cellSorters = new CellSorter[ns];
-  if (sortingCycle_ > 0) {
-    for (int i = 0; i < ns; i++) {
-      cellSorters[i].init(gridCUDA, pclsArrayHostPtr[i]->getCapacity());
-    }
-  }
+  if (sortingCycle_ > 0)
+    for (int i = 0; i < ns; ++i)
+      initCellSorter(i);
 
   // ======= Allocate planet quasi-neutral boundary-condition buffers =======
   {
@@ -1104,9 +1068,9 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
     planetPclCount.resize(ns);
     if (col->hasPlanet()) {
       for (int i = 0; i < ns; ++i) {
-        planetParticles_[i].reserveDiscard(
-            particleCapacity(ParticleArrayConfig::PLANET_BUFFER_FRACTION *
-                             pclsArrayHostPtr[i]->getNOP()));
+        planetParticles_[i].reserveDiscard(ParticleArrayConfig::capacity(
+            ParticleArrayConfig::PLANET_BUFFER_FRACTION *
+            pclsArrayHostPtr[i]->getNOP()));
         if (col->getQOM(i) < 0)
           planetSets_[0].species.push_back(i);
         else if (col->getQOM(i) > 0)
@@ -1290,55 +1254,12 @@ int c_Solver::deInitCUDA() {
   return 0;
 }
 
-/**
- * @brief Fill heatFluxBulkCUDAPtr[species] from the field solver's moment
- * arrays (D2D).
- *
- * Reads d_rhons/d_Jxs/d_Jys/d_Jzs on the device. The caller MUST ensure
- * heatFluxStream has already waited on momentsPipelineDoneEvt so that the
- * ghost-exchange and hat-function pipeline on solverStream_ has completed.
- *
- * Layout of heatFluxBulkCUDAPtr[s]:
- *   [0*gridSize .. 1*gridSize)  →  rhons[s]   (nxn*nyn*nzn doubles)
- *   [1*gridSize .. 2*gridSize)  →  Jxs[s]
- *   [2*gridSize .. 3*gridSize)  →  Jys[s]
- *   [3*gridSize .. 4*gridSize)  →  Jzs[s]
- *
- * d_rhons.speciesPtr(s) = d_ptr_ + s*nxn*nyn*nzn  (same flat layout).
- * cudaSolverType == cudaMomentType == double, so no conversion is needed.
- *
- * @param species  Species index.
- * @param stream   CUDA stream carrying the asynchronous copies
- * (heatFluxStream).
- */
-void c_Solver::copyHeatFluxBulkD2D(int species, cudaStream_t stream) {
-  const size_t gridSize =
-      (size_t)grid->getNXN() * grid->getNYN() * grid->getNZN();
-  cudaErrChk(cudaMemcpyAsync(heatFluxBulkCUDAPtr[species] + 0 * gridSize,
-                             EMf->gpuRhons().speciesPtr(species),
-                             gridSize * sizeof(cudaMomentType),
-                             cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(heatFluxBulkCUDAPtr[species] + 1 * gridSize,
-                             EMf->gpuJxs().speciesPtr(species),
-                             gridSize * sizeof(cudaMomentType),
-                             cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(heatFluxBulkCUDAPtr[species] + 2 * gridSize,
-                             EMf->gpuJys().speciesPtr(species),
-                             gridSize * sizeof(cudaMomentType),
-                             cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(heatFluxBulkCUDAPtr[species] + 3 * gridSize,
-                             EMf->gpuJzs().speciesPtr(species),
-                             gridSize * sizeof(cudaMomentType),
-                             cudaMemcpyDeviceToDevice, stream));
-}
-
 void c_Solver::copyHeatFluxD2H(int species, cudaStream_t stream) {
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  const auto gridSize = grid->getNXN() * grid->getNYN() * grid->getNZN();
-  cudaErrChk(cudaMemcpyAsync(
-      EMf->getHeatFluxSpeciesPtr(species), heatFluxCUDAPtr[species],
-      gridSize * HeatFlux::ComponentCount * sizeof(cudaMomentType),
-      cudaMemcpyDefault, stream));
+  cudaErrChk(cudaMemcpyAsync(EMf->getHeatFluxSpeciesPtr(species),
+                             heatFluxCUDAPtr[species],
+                             momentLayout_.bytes(HeatFlux::ComponentCount),
+                             cudaMemcpyDefault, stream));
 #else
   (void)species;
   (void)stream;
@@ -1346,14 +1267,11 @@ void c_Solver::copyHeatFluxD2H(int species, cudaStream_t stream) {
 #endif
 }
 
-/**
- * @brief Recompute all particle moments directly from the current GPU particle
- * state.
- *
- * This path zeroes the device moment buffers, launches the full moment kernel
- * for every species, scatters the results into the field solver's device
- * arrays, and then waits for completion via MomentsAwait().
- */
+void c_Solver::clearMoments(int s) {
+  cudaErrChk(
+      cudaMemsetAsync(momentsCUDAPtr[s], 0, momentLayout_.bytes(), streams[s]));
+}
+
 void c_Solver::CalculateMoments() {
   profiling::Range range(profiling::Region::InitialMoments);
 
@@ -1363,28 +1281,15 @@ void c_Solver::CalculateMoments() {
   if (useSortedMoments)
     sortSpecies(std::vector<int>(ns, 1));
 
-  auto gridSize = grid->getNXN() * grid->getNYN() * grid->getNZN();
   for (int i = 0; i < ns; i++) {
-    cudaErrChk(cudaMemsetAsync(momentsCUDAPtr[i], 0,
-                               gridSize * 10 * sizeof(cudaMomentType),
-                               streams[i]));
-    // Particle data is already resident on the device; only the kernel launch
-    // is needed here.
+    clearMoments(i);
     const uint32_t nop = pclsArrayHostPtr[i]->getNOP();
-    if (useSortedMoments) {
-      if (nop > 0) {
-        const int numCells = cellSorters[i].getNumCells();
-        const int threads = numCells * WARP_SIZE;
-        cellAwareMomentKernel<<<getGridSize(threads, DEFAULT_BLOCK_SIZE),
-                                DEFAULT_BLOCK_SIZE, 0, streams[i]>>>(
-            cellSorters[i].getCellStartOffsets(), numCells, nop,
-            pclsArrayCUDAPtr[i], gridCUDA, momentsCUDAPtr[i]);
-      }
-    } else {
-      momentKernelNew<<<(nop / DEFAULT_BLOCK_SIZE + 1), DEFAULT_BLOCK_SIZE, 0,
-                        streams[i]>>>(pclsArrayCUDAPtr[i], gridCUDA,
-                                      momentsCUDAPtr[i], 0);
-    }
+    if (useSortedMoments)
+      launchMomentSorted(pclsArrayCUDAPtr[i], gridCUDA, momentsCUDAPtr[i],
+                         cellSorters[i], nop, streams[i]);
+    else
+      launchMomentTail(pclsArrayCUDAPtr[i], gridCUDA, momentsCUDAPtr[i], 0, nop,
+                       DEFAULT_BLOCK_SIZE, streams[i]);
     // Scatter the packed moments into the field solver's per-species arrays
     EMf->gpuScatterMomentsD2D(momentsCUDAPtr[i], i, streams[i]);
     // Record cycleEndEvent[i] on streams[i] so the per-species event-based
@@ -1431,7 +1336,6 @@ void c_Solver::ScheduleHeatFlux(int cycle) {
   }
 
   heatFluxScheduledCycle_ = cycle;
-  const auto gridSize = grid->getNXN() * grid->getNYN() * grid->getNZN();
 
   // Gate: heatFluxStream must not start reading d_rhons/d_Jxs/d_Jys/d_Jzs
   // until the full MomentsAwait() GPU pipeline on solverStream_ has completed
@@ -1444,19 +1348,18 @@ void c_Solver::ScheduleHeatFlux(int cycle) {
     // the particles too: the sort of a checkpoint or of a capped particle
     // output (outputCopyAsync) runs on their stream with no host wait
     cudaErrChk(cudaStreamWaitEvent(heatFluxStream, cycleEndEvent[s], 0));
-    copyHeatFluxBulkD2D(s, heatFluxStream);
+    const auto moments = EMf->speciesMoments(s);
+    for (int c = 0; c < Moments::BulkCount; ++c)
+      cudaErrChk(cudaMemcpyAsync(
+          heatFluxBulkCUDAPtr[s] + momentLayout_.offset(c), moments[c],
+          momentLayout_.bytes(1), cudaMemcpyDeviceToDevice, heatFluxStream));
     cudaErrChk(cudaMemsetAsync(heatFluxCUDAPtr[s], 0,
-                               gridSize * HeatFlux::ComponentCount *
-                                   sizeof(cudaMomentType),
+                               momentLayout_.bytes(HeatFlux::ComponentCount),
                                heatFluxStream));
     const uint32_t nop = pclsArrayHostPtr[s]->getNOP();
-    if (nop > 0) {
-      heatFluxKernelUnsorted<<<getGridSize((int)nop, DEFAULT_BLOCK_SIZE),
-                               DEFAULT_BLOCK_SIZE, 0, heatFluxStream>>>(
-          pclsArrayCUDAPtr[s], gridCUDA, heatFluxBulkCUDAPtr[s],
-          heatFluxCUDAPtr[s], (cudaMomentType)col->getQOM(s),
-          HEAT_FLUX_RHO_FLOOR);
-    }
+    launchHeatFlux(pclsArrayCUDAPtr[s], gridCUDA, heatFluxBulkCUDAPtr[s],
+                   heatFluxCUDAPtr[s], col->getQOM(s), HEAT_FLUX_RHO_FLOOR, nop,
+                   heatFluxStream);
     cudaErrChk(cudaEventRecord(heatFluxReadDoneEvt[s], heatFluxStream));
   }
 
@@ -1526,9 +1429,7 @@ void c_Solver::refreshFieldForPclsDeviceBuffer(bool synchronize) {
   cudaErrChk(cudaEventRecord(solverDoneEvent, EMf->gpuSolverStream()));
   cudaErrChk(cudaStreamWaitEvent(streams[0], solverDoneEvent, 0));
   {
-    const int ncells =
-        (grid->getNXN() - 1) * (grid->getNYN() - 1) * grid->getNZN();
-    const int gridDim = (ncells + kPackFieldBlock - 1) / kPackFieldBlock;
+    const int gridDim = getGridSize(packedRecords_, kPackFieldBlock);
     gpuPackFieldForPclsToCenter<<<gridDim, kPackFieldBlock, 0, streams[0]>>>(
         fieldForPclCUDAPtr, EMf->gpuExForPcls().devPtr(),
         EMf->gpuEyForPcls().devPtr(), EMf->gpuEzForPcls().devPtr(),
@@ -1553,7 +1454,7 @@ static int cellsOutsidePlanet(const Grid3DCU& grid,
                               const MoverBoundaries& boundaries) {
   const int nxc = grid.getNXC(), nyc = grid.getNYC(), nzc = grid.getNZC();
   if (boundaries.doSphere == 0)
-    return (nxc - 2) * (nyc - 2) * (nzc - 2);
+    return grid.sizes().interiorCells();
   int count = 0;
   for (int i = 1; i < nxc - 1; i++)
     for (int j = 1; j < nyc - 1; j++)
@@ -1582,7 +1483,7 @@ void c_Solver::initParticleControl() {
     return;
 
   const grid3DCUDA& g = gridCUDA;
-  const uint32_t cells = (g.nxc - 2) * (g.nyc - 2) * (g.nzc - 2);
+  const uint32_t cells = grid->sizes().interiorCells();
   const uint32_t keptCells = cellsOutsidePlanet(*grid, moverBoundaries_);
   const int domainCells[3] = {col->getNxc(), col->getNyc(), col->getNzc()};
   const cudaParticleType start[3] = {g.xStart, g.yStart, g.zStart};
@@ -1765,16 +1666,10 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
   // (overlaps with hashedSum D2H + exitingKernel on streams[species+ns]).
   // Sorted pipeline: moments deferred to MoverAwaitAndPclExchange after sort.
   if (doMomentsInLauncher) {
-    const auto gridSize = grid->getNXN() * grid->getNYN() * grid->getNZN();
-    cudaErrChk(cudaMemsetAsync(momentsCUDAPtr[species], 0,
-                               gridSize * 10 * sizeof(cudaMomentType),
-                               streams[species]));
-    if (nop > 0)
-      momentKernelStayed<<<getGridSize((int)nop, DEFAULT_BLOCK_SIZE),
-                           DEFAULT_BLOCK_SIZE, 0, streams[species]>>>(
-          pclsArrayCUDAPtr[species], departures_[species].devPtr(),
-          &mover.counters->openBCAppendCounters.accepted, gridCUDA,
-          momentsCUDAPtr[species]);
+    clearMoments(species);
+    launchMomentStayed(pclsArrayCUDAPtr[species], departures_[species].devPtr(),
+                       &mover.counters->openBCAppendCounters.accepted, gridCUDA,
+                       momentsCUDAPtr[species], nop, streams[species]);
     if (mover.outflowFaces)
       cudaErrChk(
           cudaEventRecord(stayedMomentsDoneEvt[species], streams[species]));
@@ -1947,7 +1842,7 @@ PlanetHits c_Solver::rankPlanetSet(PlanetSetBuffers& set) {
                      static_cast<int>(total)};
     total += planetPclCount[set.species[j]];
     if (total > kMaxPlanetSortSize)
-      throw std::length_error(
+      diagnostics::throwLengthError(
           "Too many planet hits of one charge sign on this rank");
   }
   if (total != 0) {
@@ -2270,17 +2165,20 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
 
   // ======= Phase 3G: expand, append incoming particles, and finalize moments
   // =======
-  const auto momentGridSize = grid->getNXN() * grid->getNYN() * grid->getNZN();
-
   for (int i = 0; i < ns; i++) {
     profiling::Range append(profiling::Region::ParticleAppend, i);
 
     // Total particles = stayed + GPU-injected + MPI incoming.
     const int sortedCount = pclsArrayHostPtr[i]->getNOP();
     const int incomingCount = particlesCommInj[i]->getCommNOP();
-    if (incomingCount > INT_MAX - sortedCount)
+    if (sortedCount < 0 || incomingCount < 0 ||
+        incomingCount > INT_MAX - sortedCount)
       eprintf("Particle count exceeds the supported range after MPI append");
     const int newPclNum = sortedCount + incomingCount;
+    const int prefix = sortThisCycle_ ? sortedCount : stayedParticle[i];
+    if (prefix < 0 || prefix > sortedCount)
+      eprintf("Invalid moment prefix %d for %d local particles of species %d",
+              prefix, sortedCount, i);
 
     // Expand SoA arrays if needed.
     // Safe point: Phase 3F guarantees no kernels are using these buffers.
@@ -2335,39 +2233,15 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
 
     // Finalize moments according to the active sorted/unsorted pipeline.
     profiling::Range deposit(profiling::Region::MomentDeposit, i);
+    // The unsorted mover already accumulated the stayed particles while
+    // exchange was in flight. Its tail includes injection as well as arrivals.
     if (sortThisCycle_) {
-      // Sorted path: cell-aware moments for the stayed prefix, flat kernel for
-      // the incoming tail.
-      cudaErrChk(cudaMemsetAsync(momentsCUDAPtr[i], 0,
-                                 momentGridSize * 10 * sizeof(cudaMomentType),
-                                 streams[i]));
-
-      const uint32_t numSorted = sortedCount;
-      if (numSorted > 0) {
-        const int numCells = cellSorters[i].getNumCells();
-        const int threads = numCells * WARP_SIZE; // one warp per cell
-        cellAwareMomentKernel<<<getGridSize(threads, DEFAULT_BLOCK_SIZE),
-                                DEFAULT_BLOCK_SIZE, 0, streams[i]>>>(
-            cellSorters[i].getCellStartOffsets(), numCells, numSorted,
-            pclsArrayCUDAPtr[i], gridCUDA, momentsCUDAPtr[i]);
-      }
-
-      const int tailCount = newPclNum - sortedCount;
-      if (tailCount > 0)
-        momentKernelNew<<<getGridSize(tailCount, SMALL_BLOCK_SIZE),
-                          SMALL_BLOCK_SIZE, 0, streams[i]>>>(
-            pclsArrayCUDAPtr[i], gridCUDA, momentsCUDAPtr[i], sortedCount);
-    } else {
-      // Unsorted path: the stayed prefix was already handled in
-      // cudaLauncherAsync(). Only the injected + incoming tail needs
-      // momentKernelNew.
-      const int tailCount = newPclNum - stayedParticle[i];
-      if (tailCount > 0)
-        momentKernelNew<<<getGridSize(tailCount, SMALL_BLOCK_SIZE),
-                          SMALL_BLOCK_SIZE, 0, streams[i]>>>(
-            pclsArrayCUDAPtr[i], gridCUDA, momentsCUDAPtr[i],
-            stayedParticle[i]);
+      clearMoments(i);
+      launchMomentSorted(pclsArrayCUDAPtr[i], gridCUDA, momentsCUDAPtr[i],
+                         cellSorters[i], sortedCount, streams[i]);
     }
+    launchMomentTail(pclsArrayCUDAPtr[i], gridCUDA, momentsCUDAPtr[i], prefix,
+                     newPclNum - prefix, SMALL_BLOCK_SIZE, streams[i]);
 
     // Reset hashed sums and departure flags for the next cycle.
     departureCounts_[i].setZero(streams[i]);
@@ -2379,14 +2253,9 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
   for (int i = 0; i < ns; i++) {
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
     if (gpuCycleDiagnosticsStateCycle(cycle)) {
-      static const char* const momentNames[10] = {
-          "rho", "Jx", "Jy", "Jz", "Pxx", "Pxy", "Pxz", "Pyy", "Pyz", "Pzz"};
-      const cudaSolverType* packedMoments[10];
-      for (int component = 0; component < 10; ++component)
-        packedMoments[component] =
-            momentsCUDAPtr[i] + component * momentGridSize;
-      const double scales[10] = {1.0, 1.0, 1.0, 1.0, 1.0,
-                                 1.0, 1.0, 1.0, 1.0, 1.0};
+      const cudaSolverType* packedMoments[Moments::Count];
+      for (int c = 0; c < Moments::Count; ++c)
+        packedMoments[c] = momentsCUDAPtr[i] + momentLayout_.offset(c);
       const GPUCycleDiagnosticRegion nodeRegion = {
           grid->getNXN(),
           grid->getNYN(),
@@ -2396,8 +2265,9 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
           {grid->getXN(0), grid->getYN(0), grid->getZN(0)},
           {grid->getDX(), grid->getDY(), grid->getDZ()}};
       gpuCycleDiagnostics_.reportArraySet(
-          "moments_before_d2d_scatter", cycle, i, momentNames, packedMoments,
-          scales, 10, nodeRegion, streams[i], vct->getParticleComm());
+          "moments_before_d2d_scatter", cycle, i,
+          Moments::Names.diagnostic.data(), packedMoments, nullptr,
+          Moments::Count, nodeRegion, streams[i], vct->getParticleComm());
     }
 #endif
     // Scatter the packed moments into the field solver's per-species arrays
@@ -2855,12 +2725,9 @@ void c_Solver::WriteOutput(int cycle) {
 #endif
 }
 
+#if IPIC3D_COMPILE_DISK_OUTPUT
 void c_Solver::ensureRestartParticleCellMetadataBuffers() {
-  const int guardedNx = grid->getNXC();
-  const int guardedNy = grid->getNYC();
-  const int guardedNz = grid->getNZC();
-  const int guardedCells = guardedNx * guardedNy * guardedNz;
-
+  const int guardedCells = grid->sizes().cells();
   restartGuardedCellOffsets_.resize(ns);
   restartGuardedCellCounts_.resize(ns);
   for (int s = 0; s < ns; ++s) {
@@ -2868,13 +2735,13 @@ void c_Solver::ensureRestartParticleCellMetadataBuffers() {
     restartGuardedCellCounts_[s].resize(guardedCells);
   }
 
-  restartParticleCellMetadata_.resize(ns, guardedNx - 2, guardedNy - 2,
-                                      guardedNz - 2);
+  restartParticleCellMetadata_.resize(ns, grid->get_nxc_r(), grid->get_nyc_r(),
+                                      grid->get_nzc_r());
 }
 
 void c_Solver::copyRestartParticleCellMetadataFromDevice(int species,
                                                          cudaStream_t stream) {
-  const int guardedCells = grid->getNXC() * grid->getNYC() * grid->getNZC();
+  const int guardedCells = grid->sizes().cells();
   if (pclsArrayHostPtr[species]->getNOP() == 0) {
     std::fill(restartGuardedCellOffsets_[species].begin(),
               restartGuardedCellOffsets_[species].end(), 0);
@@ -2934,6 +2801,8 @@ void c_Solver::submitCheckpoint(int cycle, double planetCharge) {
       cycle, planetCharge, restartParticleCellMetadata_, sheathCheckpoint(),
       outflowCurrent_.record(moverBoundaries_.countOutflowFaces));
 }
+
+#endif
 
 void c_Solver::awaitOutputCopy() {
   profiling::Range range(profiling::Region::OutputCopyWait);
@@ -3485,6 +3354,20 @@ void c_Solver::sortParticles() {
     particlesHost[species_idx]->sort_particles_serial();
 }
 
+[[gnu::cold, gnu::noinline]] void c_Solver::initCellSorter(int species) {
+  const int cells = grid->sizes().cells();
+  try {
+    cellSorters[species].init(cells, pclsArrayHostPtr[species]->getCapacity());
+  } catch (const std::exception& error) {
+    // At first use, other ranks may already be waiting in MPI.
+    std::cerr << "Rank " << MPIdata::get_rank() << " cannot sort species "
+              << species << " with " << cells << " guarded cells. "
+              << error.what() << std::endl;
+    MPI_Abort(MPIdata::get_PicGlobalComm(), EXIT_FAILURE);
+    std::abort();
+  }
+}
+
 /**
  * @brief Sort the particles of a species by cell on its stream.
  *
@@ -3497,7 +3380,7 @@ void c_Solver::sortSpeciesByCell(int species) {
   particleArrayCUDA* pcls = pclsArrayHostPtr[species];
   CellSorter& sorter = cellSorters[species];
   if (!sorter.initialized)
-    sorter.init(gridCUDA, pcls->getCapacity());
+    initCellSorter(species);
   sorter.sort(pcls, gridCUDA, pcls->getNOP(), streams[species]);
   // the sort swapped the SoA pointers on the host
   pcls->copyToDeviceAsync(pclsArrayCUDAPtr[species], streams[species]);

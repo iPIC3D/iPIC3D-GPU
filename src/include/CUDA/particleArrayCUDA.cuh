@@ -9,17 +9,7 @@
 #include "ParticleSoAHost.h"
 #include "arrayCUDA.cuh"
 #include "cudaTypeDef.cuh"
-#include <cmath>
-#include <initializer_list>
 #include <tuple>
-
-/** Capacity in particles, rounded to the 64-element allocation quantum. */
-inline uint32_t particleCapacity(double requested) {
-  const double capacity = ParticleArrayConfig::roundedCapacity(requested);
-  if (!(requested >= 0 && capacity <= UINT32_MAX))
-    throw std::length_error("Particle count exceeds device indexing range");
-  return static_cast<uint32_t>(capacity);
-}
 
 /** One live allocation per SoA field. Cell sorting rotates these pointers with
  *  its scratch buffer. Only the plain ParticleSoADevice base is mirrored to
@@ -65,11 +55,11 @@ public:
   particleArrayCUDA(uint32_t count, bool tracked, double headroom)
       : particleArrayCUDA() {
     nop = count;
-    capacity = particleCapacity(nop * headroom);
+    capacity = ParticleArrayConfig::capacity(nop * headroom);
     if (capacity < nop)
       throw std::length_error("Particle capacity below initial count");
     trackParticleID = tracked;
-    for (auto** array : {&u, &v, &w, &q, &x, &y, &z})
+    for (auto** array : ParticleStorage::values(*this))
       *array = DeviceArray<cudaParticleType>(capacity).exchangeAllocation();
     if (tracked)
       id = DeviceArray<cudaPclType_ID>(capacity).exchangeAllocation();
@@ -101,9 +91,11 @@ public:
   particleArrayCUDA(const particleArrayCUDA&) = delete;
   particleArrayCUDA& operator=(const particleArrayCUDA&) = delete;
   ~particleArrayCUDA() {
-    for (void* field : std::initializer_list<void*>{u, v, w, q, x, y, z, id})
-      if (field)
-        (void)cudaFree(field);
+    for (auto** field : ParticleStorage::values(*this))
+      if (*field)
+        (void)cudaFree(*field);
+    if (id)
+      (void)cudaFree(id);
   }
 
   /** Publish the final device pointers and population count. */
@@ -129,7 +121,7 @@ public:
    * @return Final allocated SoA capacity.
    */
   __host__ uint32_t expand(double targetSize, cudaStream_t deviceStream) {
-    const uint32_t newCap = particleCapacity(targetSize);
+    const uint32_t newCap = ParticleArrayConfig::capacity(targetSize);
     if (newCap <= capacity)
       return capacity;
     // Keep at most two extra fields live and synchronize once per batch.

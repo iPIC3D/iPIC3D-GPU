@@ -34,6 +34,7 @@
 #include "cellSortBuffers.cuh"
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
+#include "moverKernel.cuh"
 #include "particleArrayCUDA.cuh"
 #include "particleExchange.cuh"
 
@@ -89,12 +90,11 @@ public:
    * @param order Order of the particles in device memory.
    * @param extraOption The option of this profile besides the common ones
    *        ("--subcycles", "--tail"), or nullptr.
-   * @param extraBytesPerParticle Device bytes per particle that the profile
-   *        allocates besides the particle arrays and the cell sort: the
-   *        memory is checked before the particles are made.
+   * @param mover If supplied, build the mover boundaries and reserve any
+   *        outflow capacity before uploading and sorting the particles.
    */
   KernelProfile(int argc, char** argv, const char* kernel, Order order,
-                const char* extraOption, std::size_t extraBytesPerParticle);
+                const char* extraOption, MoverBoundaries* mover = nullptr);
   ~KernelProfile();
   KernelProfile(const KernelProfile&) = delete;
   KernelProfile& operator=(const KernelProfile&) = delete;
@@ -161,9 +161,8 @@ public:
   int finish(bool checked);
 
 private:
-  void buildHost(int argc, char** argv, const char* extraOption,
-                 std::size_t extraBytesPerParticle);
-  void buildDevice();
+  void buildGrid(int argc, char** argv, const char* extraOption);
+  void buildParticles(double headroom);
   void printSetup() const;
   void requireHostMemory(std::size_t bytes, const char* what) const;
   /** Nodes of the grid, ghosts included: the size of one moment array. */

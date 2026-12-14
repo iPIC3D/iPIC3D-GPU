@@ -56,6 +56,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using iPic3D::FourPI;
@@ -78,21 +79,95 @@ static void krylovSum(const cudaSolverType* local, cudaSolverType* global,
 //  GPU Solver: allocation / deallocation / synchronisation
 // =========================================================================
 
+// Group the actual members by dimensions and lifetime. The first flag
+// marks shapes also allocated on the host by the field constructor.
+template <class Visit>
+void EMfields3D::fieldArrays(const iPic3D::LocalGrid& g, int species,
+                             const iPic3D::SolverConfig& solver, Visit visit) {
+  using F = EMfields3D;
+  static constexpr std::array nodes{
+      &F::d_Ex,     &F::d_Ey,     &F::d_Ez,     &F::d_Bxn,
+      &F::d_Byn,    &F::d_Bzn,    &F::d_rhon,   &F::d_Jx,
+      &F::d_Jy,     &F::d_Jz,     &F::d_tempXN, &F::d_tempYN,
+      &F::d_tempZN, &F::d_Bx_ext, &F::d_By_ext, &F::d_Bz_ext};
+  static constexpr std::array centers{&F::d_PHI, &F::d_Bxc, &F::d_Byc,
+                                      &F::d_Bzc};
+  static constexpr std::array nodeWork{
+      &F::d_Exth,   &F::d_Eyth,   &F::d_Ezth,  &F::d_Jxh,   &F::d_Jyh,
+      &F::d_Jzh,    &F::d_tempX,  &F::d_tempY, &F::d_tempZ, &F::d_temp2X,
+      &F::d_temp2Y, &F::d_temp2Z, &F::d_Dx,    &F::d_Dy,    &F::d_Dz,
+      &F::d_vectX,  &F::d_vectY,  &F::d_vectZ};
+  static constexpr std::array centerWork{
+      &F::d_rhoc,     &F::d_rhoh,      &F::d_tempXC,      &F::d_tempYC,
+      &F::d_tempZC,   &F::d_tempC,     &F::d_divD,        &F::d_divC,
+      &F::d_divBwork, &F::d_divE_work, &F::d_poissonTemp, &F::d_poissonIm};
+  visit(true, nodes, g.nxn, g.nyn, g.nzn);
+  visit(true, centers, g.nxc, g.nyc, g.nzc);
+  for (const auto& field : momentFields_)
+    visit(true, std::array{field.device}, species, g.nxn, g.nyn, g.nzn);
+  visit(false, nodeWork, g.nxn, g.nyn, g.nzn);
+  visit(false, centerWork, g.nxc, g.nyc, g.nzc);
+  if (solver.smoothing.enabled())
+    visit(false,
+          std::array{&F::d_ExthSmooth, &F::d_EythSmooth, &F::d_EzthSmooth},
+          g.nxn, g.nyn, g.nzn);
+  if (solver.divB.enabled)
+    visit(false, std::array{&F::d_PSI}, g.nxn, g.nyn, g.nzn);
+}
+
+EMfields3D::Storage EMfields3D::storage(const iPic3D::LocalGrid& g,
+                                        const bool* flat, int species,
+                                        const iPic3D::SolverConfig& solver) {
+  const size_t maxwell = g.maxwellRows();
+  const size_t divE = solver.divE.enabled ? g.interiorCells() : 0;
+  const size_t divB = solver.divB.enabled ? g.divBRows(flat) : 0;
+  const auto workspace = solver.workspace(maxwell, divE, divB, species);
+  const size_t lines = solver.cleaningEnabled() ? 2 * g.cleanLinesSlots() : 0;
+  // q/m, cleaning lines and the reduction slots have host and device copies.
+  size_t host = species + lines + workspace.reductionSlots;
+  size_t device = host;
+  fieldArrays(g, species, solver,
+              [&](bool mirrored, const auto& group, auto... dims) {
+                const size_t words = (group.size() * ... * dims);
+                device += words;
+                if (mirrored)
+                  host += words;
+              });
+  const size_t m = workspace.maxLength;
+  if (m)
+    host += (m + 1) * (m + 3) + 2 * m; // H, global reductions, g, y, cs, sn
+  device += 2 * (maxwell + divE + divB) + workspace.v + workspace.w +
+            2 * std::max(divE, divB);
+  size_t lazy = workspace.z;
+  if (solver.method == iPic3D::MaxwellSolver::Chebyshev)
+    lazy += std::tuple_size_v<decltype(cheb_)> * maxwell;
+  if (solver.method == iPic3D::MaxwellSolver::FGMRESBlockJacobi) {
+    lazy += inverseEntries * g.nodes();
+    if (solver.blockJacobiSweeps > 1)
+      lazy += std::tuple_size_v<decltype(bjScratch_)> * maxwell;
+  }
+  return {host * sizeof(double), device * sizeof(cudaSolverType),
+          lazy * sizeof(cudaSolverType)};
+}
+
+template <size_t N>
+static auto reserveVectors(std::array<DeviceArray<cudaSolverType>, N>& vectors,
+                           int n) {
+  std::array<cudaSolverType*, N> ptrs;
+  for (size_t i = 0; i < N; ++i) {
+    vectors[i].reserveDiscard(n);
+    ptrs[i] = vectors[i].devPtr();
+  }
+  return ptrs;
+}
+
 void EMfields3D::gpuSolverAllocate() {
   if (gpuSolverAllocated_)
     return;
 
   const VirtualTopology3D* vct = &get_vct();
   const Collective* col = &get_col();
-  const size_t centerPoints = (size_t)nxc * nyc * nzc;
-  const size_t nodePoints = (size_t)nxn * nyn * nzn;
-  if (centerPoints > INT_MAX || nodePoints > INT_MAX) {
-    cerr << "ERROR: GPU field solver uses signed-int stencil indexing; rank "
-         << vct->getCartesian_rank() << " has center/node volumes "
-         << centerPoints << "/" << nodePoints << " exceeding INT_MAX" << endl;
-    MPI_Abort(vct->getFieldComm(), EXIT_FAILURE);
-    std::abort();
-  }
+  const auto& sizes = _grid.sizes();
 
   // Raw CUDA workspaces below coexist with RAII field wrappers.  Mark the
   // aggregate live up front so an allocation exception rolls all completed
@@ -106,94 +181,17 @@ void EMfields3D::gpuSolverAllocate() {
     }
   } rollback{this};
 
-  // The device memory estimate (Collective::Print) counts the arrays
-  // allocated below: keep it in step with them.
-
-  // ---- Electric field (node-based) ----
-  d_Ex = GPUFieldArray3(nxn, nyn, nzn);
-  d_Ey = GPUFieldArray3(nxn, nyn, nzn);
-  d_Ez = GPUFieldArray3(nxn, nyn, nzn);
-  d_Exth = GPUFieldArray3(nxn, nyn, nzn);
-  d_Eyth = GPUFieldArray3(nxn, nyn, nzn);
-  d_Ezth = GPUFieldArray3(nxn, nyn, nzn);
-  if (smoothingOn()) { // without smoothing the mover samples Exth itself
-    d_ExthSmooth = GPUFieldArray3(nxn, nyn, nzn);
-    d_EythSmooth = GPUFieldArray3(nxn, nyn, nzn);
-    d_EzthSmooth = GPUFieldArray3(nxn, nyn, nzn);
-  }
-
-  // ---- Magnetic field ----
-  d_Bxc = GPUFieldArray3(nxc, nyc, nzc);
-  d_Byc = GPUFieldArray3(nxc, nyc, nzc);
-  d_Bzc = GPUFieldArray3(nxc, nyc, nzc);
-  d_Bxn = GPUFieldArray3(nxn, nyn, nzn);
-  d_Byn = GPUFieldArray3(nxn, nyn, nzn);
-  d_Bzn = GPUFieldArray3(nxn, nyn, nzn);
-  // ---- Charge / current densities summed over species ----
-  d_rhon = GPUFieldArray3(nxn, nyn, nzn);
-  d_rhoc = GPUFieldArray3(nxc, nyc, nzc);
-  d_rhoh = GPUFieldArray3(nxc, nyc, nzc);
-  d_Jx = GPUFieldArray3(nxn, nyn, nzn);
-  d_Jy = GPUFieldArray3(nxn, nyn, nzn);
-  d_Jz = GPUFieldArray3(nxn, nyn, nzn);
-  d_Jxh = GPUFieldArray3(nxn, nyn, nzn);
-  d_Jyh = GPUFieldArray3(nxn, nyn, nzn);
-  d_Jzh = GPUFieldArray3(nxn, nyn, nzn);
-
-  // ---- Per-species densities and currents (node-based) ----
-  d_rhons = GPUFieldArray4(ns, nxn, nyn, nzn);
-  d_Jxs = GPUFieldArray4(ns, nxn, nyn, nzn);
-  d_Jys = GPUFieldArray4(ns, nxn, nyn, nzn);
-  d_Jzs = GPUFieldArray4(ns, nxn, nyn, nzn);
-
-  // ---- Pressure tensor (node-based, species-indexed) ----
-  d_pXXsn = GPUFieldArray4(ns, nxn, nyn, nzn);
-  d_pXYsn = GPUFieldArray4(ns, nxn, nyn, nzn);
-  d_pXZsn = GPUFieldArray4(ns, nxn, nyn, nzn);
-  d_pYYsn = GPUFieldArray4(ns, nxn, nyn, nzn);
-  d_pYZsn = GPUFieldArray4(ns, nxn, nyn, nzn);
-  d_pZZsn = GPUFieldArray4(ns, nxn, nyn, nzn);
-
-  // ---- Potentials of the cleanings: PHI on the centres (copied to the host
-  // for output), PSI on the nodes (div(B) cleaning only) ----
-  d_PHI = GPUFieldArray3(nxc, nyc, nzc);
-  if (solver_.divB.enabled)
-    d_PSI = GPUFieldArray3(nxn, nyn, nzn);
-
-  // ---- External B (node-based) ----
-  d_Bx_ext = GPUFieldArray3(nxn, nyn, nzn);
-  d_By_ext = GPUFieldArray3(nxn, nyn, nzn);
-  d_Bz_ext = GPUFieldArray3(nxn, nyn, nzn);
-
-  // ---- Temporary / work arrays ----
-  d_tempXC = GPUFieldArray3(nxc, nyc, nzc);
-  d_tempYC = GPUFieldArray3(nxc, nyc, nzc);
-  d_tempZC = GPUFieldArray3(nxc, nyc, nzc);
-  d_tempXN = GPUFieldArray3(nxn, nyn, nzn);
-  d_tempYN = GPUFieldArray3(nxn, nyn, nzn);
-  d_tempZN = GPUFieldArray3(nxn, nyn, nzn);
-  d_tempC = GPUFieldArray3(nxc, nyc, nzc);
-  d_tempX = GPUFieldArray3(nxn, nyn, nzn);
-  d_tempY = GPUFieldArray3(nxn, nyn, nzn);
-  d_tempZ = GPUFieldArray3(nxn, nyn, nzn);
-  d_temp2X = GPUFieldArray3(nxn, nyn, nzn);
-  d_temp2Y = GPUFieldArray3(nxn, nyn, nzn);
-  d_temp2Z = GPUFieldArray3(nxn, nyn, nzn);
-  d_divD = GPUFieldArray3(nxc, nyc, nzc);
-  d_Dx = GPUFieldArray3(nxn, nyn, nzn);
-  d_Dy = GPUFieldArray3(nxn, nyn, nzn);
-  d_Dz = GPUFieldArray3(nxn, nyn, nzn);
-  d_vectX = GPUFieldArray3(nxn, nyn, nzn);
-  d_vectY = GPUFieldArray3(nxn, nyn, nzn);
-  d_vectZ = GPUFieldArray3(nxn, nyn, nzn);
-  d_divC = GPUFieldArray3(nxc, nyc, nzc);
-  d_divBwork = GPUFieldArray3(nxc, nyc, nzc);
-  d_divE_work = GPUFieldArray3(nxc, nyc, nzc);
-  d_poissonTemp = GPUFieldArray3(nxc, nyc, nzc);
-  d_poissonIm = GPUFieldArray3(nxc, nyc, nzc);
+  fieldArrays(sizes, ns, solver_, [&](bool, const auto& group, auto... dims) {
+    for (auto field : group) {
+      auto& array = this->*field;
+      array = std::decay_t<decltype(array)>(dims...);
+    }
+  });
 
   // ---- Krylov vectors ----
-  const int nMaxwellKrylov = maxwellKrylovSize_;
+  const int nMaxwellKrylov = sizes.maxwellRows();
+  const int nDivE = sizes.interiorCells();
+  const int nDivB = sizes.divBRows(bc_.spec().flat);
   d_xkrylovMaxwell = GPUKrylovVector(nMaxwellKrylov);
   d_bkrylovMaxwell = GPUKrylovVector(nMaxwellKrylov);
 
@@ -208,8 +206,7 @@ void EMfields3D::gpuSolverAllocate() {
 
   // The longest basis in elements can differ from the largest restart
   // length: Maxwell has three components and each cleaning has one.
-  krylov_ =
-      solver_.workspace(nMaxwellKrylov, divEKrylovSize_, divBKrylovSize_, ns);
+  krylov_ = solver_.workspace(nMaxwellKrylov, nDivE, nDivB, ns);
   const size_t m = krylov_.maxLength, mp1 = m + 1;
   constexpr size_t word = sizeof(cudaSolverType);
   cudaErrChk(cudaMalloc(&d_blasScratch, krylov_.reductionSlots * word));
@@ -228,13 +225,6 @@ void EMfields3D::gpuSolverAllocate() {
     cudaErrChk(cudaMalloc(&d_gmresV, krylov_.v * word));
     cudaErrChk(cudaMalloc(&d_gmresW, krylov_.w * word));
   }
-
-  // ---- Chebyshev solver workspace (4 Maxwell vectors, lazy alloc) ----
-  d_chebY = nullptr;
-  d_chebW = nullptr;
-  d_chebZ = nullptr;
-  d_chebTmp = nullptr;
-  chebAlloc = 0;
 
   // ---- Dedicated non-blocking solver stream, above the particle and
   // analysis streams ----
@@ -284,13 +274,13 @@ void EMfields3D::gpuSolverAllocate() {
         s.ghosts = GhostSet::Phi;
         s.name = "div(E)";
         s.label = "FGMRES+div(E)";
-        s.x = GPUKrylovVector(divEKrylovSize_);
-        s.b = GPUKrylovVector(divEKrylovSize_);
+        s.x = GPUKrylovVector(nDivE);
+        s.b = GPUKrylovVector(nDivE);
         d_correctionMaskRows_ =
             DeviceArray<int>::fromHost(correctionMaskRows());
       }
       if (solver_.divB.enabled) {
-        const int nB[3] = {divBExtent(0), divBExtent(1), divBExtent(2)};
+        const auto nB = sizes.divBExtents(flat);
         const int nodeRows[3] = {nB[0] - 2, nB[1] - 2, nB[2] - 2};
         bool faceRow[kFaces], conductor[kFaces], meanNull = true,
                                                  sharedRight[3];
@@ -306,7 +296,7 @@ void EMfields3D::gpuSolverAllocate() {
         }
         CleaningSolve& s = divB_;
         s.op = lap27Op(nodeRows, invh2, flat, faceRow, conductor, true);
-        s.rows = lap27Rows(nB, flat, solver_.haloOverlap);
+        s.rows = lap27Rows(nB.data(), flat, solver_.haloOverlap);
         s.null = cleaningNullSpace(s.op, true, N, offset, periodic, sharedRight,
                                    none, meanNull);
         s.cheb = cleaningChebBounds(s.op, "div(B)");
@@ -314,12 +304,13 @@ void EMfields3D::gpuSolverAllocate() {
         s.ghosts = GhostSet::Psi;
         s.name = "div(B)";
         s.label = "FGMRES+div(B)";
-        s.x = GPUKrylovVector(divBKrylovSize_);
-        s.b = GPUKrylovVector(divBKrylovSize_);
+        s.x = GPUKrylovVector(nDivB);
+        s.b = GPUKrylovVector(nDivB);
       }
-      cudaErrChk(cudaMalloc(&d_cleanLines_,
-                            2 * cleanLinesSlots() * sizeof(cudaSolverType)));
-      h_cleanLines_.resize(2 * cleanLinesSlots());
+      cudaErrChk(
+          cudaMalloc(&d_cleanLines_, 2 * _grid.sizes().cleanLinesSlots() *
+                                         sizeof(cudaSolverType)));
+      h_cleanLines_.resize(2 * _grid.sizes().cleanLinesSlots());
       // the Chebyshev iterates, for the longer solve (an unset one has size 0)
       cleanChebLength_ = (int)std::max(divE_.b.size(), divB_.b.size());
       cudaErrChk(cudaMalloc(&d_cleanCheb_, 2 * (size_t)cleanChebLength_ *
@@ -342,85 +333,12 @@ void EMfields3D::gpuSolverFree() {
   if (!gpuSolverAllocated_)
     return;
 
-  // Electric field
-  d_Ex.free();
-  d_Ey.free();
-  d_Ez.free();
-  d_Exth.free();
-  d_Eyth.free();
-  d_Ezth.free();
-  d_ExthSmooth.free();
-  d_EythSmooth.free();
-  d_EzthSmooth.free();
-
-  // Magnetic field
-  d_Bxc.free();
-  d_Byc.free();
-  d_Bzc.free();
-  d_Bxn.free();
-  d_Byn.free();
-  d_Bzn.free();
-  bc_.releaseDevice(); // the conductor wall values and the rule tables
-
-  // Charge / current densities
-  d_rhon.free();
-  d_rhoc.free();
-  d_rhoh.free();
-  d_Jx.free();
-  d_Jy.free();
-  d_Jz.free();
-  d_Jxh.free();
-  d_Jyh.free();
-  d_Jzh.free();
-
-  // Per-species
-  d_rhons.free();
-  d_Jxs.free();
-  d_Jys.free();
-  d_Jzs.free();
-  d_pXXsn.free();
-  d_pXYsn.free();
-  d_pXZsn.free();
-  d_pYYsn.free();
-  d_pYZsn.free();
-  d_pZZsn.free();
-
-  // Potentials
-  d_PHI.free();
-  d_PSI.free();
-
-  // External B
-  d_Bx_ext.free();
-  d_By_ext.free();
-  d_Bz_ext.free();
-
-  // Temporary arrays
-  d_tempXC.free();
-  d_tempYC.free();
-  d_tempZC.free();
-  d_tempXN.free();
-  d_tempYN.free();
-  d_tempZN.free();
-  d_tempC.free();
-  d_tempX.free();
-  d_tempY.free();
-  d_tempZ.free();
-  d_temp2X.free();
-  d_temp2Y.free();
-  d_temp2Z.free();
-  d_divD.free();
-  d_Dx.free();
-  d_Dy.free();
-  d_Dz.free();
-  d_vectX.free();
-  d_vectY.free();
-  d_vectZ.free();
-  d_divC.free();
-
-  d_divBwork.free();
-  d_divE_work.free();
-  d_poissonTemp.free();
-  d_poissonIm.free();
+  fieldArrays(_grid.sizes(), ns, solver_,
+              [&](bool, const auto& group, auto...) {
+                for (auto field : group)
+                  (this->*field).free();
+              });
+  bc_.releaseDevice();
 
   // Krylov
   d_xkrylovMaxwell.free();
@@ -462,24 +380,8 @@ void EMfields3D::gpuSolverFree() {
   }
   cleanChebLength_ = 0;
 
-  // Free Chebyshev workspace
-  if (d_chebY) {
-    cudaFree(d_chebY);
-    d_chebY = nullptr;
-  }
-  if (d_chebW) {
-    cudaFree(d_chebW);
-    d_chebW = nullptr;
-  }
-  if (d_chebZ) {
-    cudaFree(d_chebZ);
-    d_chebZ = nullptr;
-  }
-  if (d_chebTmp) {
-    cudaFree(d_chebTmp);
-    d_chebTmp = nullptr;
-  }
-  chebAlloc = 0;
+  for (auto& vector : cheb_)
+    vector.free();
 
   // Free FGMRES workspace
   if (d_fgmresZ) {
@@ -487,21 +389,9 @@ void EMfields3D::gpuSolverFree() {
     d_fgmresZ = nullptr;
   }
 
-  // Free Block-Jacobi scratch
-  if (d_bjScratch1) {
-    cudaFree(d_bjScratch1);
-    d_bjScratch1 = nullptr;
-  }
-  if (d_bjScratch2) {
-    cudaFree(d_bjScratch2);
-    d_bjScratch2 = nullptr;
-  }
-  bjScratchAlloc = 0;
-  if (d_blockJacobiDinv) {
-    cudaFree(d_blockJacobiDinv);
-    d_blockJacobiDinv = nullptr;
-  }
-  blockJacobiDinvAlloc = 0;
+  for (auto& vector : bjScratch_)
+    vector.free();
+  blockJacobiInverse_.free();
   blockJacobiDinvStale = true;
 
   // Free pinned GMRES host buffers
@@ -563,19 +453,8 @@ void EMfields3D::gpuSolverSyncH2D(cudaStream_t stream) {
   d_Jy.copyFromHostAsync(Jy.fetch_arr(), stream);
   d_Jz.copyFromHostAsync(Jz.fetch_arr(), stream);
 
-  // Per-species densities
-  d_rhons.copyFromHostAsync(rhons.fetch_arr(), stream);
-  d_Jxs.copyFromHostAsync(Jxs.fetch_arr(), stream);
-  d_Jys.copyFromHostAsync(Jys.fetch_arr(), stream);
-  d_Jzs.copyFromHostAsync(Jzs.fetch_arr(), stream);
-
-  // Pressure tensor
-  d_pXXsn.copyFromHostAsync(pXXsn.fetch_arr(), stream);
-  d_pXYsn.copyFromHostAsync(pXYsn.fetch_arr(), stream);
-  d_pXZsn.copyFromHostAsync(pXZsn.fetch_arr(), stream);
-  d_pYYsn.copyFromHostAsync(pYYsn.fetch_arr(), stream);
-  d_pYZsn.copyFromHostAsync(pYZsn.fetch_arr(), stream);
-  d_pZZsn.copyFromHostAsync(pZZsn.fetch_arr(), stream);
+  for (auto [host, device] : momentFields_)
+    (this->*device).copyFromHostAsync((this->*host).fetch_arr(), stream);
 
   // Potential
   d_PHI.copyFromHostAsync(PHI.fetch_arr(), stream);
@@ -640,20 +519,14 @@ void EMfields3D::gpuSolverSyncD2H(const FieldOutputArrays& arrays,
     d_Jz.copyToHostAsync(Jz.fetch_arr(), stream);
   }
 
-  if (arrays.speciesRho)
-    d_rhons.copyToHostAsync(rhons.fetch_arr(), stream);
-  if (arrays.speciesJ) {
-    d_Jxs.copyToHostAsync(Jxs.fetch_arr(), stream);
-    d_Jys.copyToHostAsync(Jys.fetch_arr(), stream);
-    d_Jzs.copyToHostAsync(Jzs.fetch_arr(), stream);
-  }
-  if (arrays.pressure) {
-    d_pXXsn.copyToHostAsync(pXXsn.fetch_arr(), stream);
-    d_pXYsn.copyToHostAsync(pXYsn.fetch_arr(), stream);
-    d_pXZsn.copyToHostAsync(pXZsn.fetch_arr(), stream);
-    d_pYYsn.copyToHostAsync(pYYsn.fetch_arr(), stream);
-    d_pYZsn.copyToHostAsync(pYZsn.fetch_arr(), stream);
-    d_pZZsn.copyToHostAsync(pZZsn.fetch_arr(), stream);
+  for (int c = 0; c < Moments::Count; ++c) {
+    const bool copy = c == Moments::Rho        ? arrays.speciesRho
+                      : c < Moments::BulkCount ? arrays.speciesJ
+                                               : arrays.pressure;
+    if (copy) {
+      const auto [host, device] = momentFields_[c];
+      (this->*device).copyToHostAsync((this->*host).fetch_arr(), stream);
+    }
   }
   if (arrays.phi)
     d_PHI.copyToHostAsync(PHI.fetch_arr(), stream);
@@ -1011,22 +884,7 @@ void EMfields3D::outflowGhostNodes(GPUFieldArray3* const a[3]) {
 cudaSolverType EMfields3D::gpuEstimateMaxEigenvalue(
     void (EMfields3D::*GpuImage)(cudaSolverType*, cudaSolverType*), int n,
     int nIter, MPI_Comm fieldcomm) {
-  // Lazy allocate Chebyshev workspace (needed for d_chebTmp as scratch)
-  if (chebAlloc < n) {
-    if (d_chebY)
-      cudaFree(d_chebY);
-    if (d_chebW)
-      cudaFree(d_chebW);
-    if (d_chebZ)
-      cudaFree(d_chebZ);
-    if (d_chebTmp)
-      cudaFree(d_chebTmp);
-    cudaErrChk(cudaMalloc(&d_chebY, (size_t)n * sizeof(cudaSolverType)));
-    cudaErrChk(cudaMalloc(&d_chebW, (size_t)n * sizeof(cudaSolverType)));
-    cudaErrChk(cudaMalloc(&d_chebZ, (size_t)n * sizeof(cudaSolverType)));
-    cudaErrChk(cudaMalloc(&d_chebTmp, (size_t)n * sizeof(cudaSolverType)));
-    chebAlloc = n;
-  }
+  const auto [d_chebY, d_chebW, d_chebZ, d_chebTmp] = reserveVectors(cheb_, n);
 
   profiling::Range range(profiling::Region::EigenvalueEstimate);
   // Initialize v = 1/sqrt(n) (uniform vector)
@@ -1078,22 +936,7 @@ void EMfields3D::gpuChebyshevSolve(
     cudaSolverType eigMin, cudaSolverType eigMax, MPI_Comm fieldcomm) {
   const VirtualTopology3D* vct = &get_vct();
 
-  // ---- Lazy workspace allocation ----
-  if (chebAlloc < n) {
-    if (d_chebY)
-      cudaFree(d_chebY);
-    if (d_chebW)
-      cudaFree(d_chebW);
-    if (d_chebZ)
-      cudaFree(d_chebZ);
-    if (d_chebTmp)
-      cudaFree(d_chebTmp);
-    cudaErrChk(cudaMalloc(&d_chebY, (size_t)n * sizeof(cudaSolverType)));
-    cudaErrChk(cudaMalloc(&d_chebW, (size_t)n * sizeof(cudaSolverType)));
-    cudaErrChk(cudaMalloc(&d_chebZ, (size_t)n * sizeof(cudaSolverType)));
-    cudaErrChk(cudaMalloc(&d_chebTmp, (size_t)n * sizeof(cudaSolverType)));
-    chebAlloc = n;
-  }
+  const auto [d_chebY, d_chebW, d_chebZ, d_chebTmp] = reserveVectors(cheb_, n);
 
   // ---- Chebyshev parameters ----
   double theta = (eigMin + eigMax) * 0.5;
@@ -1190,8 +1033,8 @@ void EMfields3D::gpuMaxwellSource(cudaSolverType* d_bkrylov, int cycle) {
   double _invdy = grid->get_invdy();
   double _invdz = grid->get_invdz();
 
-  size_t nodeSize = (size_t)nxn * nyn * nzn;
-  size_t centSize = (size_t)nxc * nyc * nzc;
+  size_t nodeSize = _grid.sizes().nodes();
+  size_t centSize = _grid.sizes().cells();
 
   // Zero work arrays (batched) — tempC is centSize, others are nodeSize
   d_tempC.setAll(0.0, solverStream_);
@@ -1847,7 +1690,7 @@ void EMfields3D::gpuBlockJacobiPrecond(cudaSolverType* d_x,
                                        cudaSolverType* d_b) {
   profiling::Range range(profiling::Region::Preconditioner);
   const Grid* grid = &get_grid();
-  const int n = maxwellKrylovSize_;
+  const int n = _grid.sizes().maxwellRows();
   double invdx = grid->get_invdx();
   double invdy = grid->get_invdy();
   double invdz = grid->get_invdz();
@@ -1860,17 +1703,8 @@ void EMfields3D::gpuBlockJacobiPrecond(cudaSolverType* d_x,
   double wy = 1.0 + delt2h * invdy * invdy;
   double wz = 1.0 + delt2h * invdz * invdz;
 
-  size_t nodeSlice = (size_t)nxn * nyn * nzn;
-
-  // ---- Lazy-allocate D^{-1} storage ----
-  if (blockJacobiDinvAlloc < (int)nodeSlice) {
-    if (d_blockJacobiDinv)
-      cudaFree(d_blockJacobiDinv);
-    cudaErrChk(
-        cudaMalloc(&d_blockJacobiDinv, 9 * nodeSlice * sizeof(cudaSolverType)));
-    blockJacobiDinvAlloc = (int)nodeSlice;
-    blockJacobiDinvStale = true;
-  }
+  blockJacobiInverse_.reserveDiscard(inverseEntries * _grid.sizes().nodes());
+  auto* d_blockJacobiDinv = blockJacobiInverse_.devPtr();
 
   // ---- Precompute D^{-1} once per solver invocation ----
   if (blockJacobiDinvStale) {
@@ -1910,18 +1744,7 @@ void EMfields3D::gpuBlockJacobiPrecond(cudaSolverType* d_x,
   //  ≤ 1 for ω ∈ (0, 2/λ_max) — no divergence even when some λ ≈ 0.
   // ==================================================================
 
-  // ---- Lazy-allocate dedicated BJ scratch vectors ----
-  if (bjScratchAlloc < n) {
-    if (d_bjScratch1)
-      cudaFree(d_bjScratch1);
-    if (d_bjScratch2)
-      cudaFree(d_bjScratch2);
-    d_bjScratch1 = nullptr;
-    d_bjScratch2 = nullptr;
-    cudaErrChk(cudaMalloc(&d_bjScratch1, (size_t)n * sizeof(cudaSolverType)));
-    cudaErrChk(cudaMalloc(&d_bjScratch2, (size_t)n * sizeof(cudaSolverType)));
-    bjScratchAlloc = n;
-  }
+  const auto [d_bjScratch1, d_bjScratch2] = reserveVectors(bjScratch_, n);
 
   for (int step = 1; step < nSweeps; step++) {
     // r = b − A_local(x)
@@ -2015,7 +1838,7 @@ template <EMfields3D::HaloMode M> void EMfields3D::gpuCalculateE(int cycle) {
   if (vct->getCartesian_rank() == 0)
     cout << "*** E CALCULATION [GPU] ***" << endl;
 
-  const int nMaxwell = maxwellKrylovSize_;
+  const int nMaxwell = _grid.sizes().maxwellRows();
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
   auto reportElectricField = [&](const char* stage, bool includeGhosts) {
@@ -2180,7 +2003,7 @@ void EMfields3D::gpuAdvanceE() {
     // layer values of E^n are those of the previous step
     gpuAddscale2_3(1.0 / th, -(1.0 - th) / th, d_Ex.devPtr(), sx.devPtr(),
                    d_Ey.devPtr(), sy.devPtr(), d_Ez.devPtr(), sz.devPtr(),
-                   (size_t)nxn * nyn * nzn, solverStream_);
+                   _grid.sizes().nodes(), solverStream_);
   }
 }
 
@@ -2199,7 +2022,7 @@ template <EMfields3D::HaloMode M> void EMfields3D::gpuCalculateB(int cycle) {
   if (vct->getCartesian_rank() == 0)
     cout << "*** B CALCULATION [GPU] ***" << endl;
 
-  size_t centSize = (size_t)nxc * nyc * nzc;
+  size_t centSize = _grid.sizes().cells();
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
   auto reportMagneticField = [&](const char* stage) {
@@ -2315,8 +2138,8 @@ void EMfields3D::gpuCalculateHatFunctions(int cycle) {
   double _invdy = grid->get_invdy();
   double _invdz = grid->get_invdz();
 
-  size_t nodeSize = (size_t)nxn * nyn * nzn;
-  size_t centSize = (size_t)nxc * nyc * nzc;
+  size_t nodeSize = _grid.sizes().nodes();
+  size_t centSize = _grid.sizes().cells();
 
   // Smooth rhoc, the charge of the field solve: odd on the conductors
   {
@@ -2470,15 +2293,7 @@ void EMfields3D::gpuCalculateHatFunctions(int cycle) {
 void EMfields3D::gpuDiagnosticReportSpeciesMoments(const char* stage, int cycle,
                                                    int species,
                                                    cudaStream_t stream) {
-  static const char* const momentNames[10] = {
-      "rho", "Jx", "Jy", "Jz", "Pxx", "Pxy", "Pxz", "Pyy", "Pyz", "Pzz"};
-  const cudaSolverType* momentArrays[10] = {
-      d_rhons.speciesPtr(species), d_Jxs.speciesPtr(species),
-      d_Jys.speciesPtr(species),   d_Jzs.speciesPtr(species),
-      d_pXXsn.speciesPtr(species), d_pXYsn.speciesPtr(species),
-      d_pXZsn.speciesPtr(species), d_pYYsn.speciesPtr(species),
-      d_pYZsn.speciesPtr(species), d_pZZsn.speciesPtr(species)};
-  const double scales[10] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+  const auto momentArrays = speciesMoments(species);
   const Grid& grid = get_grid();
   const GPUCycleDiagnosticRegion nodeRegion = {
       nxn,
@@ -2488,47 +2303,29 @@ void EMfields3D::gpuDiagnosticReportSpeciesMoments(const char* stage, int cycle,
       {nxn, nyn, nzn},
       {grid.getXN(0), grid.getYN(0), grid.getZN(0)},
       {grid.getDX(), grid.getDY(), grid.getDZ()}};
-  gpuCycleDiagnostics_.reportArraySet(stage, cycle, species, momentNames,
-                                      momentArrays, scales, 10, nodeRegion,
-                                      stream, get_vct().getParticleComm());
+  gpuCycleDiagnostics_.reportArraySet(
+      stage, cycle, species, Moments::Names.diagnostic.data(),
+      momentArrays.data(), nullptr, Moments::Count, nodeRegion, stream,
+      get_vct().getParticleComm());
 }
 #endif
 
+std::array<cudaSolverType*, Moments::Count>
+EMfields3D::speciesMoments(int species) {
+  std::array<cudaSolverType*, Moments::Count> fields;
+  for (int c = 0; c < Moments::Count; ++c)
+    fields[c] = (this->*momentFields_[c].device).speciesPtr(species);
+  return fields;
+}
+
 void EMfields3D::gpuScatterMomentsD2D(cudaMomentType* momentsSrc, int species,
                                       cudaStream_t stream) {
-  const size_t gridSize = (size_t)nxn * nyn * nzn;
-  // momentsSrc layout: [rhons | Jxs | Jys | Jzs | pXXsn | pXYsn | pXZsn | pYYsn
-  // | pYZsn | pZZsn] Each block is gridSize doubles, contiguous.
-  cudaErrChk(cudaMemcpyAsync(
-      d_rhons.speciesPtr(species), momentsSrc + 0 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(
-      d_Jxs.speciesPtr(species), momentsSrc + 1 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(
-      d_Jys.speciesPtr(species), momentsSrc + 2 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(
-      d_Jzs.speciesPtr(species), momentsSrc + 3 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(
-      d_pXXsn.speciesPtr(species), momentsSrc + 4 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(
-      d_pXYsn.speciesPtr(species), momentsSrc + 5 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(
-      d_pXZsn.speciesPtr(species), momentsSrc + 6 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(
-      d_pYYsn.speciesPtr(species), momentsSrc + 7 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(
-      d_pYZsn.speciesPtr(species), momentsSrc + 8 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
-  cudaErrChk(cudaMemcpyAsync(
-      d_pZZsn.speciesPtr(species), momentsSrc + 9 * gridSize,
-      gridSize * sizeof(cudaSolverType), cudaMemcpyDeviceToDevice, stream));
+  const Moments::Layout layout{size_t(_grid.sizes().nodes())};
+  const auto fields = speciesMoments(species);
+  for (int c = 0; c < Moments::Count; ++c)
+    cudaErrChk(cudaMemcpyAsync(fields[c], momentsSrc + layout.offset(c),
+                               layout.bytes(1), cudaMemcpyDeviceToDevice,
+                               stream));
 }
 
 // =========================================================================
@@ -2541,7 +2338,7 @@ void EMfields3D::gpuScatterMomentsD2D(cudaMomentType* momentsSrc, int species,
 void EMfields3D::gpuCommunicateGhostP2G_AllSpecies(int cycle) {
   profiling::Range range(profiling::Region::MomentHalo);
   const VirtualTopology3D* vct = &get_vct();
-  constexpr int nFieldsPerSpecies = 10;
+  constexpr int nFieldsPerSpecies = Moments::Count;
   static_assert(iPic3D::kHaloMaxBatch >= nFieldsPerSpecies);
   const int speciesPerBatch =
       iPic3D::kHaloMaxBatch / nFieldsPerSpecies; // floor
@@ -2554,18 +2351,8 @@ void EMfields3D::gpuCommunicateGhostP2G_AllSpecies(int cycle) {
     // Gather device pointers for this chunk
     cudaSolverType* ptrs[iPic3D::kHaloMaxBatch];
     for (int is = 0; is < nsBatch; is++) {
-      int off = is * nFieldsPerSpecies;
-      int src = isStart + is;
-      ptrs[off + 0] = d_rhons.speciesPtr(src);
-      ptrs[off + 1] = d_Jxs.speciesPtr(src);
-      ptrs[off + 2] = d_Jys.speciesPtr(src);
-      ptrs[off + 3] = d_Jzs.speciesPtr(src);
-      ptrs[off + 4] = d_pXXsn.speciesPtr(src);
-      ptrs[off + 5] = d_pXYsn.speciesPtr(src);
-      ptrs[off + 6] = d_pXZsn.speciesPtr(src);
-      ptrs[off + 7] = d_pYYsn.speciesPtr(src);
-      ptrs[off + 8] = d_pYZsn.speciesPtr(src);
-      ptrs[off + 9] = d_pZZsn.speciesPtr(src);
+      const auto fields = speciesMoments(isStart + is);
+      std::copy(fields.begin(), fields.end(), ptrs + is * nFieldsPerSpecies);
     }
 
     // Sum shared nodes, fold physical faces, then copy the updated nodes.
@@ -2625,11 +2412,8 @@ void EMfields3D::gpuNeutralizeOutflowLayer() {
 
 void EMfields3D::gpuCopyOutflowLayerMoments() {
   for (int is = 0; is < ns; is++) {
-    cudaSolverType* m[9] = {
-        d_Jxs.speciesPtr(is),   d_Jys.speciesPtr(is),   d_Jzs.speciesPtr(is),
-        d_pXXsn.speciesPtr(is), d_pXYsn.speciesPtr(is), d_pXZsn.speciesPtr(is),
-        d_pYYsn.speciesPtr(is), d_pYZsn.speciesPtr(is), d_pZZsn.speciesPtr(is)};
-    for (int c = 0; c < 9; c += 3)
+    const auto m = speciesMoments(is);
+    for (int c = Moments::Jx; c < Moments::Count; c += 3)
       bc_.layers(LayerSet::OutflowMoments, m[c], m[c + 1], m[c + 2],
                  solverStream_);
   }
@@ -2640,7 +2424,7 @@ void EMfields3D::gpuCopyOutflowLayerMoments() {
 // =========================================================================
 
 void EMfields3D::gpuSumOverSpecies() {
-  size_t nodeSize = (size_t)nxn * nyn * nzn;
+  size_t nodeSize = _grid.sizes().nodes();
   for (int is = 0; is < ns; is++)
     gpuSum(d_rhon.devPtr(), d_rhons.speciesPtr(is), nodeSize, solverStream_);
 }
@@ -2650,7 +2434,7 @@ void EMfields3D::gpuSumOverSpecies() {
 // =========================================================================
 
 void EMfields3D::gpuSumOverSpeciesJ() {
-  size_t nodeSize = (size_t)nxn * nyn * nzn;
+  size_t nodeSize = _grid.sizes().nodes();
 
   d_Jx.setAll(0.0, solverStream_);
   d_Jy.setAll(0.0, solverStream_);
@@ -2761,7 +2545,7 @@ void EMfields3D::gpuPoissonImageLocal(cudaSolverType* d_im,
   double _invdy = grid->get_invdy();
   double _invdz = grid->get_invdz();
 
-  const int nPoisson = divEKrylovSize_;
+  const int nPoisson = _grid.sizes().interiorCells();
   PoissonLocalGhostRules rules;
   const int nc[3] = {nxc, nyc, nzc};
   for (int f = 0; f < kFaces; f++) {
@@ -2917,9 +2701,9 @@ void EMfields3D::gpuRemoveCleaningNullSpace(cudaSolverType* d_b,
     MPI_Allreduce(MPI_IN_PLACE, global.data(), ns.globalSize,
                   mpiTypeOf<cudaSolverType>(), MPI_SUM,
                   get_vct().getFieldComm());
-    gpuCleaningNullSubtract(d_b, ns, global, d_cleanLines_ + cleanLinesSlots(),
-                            h_cleanLines_.data() + cleanLinesSlots(),
-                            solverStream_);
+    gpuCleaningNullSubtract(
+        d_b, ns, global, d_cleanLines_ + _grid.sizes().cleanLinesSlots(),
+        h_cleanLines_.data() + _grid.sizes().cleanLinesSlots(), solverStream_);
   }
 }
 
@@ -2968,7 +2752,7 @@ void EMfields3D::gpuPoissonCorrection(int cycle) {
   // Omit these source terms before the null-space projection.
   gpuSetNodesKernel(divE_.b.devPtr(), d_correctionMaskRows_.devPtr(),
                     d_correctionMaskRows_.size(), 0.0, solverStream_);
-  const size_t nodes = (size_t)nxn * nyn * nzn;
+  const size_t nodes = _grid.sizes().nodes();
   const double invh2 =
       invd[0] * invd[0] + invd[1] * invd[1] + invd[2] * invd[2];
   std::vector<RoundOffTerm> scale;
@@ -3023,7 +2807,7 @@ void EMfields3D::gpuApplyDivBCleaning(int cycle) {
   // eps |Bc| / h, there is nothing to clean
   gpuDivC2NToKrylov(divB_.b.devPtr(), d_Bxc.devPtr(), d_Byc.devPtr(),
                     d_Bzc.devPtr(), nyc, nzc, invd, divB_.op, solverStream_);
-  const size_t cells = (size_t)nxc * nyc * nzc;
+  const size_t cells = _grid.sizes().cells();
   const double invh2 =
       invd[0] * invd[0] + invd[1] * invd[1] + invd[2] * invd[2];
   if (!gpuCleaningSolve(divB_,

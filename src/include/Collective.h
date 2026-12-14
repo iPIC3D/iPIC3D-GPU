@@ -40,6 +40,7 @@
 #include "OutputTagConfig.h"
 #include "ProbePlan.h"
 #include "ProbesInput.h"
+#include "RankSplit.h"
 #include "RestartReader.h"
 #include "SolverConfig.h"
 #include "VCtopology3D.h"
@@ -91,6 +92,11 @@ private:
   /** Stops the run on every rank unless ok; rank 0 prints "ERROR: in input
    *  file <name> <fmt...>". */
   void requireInput(bool ok, const char* fmt, ...) const;
+  enum class SortDemand { None, Eager, Scheduled, Conditional };
+  SortDemand sortDemand(int species) const;
+  bool checkpointInRun() const;
+  bool dueInRun(int interval) const;
+
   /** Reads and checks the data-analysis options (after ns, qom, the cells
    *  and XLEN, YLEN, ZLEN). */
   void readDataAnalysisInput(const ConfigFile& config);
@@ -372,11 +378,21 @@ public:
   const OutputTagConfig& getCheckpointConfig() const {
     return checkpointConfig_;
   }
+  std::array<RankSplit, 3> rankSplits() const {
+    return {{{nxc, XLEN}, {nyc, YLEN}, {nzc, ZLEN}}};
+  }
   /** Every rank uses this chunk size even when its last block is smaller. */
-  std::array<int, 3> largestRankCells() const;
+  std::array<int, 3> largestRankCells() const { return rankCells({0, 0, 0}); }
+  std::array<int, 3> rankCells(std::array<int, 3> coords) const;
+  std::array<bool, 3> flatFieldAxes() const;
   /** The arrays that ParticlesOutputTag names. */
   const ParticleOutputArrays& getParticlesOutputArrays() const {
     return ParticlesOutputArrays;
+  }
+  ParticleOutputArrays particleOutputArrays(int species) const {
+    auto arrays = ParticlesOutputArrays;
+    arrays.id = arrays.id && getTrackParticleID(species);
+    return arrays;
   }
   /** A null request selects the first backend available in this build. */
   const FileBackendInfo* getParticlesWriteMethod() const {
@@ -467,9 +483,8 @@ public:
     return fieldOutputRequested() &&
            (cycle == firstCycle || cycle % FieldOutputCycle == 0);
   }
-  bool heatFluxRequested() const {
-    return fieldOutputRequested() && outputConfig_.needsAnyHeatFlux();
-  }
+  bool calculateHeatFlux() const;
+  bool writeHeatFlux() const;
   int getParticlesOutputCycle() const { return (ParticlesOutputCycle); }
   int getRestartOutputCycle() const { return (RestartOutputCycle); }
   int getDiagnosticsOutputCycle() const { return (DiagnosticsOutputCycle); }
@@ -483,7 +498,8 @@ public:
   double getParticleMergingThreshold() const {
     return (ParticleMergingThreshold);
   }
-  bool getCallFinalize() const { return (CallFinalize); }
+  bool finalCheckpointRequested() const;
+  int firstCycle() const { return restart_ ? getLast_cycle() : 0; }
   /** Whether the particles are written: an output cycle and an array. */
   bool particle_output_requested() const {
     return ParticlesOutputCycle > 0 && ParticlesOutputArrays.any();

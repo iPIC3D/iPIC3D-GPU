@@ -20,9 +20,7 @@
 #include "RestartRemapPlan.h"
 #include "VCtopology3D.h"
 #include "debug.h"    // eprintf
-#include "ipicdefs.h" // DVECWIDTH
 #include "ipichdf5.h" // HDF5 headers (guarded by NO_HDF5)
-#include "ipicmath.h" // roundup_to_multiple
 #include "restartOutputFiles.h"
 
 #include <algorithm>
@@ -141,14 +139,12 @@ struct ParticleDestination {
   size_t begin = 0;
 
   void resize(long long total) {
-    if (total > std::numeric_limits<int>::max() - (DVECWIDTH - 1))
+    if (total < 0 || total > vector_double::maxCapacity)
       eprintf("ERROR: restart particle count exceeds int-supported "
               "ParticleSoAHost size");
     const int count = static_cast<int>(total);
-    const int capacity = roundup_to_multiple(count, DVECWIDTH);
     ParticleOutputArrays::all().forEach(
         *this, trackIDs, [&](const char*, const char*, auto& column) {
-          column.reserve(capacity);
           column.resize(count);
         });
     if (!trackIDs)

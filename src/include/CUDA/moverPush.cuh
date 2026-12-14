@@ -30,7 +30,7 @@
 #include <cmath>
 
 #include "BoundaryFaces.h"
-#include "cudaTypeDef.cuh"
+#include "ParticleGridLayout.cuh"
 
 /** Square of the tolerance of the predictor-corrector iteration of a push,
  *  on the relative change of the average velocity. */
@@ -194,17 +194,17 @@ implicitPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
   // calculate the average velocity iteratively
   while (notConverged && innter < niter) {
     // E and B at the current average position
-    cudaParticleType f[6];
+    cudaParticleType f[PackedField::Components];
     fields(xavg, yavg, zavg, f);
-    const cudaParticleType Omx = qdto2mc * f[0];
-    const cudaParticleType Omy = qdto2mc * f[1];
-    const cudaParticleType Omz = qdto2mc * f[2];
+    const cudaParticleType Omx = qdto2mc * f[PackedField::Bx];
+    const cudaParticleType Omy = qdto2mc * f[PackedField::By];
+    const cudaParticleType Omz = qdto2mc * f[PackedField::Bz];
     const cudaParticleType omsq = (Omx * Omx + Omy * Omy + Omz * Omz);
     const cudaParticleType denom = 1.0 / (1.0 + omsq);
     // half electric kick
-    const cudaParticleType ut = uorig + qdto2m * f[3];
-    const cudaParticleType vt = vorig + qdto2m * f[4];
-    const cudaParticleType wt = worig + qdto2m * f[5];
+    const cudaParticleType ut = uorig + qdto2m * f[PackedField::Ex];
+    const cudaParticleType vt = vorig + qdto2m * f[PackedField::Ey];
+    const cudaParticleType wt = worig + qdto2m * f[PackedField::Ez];
     const cudaParticleType udotOm = ut * Omx + vt * Omy + wt * Omz;
     // solve the velocity equation
     uavg = (ut + (vt * Omz - wt * Omy + udotOm * Omx)) * denom;
@@ -266,21 +266,21 @@ relativisticPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
 
   for (int iteration = 0; iteration < niter; ++iteration) {
     // E and B at the current average position
-    cudaParticleType f[6];
+    cudaParticleType f[PackedField::Components];
     fields(xavg, yavg, zavg, f);
 
     // half electric kick: u~ = gamma(m) beta(m) + (q h / 2 m c) E
-    const cudaParticleType ut = uorig * gamma0 + qdto2mc * f[3];
-    const cudaParticleType vt = vorig * gamma0 + qdto2mc * f[4];
-    const cudaParticleType wt = worig * gamma0 + qdto2mc * f[5];
+    const cudaParticleType ut = uorig * gamma0 + qdto2mc * f[PackedField::Ex];
+    const cudaParticleType vt = vorig * gamma0 + qdto2mc * f[PackedField::Ey];
+    const cudaParticleType wt = worig * gamma0 + qdto2mc * f[PackedField::Ez];
     invGamma1 = rsqrt(1.0 + ut * ut + vt * vt + wt * wt);
 
     // rotation vector w / gamma~ with w = (q h / 2 m c) B (Peng et al.
     // 2015, Eq. 2.8): the relativistic gyrofrequency is Omega / gamma
     const cudaParticleType qdto2mcg = qdto2mc * invGamma1;
-    const cudaParticleType Omx = qdto2mcg * f[0];
-    const cudaParticleType Omy = qdto2mcg * f[1];
-    const cudaParticleType Omz = qdto2mcg * f[2];
+    const cudaParticleType Omx = qdto2mcg * f[PackedField::Bx];
+    const cudaParticleType Omy = qdto2mcg * f[PackedField::By];
+    const cudaParticleType Omz = qdto2mcg * f[PackedField::Bz];
     const cudaParticleType omsq = (Omx * Omx + Omy * Omy + Omz * Omz);
     // beta_bar = alpha(w / gamma~) u~ / gamma~
     const cudaParticleType denom = invGamma1 / (1.0 + omsq);

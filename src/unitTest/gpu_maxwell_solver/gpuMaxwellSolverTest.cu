@@ -107,6 +107,7 @@
 #include "Collective.h"
 #include "ConfigFile.h"
 #include "EMfields3D.h"
+#include "FieldOutput.h"
 #include "GPUBlas.cuh"
 #include "GPUStencils.cuh"
 #include "Grid3DCU.h"
@@ -1080,8 +1081,53 @@ void checkUniformElectric(EMfields3D& fields, Check& check) {
                 [](size_t, size_t, size_t) { return kUniformElectric; });
 }
 
+// Use the physical order independently of the production mapping. A swapped
+// pair can otherwise survive a host-to-device-to-host round trip.
+void checkMomentComponents(EMfields3D& fields, Check& check) {
+  const auto stream = fields.gpuSolverStream();
+  std::array host{fields.getRHOns(), fields.getJxs(),   fields.getJys(),
+                  fields.getJzs(),   fields.getpXXsn(), fields.getpXYsn(),
+                  fields.getpXZsn(), fields.getpYYsn(), fields.getpYZsn(),
+                  fields.getpZZsn()};
+  const std::array device{
+      fields.gpuRhons().devPtr(), fields.gpuJxs().devPtr(),
+      fields.gpuJys().devPtr(),   fields.gpuJzs().devPtr(),
+      fields.gpuPXXsn().devPtr(), fields.gpuPXYsn().devPtr(),
+      fields.gpuPXZsn().devPtr(), fields.gpuPYYsn().devPtr(),
+      fields.gpuPYZsn().devPtr(), fields.gpuPZZsn().devPtr()};
+  if (device != fields.speciesMoments(0))
+    check.fail("device moment plane order");
+  zeroFields(fields);
+  for (size_t c = 0; c < host.size(); ++c)
+    host[c].set(0, 1, 1, 1, c + 1);
+  fields.gpuSolverSyncH2D(stream);
+  fields.setZeroPrimaryMoments();
+  FieldOutputArrays mask;
+  mask.pressure = true;
+  fields.gpuSolverSyncD2H(mask, stream);
+  for (int c = 0; c < 4; ++c)
+    check.near("unselected bulk", host[c].get(0, 1, 1, 1), 0, c, 0, 0);
+
+  const char* tags[] = {"PXX", "PXY", "PXZ", "PYY", "PYZ", "PZZ"};
+  const char* labels[] = {"Pxx", "Pxy", "Pxz", "Pyy", "Pyz", "Pzz"};
+  for (int c = 0; c < 6; ++c) {
+    const OutputVariable v{Quantity::Pressure, 0, c};
+    if (std::strcmp(v.name(), tags[c]) ||
+        std::strcmp(Moments::Names.diagnostic[4 + c], labels[c]))
+      check.fail("pressure output or diagnostic label");
+    check.near(tags[c], *fieldOutput::tensor(fields, v).row(0, 1, 1, 1), 5 + c,
+               c, 0, 0);
+  }
+  mask = {};
+  mask.speciesRho = mask.speciesJ = true;
+  fields.gpuSolverSyncD2H(mask, stream);
+  for (size_t c = 0; c < host.size(); ++c)
+    check.near("host moment", host[c].get(0, 1, 1, 1), c + 1, c, 0, 0);
+}
+
 void runManufacturedCase(EMfields3D& fields, Grid3DCU& grid,
                          const TestInput& input, int rank, Check& check) {
+  checkMomentComponents(fields, check);
   checkUniformElectric(fields, check);
   const cudaStream_t stream = fields.gpuSolverStream();
   initializeManufacturedFields(fields, grid, input);

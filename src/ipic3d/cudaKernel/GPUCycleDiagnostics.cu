@@ -2228,10 +2228,7 @@ void GPUCycleDiagnostics::reportCellSorterBeforeScatter(
     local.metadataFlags |= 1 << 5;
   const long long gridCells =
       static_cast<long long>(grid.nxc) * grid.nyc * grid.nzc;
-  const int expectedScanBlocks =
-      local.numCells > 0 ? (local.numCells + SORT_SCAN_ELEMENTS_PER_BLOCK - 1) /
-                               SORT_SCAN_ELEMENTS_PER_BLOCK
-                         : 0;
+  const int expectedScanBlocks = CellSort::tiles(local.numCells);
   if (gridCells != local.numCells || local.numCells <= 0)
     local.metadataFlags |= 1 << 6;
   local.pointerAlias = hasPointerAlias(*soa, sorter.scratch.devPtr()) ? 1 : 0;
@@ -2724,11 +2721,7 @@ void GPUCycleDiagnostics::reportCellSorterBeforeScatter(
     });
     if (sorterBufferOwner >= 0) {
       const auto& buffer = reports[sorterBufferOwner];
-      const int expectedBlocks =
-          buffer.numCells > 0
-              ? (buffer.numCells + SORT_SCAN_ELEMENTS_PER_BLOCK - 1) /
-                    SORT_SCAN_ELEMENTS_PER_BLOCK
-              : 0;
+      const int expectedBlocks = CellSort::tiles(buffer.numCells);
       metadata << " first_sorter_buffer_rank=" << sorterBufferOwner
                << " null_mask=0x" << std::hex << buffer.sorterPointerNullMask
                << std::dec << " scan_blocks=" << buffer.numScanBlocks

@@ -1,9 +1,15 @@
 #include "solverConfigTest.h"
+#include "CellSortLayout.cuh"
 #include "Collective.h"
 #include "ConfigFile.h"
+#include "EMfields3D.h"
 #include "MPIdata.h"
+#include "ParticleArrayConfig.h"
+#include "ParticleSoADevice.cuh"
 #include "RestartRemapPlan.h"
 #include "SolverConfig.h"
+#include "aligned_vector.h"
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -18,6 +24,98 @@ void check(bool ok, const char* message) {
 }
 
 namespace {
+void testParticleStorage() {
+  using ParticleArrayConfig::capacity;
+  check(capacity(0) == 0 && capacity(64) == 64 && capacity(65) == 128 &&
+            capacity(33357825) == 33357888,
+        "particle capacity uses exact counts past the float precision limit");
+  using Host = vector_cudaParticleType_registered;
+  static_assert(Host::roundedCapacity(0) == 0 &&
+                Host::roundedCapacity(65) == 72);
+  static_assert(Host::roundedCapacity(INT_MAX - 7) == INT_MAX - 7);
+  try {
+    Host::roundedCapacity(INT_MAX - 6);
+    check(false, "unrepresentable host capacity must be rejected");
+  } catch (const std::length_error&) {
+  }
+  check(ParticleStorage::bytes(capacity(65), false) == 7168 &&
+            ParticleStorage::bytes(capacity(65), true) == 8192 &&
+            ParticleStorage::bytes(capacity(134217728), true) == (8ULL << 30),
+        "particle payload uses capacity and the optional ID");
+}
+
+void testGridStorage() {
+  // Exercise the arithmetic without allocating the large grids.
+  static_assert(!CellSort::supports(0) && CellSort::supports(4194304) &&
+                !CellSort::supports(4194305));
+  constexpr int records = PackedField::records(451, 451, 451);
+  static_assert(PackedField::bytes(records) ==
+                2191860000ULL * sizeof(cudaFieldType));
+  static_assert(PackedField::offset(records - 2, 7, 5) == 2191859999ULL);
+  // The host chooses the small kernel only if every plane fits.
+  constexpr size_t limit = (size_t(UINT32_MAX) + 1) / Moments::Count;
+  static_assert(Moments::Layout{limit}.fits32());
+  static_assert(!Moments::Layout{limit + 1}.fits32());
+  static_assert(Moments::Layout{limit}.offset<uint32_t>(Moments::Pzz) ==
+                limit * Moments::Pzz);
+  constexpr Moments::Layout moments{755 * 755 * 755};
+  static_assert(!moments.fits32());
+  static_assert(moments.bytes() == 4303688750ULL * sizeof(cudaMomentType));
+  static_assert(moments.offset(Moments::Pzz) + moments.nodes - 1 ==
+                4303688749ULL);
+  check(CellSort::tiles(511) == 1 && CellSort::tiles(512) == 1 &&
+            CellSort::tiles(513) == 2 &&
+            CellSort::tiles(CellSort::MaxCells) == 8192,
+        "sort tile boundaries");
+  const auto extraTile = CellSort::bytes(513, 64) - CellSort::bytes(512, 64);
+#if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
+  check(extraTile == 5 * sizeof(int), "sort diagnostic tile snapshot");
+#else
+  check(extraTile == 4 * sizeof(int), "sort tile storage");
+#endif
+
+  const iPic3D::LocalGrid grid({5, 3, 1});
+  const bool flat[3] = {false, false, true};
+  check(grid.cells() == 105 && grid.nodes() == 192 &&
+            grid.maxwellRows() == 144 && grid.interiorCells() == 15 &&
+            grid.divBRows(flat) == 24,
+        "distinct flat-axis row counts");
+  iPic3D::SolverConfig config;
+  auto storage = [&] { return EMfields3D::storage(grid, flat, 2, config); };
+  const auto base = storage();
+  const auto k = config.workspace(144, 15, 24, 2);
+  const size_t words =
+      (34 + 20) * 192 + 16 * 105 + 2 * 144 + 2 + k.v + k.w + k.reductionSlots;
+  check(base.device == words * sizeof(cudaSolverType) && base.lazy == 0,
+        "persistent field storage");
+  const size_t m = k.maxLength;
+  const size_t host = (16 + 20) * 192 + 4 * 105 + 2 + k.reductionSlots +
+                      m * (m + 1) + 3 * (m + 1) + 2 * m;
+  check(base.host == host * sizeof(double),
+        "host fields and pinned reductions");
+  config.smoothing.alpha = 0.5;
+  check(storage().device - base.device == 3 * 192 * sizeof(cudaSolverType),
+        "three smoothed field arrays");
+  config.method = iPic3D::MaxwellSolver::Chebyshev;
+  check(storage().lazy == 4 * 144 * sizeof(cudaSolverType),
+        "Chebyshev storage");
+  config.method = iPic3D::MaxwellSolver::FGMRESBlockJacobi;
+  const auto single = storage();
+  check(single.lazy == (9 * 192 + 144 * size_t(config.maxwell.restartLength)) *
+                           sizeof(cudaSolverType),
+        "Jacobi inverse and FGMRES basis");
+  config.blockJacobiSweeps = 2;
+  check(storage().lazy - single.lazy == 2 * 144 * sizeof(cudaSolverType),
+        "additional Jacobi sweeps");
+  config.divB.enabled = config.divE.enabled = true;
+  const auto cleaning = config.workspace(144, 15, 24, 2);
+  const size_t delta = 192 + 2 * (24 + 15) + 2 * (1 + 8 + 6 + 4) + 2 * 24 +
+                       cleaning.v - k.v + cleaning.w - k.w +
+                       cleaning.reductionSlots - k.reductionSlots;
+  check(storage().device - single.device == delta * sizeof(cudaSolverType),
+        "flat cleaning storage, shared basis and scratch");
+}
+
 void testRestartPlan() {
   RestartMeshMetadata source;
   source.xlen = source.nranks = 3;
@@ -325,6 +423,8 @@ int main(int argc, char** argv) {
   testConversions();
   testFieldOptions(input);
   testConfig(input);
+  testParticleStorage();
+  testGridStorage();
   testRestartPlan();
   testCheckpointFallback();
   testParticleLoading(input);

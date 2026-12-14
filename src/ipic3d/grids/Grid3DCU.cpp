@@ -26,61 +26,16 @@
 #include "Com3DNonblk.h"
 #include "MPIdata.h"
 #include "NodeInterpolation.h"
-#include "RankSplit.h"
 #include "debug.h"
 #include "ipicmath.h"
 #include <mpi.h>
 
 /*! constructor */
-Grid3DCU::Grid3DCU(CollectiveIO* col, VirtualTopology3D* vct) : _vct(*vct) {
-  assert_le(col->getXLEN(), col->getNxc());
-  assert_le(col->getYLEN(), col->getNyc());
-  assert_le(col->getZLEN(), col->getNzc());
-
-  // the cells of each rank along an axis (RankSplit): the regular number
-  // (nxc_rr), and that of this rank (nxc_r), smaller on the upper rank
-  const RankSplit xSplit{col->getNxc(), col->getXLEN()};
-  const RankSplit ySplit{col->getNyc(), col->getYLEN()};
-  const RankSplit zSplit{col->getNzc(), col->getZLEN()};
-  const int nxc_rr = xSplit.regularCells();
-  const int nyc_rr = ySplit.regularCells();
-  const int nzc_rr = zSplit.regularCells();
-
-  nxc_r = xSplit.cellsOf(vct->getCoordinates(0));
-  nyc_r = ySplit.cellsOf(vct->getCoordinates(1));
-  nzc_r = zSplit.cellsOf(vct->getCoordinates(2));
-
-  num_cells_rr = nxc_rr * nyc_rr * nzc_rr;
-  //
-  assert_lt(0, nxc_r);
-  assert_le(nxc_r, nxc_rr);
-  assert_lt(0, nyc_r);
-  assert_le(nyc_r, nyc_rr);
-  assert_lt(0, nzc_r);
-  assert_le(nzc_r, nzc_rr);
-
-  // These restrictions should be removed.
-  //
-  // An objection to removing them is that the user can always
-  // increase the number of mesh cells appropriately to be a
-  // multiple of XLEN, but as a rejoinder, it is desirable to be
-  // able to change the number of processors without changing
-  // the discretized problem in any way and without divisibility
-  // restrictions.
-  //
-  // assert_divides(vct->getXLEN(), col->getNxc());
-  // assert_divides(vct->getYLEN(), col->getNyc());
-  // assert_divides(vct->getZLEN(), col->getNzc());
-  //
-  // assert_eq(nxc_r,nxc_rr);
-  // assert_eq(nyc_r,nyc_rr);
-  // assert_eq(nzc_r,nzc_rr);
-
-  // add two for ghost cells
-  nxc = nxc_r + 2;
-  nyc = nyc_r + 2;
-  nzc = nzc_r + 2;
-
+Grid3DCU::Grid3DCU(CollectiveIO* col, VirtualTopology3D* vct)
+    : LocalGrid(col->rankCells({vct->getCoordinates(0), vct->getCoordinates(1),
+                                vct->getCoordinates(2)})),
+      _vct(*vct) {
+  const auto [nxc_rr, nyc_rr, nzc_rr] = col->largestRankCells();
   dx = col->getDx();
   dy = col->getDy();
   dz = col->getDz();
@@ -95,24 +50,18 @@ Grid3DCU::Grid3DCU(CollectiveIO* col, VirtualTopology3D* vct) : _vct(*vct) {
   const double xWidth = dx * nxc_rr;
   const double yWidth = dy * nyc_rr;
   const double zWidth = dz * nzc_rr;
-  // const double xWidth = (col->getLx() / (double) vct->getXLEN());
-  // const double yWidth = (col->getLy() / (double) vct->getYLEN());
-  // const double zWidth = (col->getLz() / (double) vct->getZLEN());
-  // assert_almost_eq(dx*(nxc_r),xWidth,dx*1e-8);
-  // assert_almost_eq(dy*(nyc_r),yWidth,dy*1e-8);
-  // assert_almost_eq(dz*(nzc_r),zWidth,dz*1e-8);
-  //
   xStart = vct->getCoordinates(0) * xWidth;
   yStart = vct->getCoordinates(1) * yWidth;
   zStart = vct->getCoordinates(2) * zWidth;
   // Global index of the first proper cell (local cell 1); xStart = cellOffX*dx.
-  cellOffX = xSplit.firstCell(vct->getCoordinates(0));
-  cellOffY = ySplit.firstCell(vct->getCoordinates(1));
-  cellOffZ = zSplit.firstCell(vct->getCoordinates(2));
-  //
-  xEnd = xStart + xWidth - (nxc_rr - nxc_r) * dx;
-  yEnd = yStart + yWidth - (nyc_rr - nyc_r) * dy;
-  zEnd = zStart + zWidth - (nzc_rr - nzc_r) * dz;
+  const auto [x, y, z] = col->rankSplits();
+  cellOffX = x.firstCell(vct->getCoordinates(0));
+  cellOffY = y.firstCell(vct->getCoordinates(1));
+  cellOffZ = z.firstCell(vct->getCoordinates(2));
+
+  xEnd = xStart + xWidth - (nxc_rr - get_nxc_r()) * dx;
+  yEnd = yStart + yWidth - (nyc_rr - get_nyc_r()) * dy;
+  zEnd = zStart + zWidth - (nzc_rr - get_nzc_r()) * dz;
 
   init_derived_parameters();
 }
@@ -146,10 +95,6 @@ void Grid3DCU::init_derived_parameters() {
   invdy = 1.0 / dy;
   invdz = 1.0 / dz;
   //
-  nxn = nxc + 1;
-  nyn = nyc + 1;
-  nzn = nzc + 1;
-
   // arrays allocation: nodes ---> the first node has index 1, the last has
   // index nxn-2!
   pfloat_node_xcoord = new pfloat[nxn];

@@ -115,6 +115,12 @@ public:
 
   /** The GPU plan, once: the rules, rows and layer lists. */
   void buildPlan();
+  size_t deviceBytes() const {
+    size_t bytes = d_rules_.bytes() + d_reads_.bytes() + d_differences_.bytes();
+    for (const auto& wall : wall_)
+      bytes += wall.bytes();
+    return bytes;
+  }
   /** Free the device data of the plan (the wall values, the rule tables);
    *  the plan has to be built again before use. */
   void releaseDevice();

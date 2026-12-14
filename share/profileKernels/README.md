@@ -286,10 +286,12 @@ Run it on an otherwise idle GPU. A run takes about 15 minutes.
 
 ## Memory
 
-Device bytes per particle: 56 for the particle arrays, plus 8 for the
-departure flags and 48 for the saved input in `profileMover`, or 12 for the
-kept cell sort in `profileCellAwareMoment`. The CUDA context and, for the
-mover, the field-solver arrays add a few hundred MiB. At 64³ cells:
+The estimates below use the supplied periodic input with tracking disabled.
+The device stores 56 bytes per allocated particle slot. The mover also stores
+8 bytes per slot for departures and 48 bytes per active particle for the saved
+input. The cell-aware deposit retains the sorter, including 12 bytes per slot
+for the permutation and scratch. The mover releases the sorter before allocating
+its departure flags and saved input. The table assumes 64³ cells.
 
 | ppc | Particles | `profileMover` | `profileCellAwareMoment` | `profileMomentKernelNew` |
 |---|---|---|---|---|
@@ -298,12 +300,18 @@ mover, the field-solver arrays add a few hundred MiB. At 64³ cells:
 | 256 | 67.1 M | 7.0 GiB | 4.3 GiB | 3.5 GiB |
 | 512 | 134.2 M | 14.0 GiB | 8.5 GiB | 7.0 GiB |
 
-The host holds the particles in page-locked memory (56 bytes per particle,
-7.5 GiB at 512 ppc), plus 12 bytes per particle while shuffling. A profile
-checks the device and host memory before it makes the particles, and stops
-when either is short. With kernel replay, Nsight Compute keeps a copy of the
-device memory the kernel can reach, on the device when there is room: twice
-the memory of the table.
+Particle IDs add 8 bytes per allocated slot on both host and device for a
+tracked species. The device rounds capacity to multiples of 64. On open
+outflow faces the mover reserves `PARTICLE_ARRAY_HEADROOM` before sorting.
+The pinned host arrays use their own alignment. At 512 ppc the untracked host
+arrays take 7 GiB. During shuffling a permutation and one reusable field add
+12 bytes per active particle.
+
+The profiles check particle storage before loading. Further device checks
+use the memory available at the time of each allocation group and reserve
+a 512 MiB margin. The table excludes field storage, CUDA context and allocator
+overhead. With kernel replay, Nsight Compute may need another copy of the
+device memory the kernel can access.
 
 ## AMD
 

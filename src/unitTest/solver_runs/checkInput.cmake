@@ -41,4 +41,22 @@ check_input("ncycles = 0\nSmooth = 0.5\nSmoothNiter = 0\nParticleMerging = flase
             "Smoothing +: off" "Unrecognised ParticleMerging = 'flase'"
             "Unrecognised PoissonCorrection = 'YES'" "Unrecognised divBCorrection = '1'"
             "merging on" "correction +: no" "cleaning +: no" "Input check passed")
+# Rank 0 has 256 or 257 guarded x cells. At 509 the last rank still fits.
+set(grid "npcelx = 1 1 1 1\nnpcely = 1 1 1 1\nnpcelz = 1 1 1 1\nSortingCycle = 0\nRestartOutputCycle = 0")
+set(limit "${grid}\nnyc = 252\nnzc = 252")
+set(large "${limit}\nnxc = 509")
+check_input("${limit}\nnxc = 508\nSortingCycle = 1" 0 "Input check passed")
+check_input("${large}\nSortingCycle = 1" 1 "limit 4194304")
+check_input("${large}" 0 "Input check passed")
+check_input("${grid}\nnxc = 2600\nnyc = 2600\nnzc = 2600" 1 "local node count")
+check_input("${grid}\nnxc = 1788\nnyc = 1788\nnzc = 1788" 1 "Maxwell Krylov length")
+check_input("${grid}\nnxc = 1504\nnyc = 1504\nnzc = 1504" 0 "Input check passed")
+check_input("${grid}\nnxc = 320\nnyc = 320\nnzc = 320\nVelocityHistogram = 1\nVelocityHistogramMacrocells = 1\nMacrocellNx = 16\nMacrocellNy = 16\nMacrocellNz = 16" 1 "limit 4194304")
+if(HDF5 OR ADIOS2)
+  check_input("${large}\nncycles = 0\nRestartOutputCycle = 1\nCallFinalize = 1" 1 "limit 4194304")
+  check_input("${large}\nncycles = 0\nRestartOutputCycle = 1\nCallFinalize = 0" 0 "Input check passed")
+  set(cap "${large}\nParticlesOutputCycle = 1\nParticlesOutputMaxPerCell = 1")
+  check_input("${cap}" 1 "limit 4194304")
+  check_input("${cap}\nParticlesOutputTrackedFraction = 0.5" 0 "Input check passed")
+endif()
 file(REMOVE "${deck}")

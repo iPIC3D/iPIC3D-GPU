@@ -8,6 +8,7 @@
 #include "BCparticles.h"
 #include "Collective.h"
 #include "Grid3DCU.h"
+#include "ParticleGridLayout.cuh"
 #include "VCtopology3D.h"
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
@@ -225,12 +226,14 @@ struct GridFields {
 
   /** f = {Bx, By, Bz, Ex, Ey, Ez} at (x, y, z). */
   __device__ __forceinline__ void
-  operator()(commonType x, commonType y, commonType z, commonType f[6]) const {
+  operator()(commonType x, commonType y, commonType z,
+             commonType f[PackedField::Components]) const {
     commonType weights[8];
     int cx, cy, cz;
     grid->get_safe_cell_and_weights(x, y, z, cx, cy, cz, weights);
-    const int cell = (cx * (grid->nyn - 1) + cy) * grid->nzn + cz;
-    assert(cell >= 0 && cell < (grid->nxn - 1) * (grid->nyn - 1) * grid->nzn);
+    const int cell = PackedField::record(cx, cy, cz, grid->nyn, grid->nzn);
+    assert(cx >= 0 && cx < grid->nxc && cy >= 0 && cy < grid->nyc && cz >= 0 &&
+           cz + 1 < grid->nzn);
     // Every even offset below is a multiple of 16 bytes: told that the
     // buffer is aligned, the compiler pairs the 48 loads into 24 of 128
     // bits (6 % fewer executed instructions).  The hint must be on the base
@@ -239,11 +242,11 @@ struct GridFields {
            0);
     const auto* const base = static_cast<const cudaFieldType*>(
         __builtin_assume_aligned(buffer, kFieldBufferAlignment));
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < PackedField::Components; i++)
       f[i] = 0;
     for (int c = 0; c < 8; c++)
-      for (int i = 0; i < 6; i++)
-        f[i] += weights[c] * base[cell * 24 + c * 6 + i];
+      for (int i = 0; i < PackedField::Components; i++)
+        f[i] += weights[c] * base[PackedField::offset(cell, c, i)];
   }
 };
 
@@ -353,23 +356,24 @@ pushSubcycled(const moverParameter* moverParam, const GridFields& fields,
   // subcycles, and the first gather of the first subcycle is there.  Every
   // gather goes through the one array, so that the start fields occupy no
   // registers of their own during the later gathers.
-  commonType sampled[6];
+  commonType sampled[PackedField::Components];
   fields(cur.x[0], cur.x[1], cur.x[2], sampled);
   bool atStart = true;
   const auto gather = [&](commonType x, commonType y, commonType z,
-                          commonType f[6]) {
+                          commonType f[PackedField::Components]) {
     if (!atStart)
       fields(x, y, z, sampled);
     atStart = false;
 #pragma unroll
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < PackedField::Components; i++)
       f[i] = sampled[i];
   };
 
   // evaluate local B field magnitude
   const commonType B_mag =
-      sqrt(sampled[0] * sampled[0] + sampled[1] * sampled[1] +
-           sampled[2] * sampled[2]);
+      sqrt(sampled[PackedField::Bx] * sampled[PackedField::Bx] +
+           sampled[PackedField::By] * sampled[PackedField::By] +
+           sampled[PackedField::Bz] * sampled[PackedField::Bz]);
 
   // number of sub cycles: at most pi/4 of gyration per subcycle, so
   // nsub = dt |q/m| |B| / (c pi/4).  int() of a NaN or of a value past

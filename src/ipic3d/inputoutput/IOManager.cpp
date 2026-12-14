@@ -54,14 +54,6 @@ OutputLane laneOf(bool adios2) {
   return adios2 ? OutputLane::Adios2 : OutputLane::Hdf5;
 }
 
-/** The arrays of ParticlesOutputTag that the particle output writes of
- *  species s: no ID for a species without IDs. */
-ParticleOutputArrays outputArraysOf(const Collective& col, int s) {
-  ParticleOutputArrays arrays = col.getParticlesOutputArrays();
-  arrays.id = arrays.id && col.getTrackParticleID(s);
-  return arrays;
-}
-
 /** An output that one function writes, complete once written. */
 class WriteJob final : public OutputJob {
 public:
@@ -179,7 +171,7 @@ void IOManager::init(Collective* col, VCtopology3D* vct, Grid3DCU* grid,
             col->particleOutputSelected(s) ? sampleArrays_ : hostArrays_;
         if (arrays.empty())
           arrays.resize(ns);
-        arrays[s] = outputArraysOf(*col, s);
+        arrays[s] = col->particleOutputArrays(s);
       }
       if (!sampleArrays_.empty())
         samples_.resize(ns);
@@ -489,5 +481,5 @@ bool IOManager::needsRestartOutput(int cycle) const {
 
 bool IOManager::needsFinalCheckpoint() const {
   return restartSlots_.backend() != FileBackend::NONE &&
-         col_->getCallFinalize() && Parameters::get_doWriteOutput();
+         col_->finalCheckpointRequested();
 }

@@ -112,23 +112,6 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
       //
       // external magnetic field
       Bx_ext(nxn, nyn, nzn), By_ext(nxn, nyn, nzn), Bz_ext(nxn, nyn, nzn) {
-  auto checkedKrylovLength = [&](const char* name, int components, int nx,
-                                 int ny, int nz) {
-    const int extents[3] = {nx - 2, ny - 2, nz - 2};
-    size_t count = components;
-    for (const int extent : extents) {
-      if (extent <= 0 || count > static_cast<size_t>(INT_MAX) / extent) {
-        std::cerr << "ERROR: invalid " << name
-                  << " Krylov length for local grid " << nx << "x" << ny << "x"
-                  << nz << " on rank " << _vct.getCartesian_rank() << std::endl;
-        MPI_Abort(_vct.getFieldComm(), EXIT_FAILURE);
-        std::abort();
-      }
-      count *= extent;
-    }
-    return static_cast<int>(count);
-  };
-
   // External imposed fields
   //
   B1x = col->getB1x();
@@ -153,11 +136,6 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
     driftElectricField(E0);
     bc_.setSpec(FieldBoundarySpec::build(*col, *vct, cells, E0, yStart, dy));
   }
-  // the Krylov lengths (div(B): its rows drop a flat axis, from the spec)
-  divEKrylovSize_ = checkedKrylovLength("div(E)", 1, nxc, nyc, nzc);
-  maxwellKrylovSize_ = checkedKrylovLength("Maxwell", 3, nxn, nyn, nzn);
-  divBKrylovSize_ = checkedKrylovLength("div(B)", 1, divBExtent(0),
-                                        divBExtent(1), divBExtent(2));
   // per-species initial density and drifting (u0 or w0 != 0) species
   rhoINIT = new double[ns];
   DriftSpecies = new bool[ns];
@@ -175,7 +153,7 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
 
 void EMfields3D::adjustNonPeriodicHeatFlux(int is) {
   const VirtualTopology3D* vct = &get_vct();
-  const size_t nodes = (size_t)nxn * nyn * nzn;
+  const size_t nodes = _grid.sizes().nodes();
 
   // Double every component on the node plane `face` normal to dir, interior
   // [1, n-2] along the other two axes; k innermost (contiguous except on a z
@@ -330,27 +308,18 @@ void EMfields3D::communicateGhostHeatFlux(int is) {
  * moments.
  */
 void EMfields3D::setZeroDerivedMoments() {
-  const size_t nNode = (size_t)nxn * nyn * nzn * sizeof(double);
+  const size_t nNode = _grid.sizes().nodes() * sizeof(double);
   memset(Jx.fetch_arr(), 0, nNode);
   memset(Jy.fetch_arr(), 0, nNode);
   memset(Jz.fetch_arr(), 0, nNode);
   memset(rhon.fetch_arr(), 0, nNode);
 }
 
-void EMfields3D::setZeroPrimaryMoments() {
-  // All per-species nodal arrays are laid out as [ns][nxn][nyn][nzn] in one
-  // contiguous allocation, so a single memset covers every species at once.
-  const size_t nSpeciesNodes = (size_t)ns * nxn * nyn * nzn * sizeof(double);
-  memset(rhons.fetch_arr(), 0, nSpeciesNodes);
-  memset(Jxs.fetch_arr(), 0, nSpeciesNodes);
-  memset(Jys.fetch_arr(), 0, nSpeciesNodes);
-  memset(Jzs.fetch_arr(), 0, nSpeciesNodes);
-  memset(pXXsn.fetch_arr(), 0, nSpeciesNodes);
-  memset(pXYsn.fetch_arr(), 0, nSpeciesNodes);
-  memset(pXZsn.fetch_arr(), 0, nSpeciesNodes);
-  memset(pYYsn.fetch_arr(), 0, nSpeciesNodes);
-  memset(pYZsn.fetch_arr(), 0, nSpeciesNodes);
-  memset(pZZsn.fetch_arr(), 0, nSpeciesNodes);
+void EMfields3D::setZeroPrimaryMoments(Moments::Component first) {
+  // A single contiguous allocation covers all species of each component.
+  const size_t bytes = size_t(ns) * _grid.sizes().nodes() * sizeof(double);
+  for (int c = first; c < Moments::Count; ++c)
+    memset((this->*momentFields_[c].host).fetch_arr(), 0, bytes);
 }
 /*! set to 0 all the densities fields */
 void EMfields3D::setZeroDensities() {
@@ -372,7 +341,7 @@ void EMfields3D::driftElectricField(double E0[3]) const {
  * to zero the buffers beforehand.
  */
 void EMfields3D::sumOverSpeciesJ() {
-  const int nNodes = nxn * nyn * nzn;
+  const size_t nNodes = _grid.sizes().nodes();
   double* jx = Jx.fetch_arr();
   double* jy = Jy.fetch_arr();
   double* jz = Jz.fetch_arr();
@@ -385,7 +354,7 @@ void EMfields3D::sumOverSpeciesJ() {
     const double* jxs = Jxs.get_arr() + is * nNodes;
     const double* jys = Jys.get_arr() + is * nNodes;
     const double* jzs = Jzs.get_arr() + is * nNodes;
-    for (int n = 0; n < nNodes; n++) {
+    for (size_t n = 0; n < nNodes; n++) {
       jx[n] += jxs[n];
       jy[n] += jys[n];
       jz[n] += jzs[n];
@@ -491,7 +460,7 @@ double EMfields3D::getBulkEnergy(int is) {
   ownedNodeWeights(w);
   const int ni = (int)w[0].size(), nj = (int)w[1].size(), nk = (int)w[2].size();
   const double *wx = w[0].data(), *wy = w[1].data(), *wz = w[2].data();
-  const size_t species = (size_t)is * nxn * nyn * nzn;
+  const size_t species = size_t(is) * _grid.sizes().nodes();
   const double* rho = rhons.get_arr() + species;
   const double *jx = Jxs.get_arr() + species, *jy = Jys.get_arr() + species,
                *jz = Jzs.get_arr() + species;
@@ -789,13 +758,8 @@ void EMfields3D::initSpeciesCurrents(bool fromAmpere) {
   const VirtualTopology3D* vct = &get_vct();
   const Grid* grid = &get_grid();
 
-  // Zero moment arrays so particle init never reads uninitialized memory.
-  // Each per-species array is one contiguous [ns][nxn][nyn][nzn] allocation.
-  const size_t nSpeciesNodes = (size_t)ns * nxn * nyn * nzn * sizeof(double);
-  for (double* a : {Jxs.fetch_arr(), Jys.fetch_arr(), Jzs.fetch_arr(),
-                    pXXsn.fetch_arr(), pXYsn.fetch_arr(), pXZsn.fetch_arr(),
-                    pYYsn.fetch_arr(), pYZsn.fetch_arr(), pZZsn.fetch_arr()})
-    memset(a, 0, nSpeciesNodes);
+  // Preserve the initial density while clearing currents and pressure.
+  setZeroPrimaryMoments(Moments::Jx);
 
   if (!fromAmpere)
     return;

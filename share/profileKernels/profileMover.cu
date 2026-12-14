@@ -25,14 +25,10 @@
 #include "BCparticles.h"
 #include "GPUFieldPacking.cuh"
 #include "KernelProfile.cuh"
-#include "ParticleArrayConfig.h"
 #include "moverSheath.cuh"
 
 namespace {
 
-/** Six field components at the four x-y corners of one z plane. The mover
- *  reads two adjacent planes for trilinear interpolation. */
-constexpr int kFieldValuesPerCell = 24;
 /** The particle fields the mover writes: the position and the velocity. */
 constexpr int kWrittenFields = 6;
 
@@ -107,10 +103,9 @@ int expectedBoundaryDeletes(profileKernels::KernelProfile& profile,
 
 int main(int argc, char** argv) {
   using namespace profileKernels;
+  MoverBoundaries boundaries;
   KernelProfile profile(argc, argv, "moverSubcyclesKernel", Order::CellSorted,
-                        "--subcycles",
-                        sizeof(departureArrayElementType) +
-                            kWrittenFields * sizeof(cudaParticleType));
+                        "--subcycles", &boundaries);
   // the mover needs the sorted particles, not the sorter
   profile.releaseCellSorter();
   const cudaStream_t stream = profile.stream();
@@ -122,11 +117,10 @@ int main(int argc, char** argv) {
   fields.gpuSolverAllocate();
   fields.gpuSolverSyncH2D(stream);
   const Grid3DCU& grid = profile.grid();
-  const int cells = (grid.getNXN() - 1) * (grid.getNYN() - 1) * grid.getNZN();
-  const std::size_t fieldValues = std::size_t(cells) * kFieldValuesPerCell;
-  profile.requireDeviceMemory(fieldValues * sizeof(cudaFieldType),
-                              "the mover fields");
-  DeviceArray<cudaFieldType> fieldForPcls(fieldValues);
+  const int cells =
+      PackedField::records(grid.getNXN(), grid.getNYN(), grid.getNZN());
+  profile.requireDeviceMemory(PackedField::bytes(cells), "the mover fields");
+  DeviceArray<cudaFieldType> fieldForPcls(PackedField::offset(cells));
   gpuPackFieldForPclsToCenter<<<getGridSize(cells, kPackFieldBlock),
                                 kPackFieldBlock, 0, stream>>>(
       fieldForPcls.devPtr(), fields.gpuExForPcls().devPtr(),
@@ -142,22 +136,22 @@ int main(int argc, char** argv) {
   DeviceArray<hashedSum> counts(departureArrayElementType::HASHED_SUM_NUM);
   auto& host = profile.particlesHost();
   host.initializeParticleIDDeviceCounter(stream);
-  auto boundaries = MoverBoundaries::build(profile.collective(), grid);
   boundaries.doSphere = 0; // Profile the push away from the planet.
   moverParameter mover(boundaries, &host, profile.pclsArrayDevice(),
                        counts.devPtr(), counters.devPtr());
   if (mover.doReflect)
     fail("profileMover requires an input without reflecting particle walls");
 
-  auto* particles = profile.pclsArrayHost();
-  if (mover.outflowFaces) {
-    particles->expand(n * ParticleArrayConfig::HEADROOM, stream);
-    particles->copyToDeviceAsync(profile.pclsArrayDevice(), stream);
-  }
-  DeviceArray<departureArrayElementType> departures(particles->getCapacity());
-  mover.departureArray = departures.devPtr();
   MoverSheath sheath(profile.collective(), grid);
   sheath.bind(&mover, 1);
+  const size_t capacity = profile.pclsArrayHost()->getCapacity();
+  const size_t savedBytes =
+      size_t(n) * kWrittenFields * sizeof(cudaParticleType);
+  profile.requireDeviceMemory(capacity * sizeof(departureArrayElementType) +
+                                  savedBytes,
+                              "the mover departures and saved input");
+  DeviceArray<departureArrayElementType> departures(capacity);
+  mover.departureArray = departures.devPtr();
 
   MoverInput input(profile);
   const int subcycles =

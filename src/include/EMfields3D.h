@@ -35,11 +35,13 @@
 #include "ipicfwd.h"
 #include "mpi.h"
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <vector>
 
-#include "HeatFluxComponents.h"
+#include "LocalGrid.h"
+#include "ParticleGridLayout.cuh"
 #include "SolverConfig.h"
 #include "cudaTypeDef.cuh"
 
@@ -218,7 +220,7 @@ public:
   /** @brief Zero all density-related fields (used by the unit tests only). */
   void setZeroDensities();
   /** @brief Zero the per-species primary moments. */
-  void setZeroPrimaryMoments();
+  void setZeroPrimaryMoments(Moments::Component first = Moments::Rho);
   /** @brief Zero the aggregate moments derived from the primary moments. */
   void setZeroDerivedMoments();
   /** @brief Sum nodal current density over all species. */
@@ -285,6 +287,10 @@ public:
   arr3_double getBy_ext() { return By_ext; }
   arr3_double getBz_ext() { return Bz_ext; }
 
+  arr4_double pressureComponent(int component) {
+    return this->*momentFields_[Moments::BulkCount + component].host;
+  }
+
   arr4_double getpXXsn() { return pXXsn; }
   double getpXXsn(int X, int Y, int Z, int is) const {
     return pXXsn.get(is, X, Y, Z);
@@ -321,7 +327,7 @@ public:
   arr4_double getHeatFlux() { return *heatFlux; }
   double* getHeatFluxSpeciesPtr(int is) {
     return heatFlux->fetch_arr() +
-           HeatFlux::componentIndex(is, 0) * nxn * nyn * nzn;
+           size_t(HeatFlux::componentIndex(is, 0)) * nxn * nyn * nzn;
   }
 
   // per-species 3D slice accessors (node grid)
@@ -397,6 +403,18 @@ public:
   /** Allocate all GPU-resident field arrays (called once after construction).
    */
   void gpuSolverAllocate();
+
+  // Field and solver storage in bytes, excluding topology-dependent lists
+  // and message buffers, whose sizes are known after plan construction.
+  struct Storage {
+    size_t host, device, lazy;
+  };
+  static Storage storage(const iPic3D::LocalGrid& grid, const bool* flat,
+                         int species, const iPic3D::SolverConfig& solver);
+  size_t planBytes() const {
+    return gpuHalo_.deviceBytes() + bc_.deviceBytes() + d_planetNodes_.bytes() +
+           d_correctionMaskRows_.bytes();
+  }
   /** Free all GPU-resident field arrays. */
   void gpuSolverFree();
 
@@ -571,10 +589,8 @@ public:
                 int is);
 
   // ---- GPU Solver: moment post-processing on GPU ----
-  /** D2D scatter: copy 10 packed moment arrays from the moment-kernel buffer
-   *  (momentsSrc, layout [10][gridSize]) into the per-species slices of
-   *  d_rhons, d_Jxs, d_Jys, d_Jzs, d_pXXsn, d_pXYsn, d_pXZsn,
-   *  d_pYYsn, d_pYZsn, d_pZZsn.  Pure device-to-device, no host touch. */
+  /** Species slices in the same order as the packed deposition buffer. */
+  std::array<cudaSolverType*, Moments::Count> speciesMoments(int species);
   void gpuScatterMomentsD2D(cudaMomentType* momentsSrc, int species,
                             cudaStream_t stream = 0);
 
@@ -725,16 +741,6 @@ private:
   /** A flat axis: one periodic cell on one rank (the flat direction of a 2D
    *  run; FieldBoundarySpec::flat). */
   bool flatAxis(int a) const { return bc_.spec().flat[a]; }
-  /** Extent with ghosts of the div(B) rows along axis a: the nodes, or the
-   *  cells on a flat axis, whose two interior node planes are one periodic
-   *  node (Lap27Op::twin). */
-  int divBExtent(int a) const {
-    const int cells[3] = {nxc, nyc, nzc}, nodes[3] = {nxn, nyn, nzn};
-    return flatAxis(a) ? cells[a] : nodes[a];
-  }
-  /** Slots of d_cleanLines_ for the null-space sums, then as many for the
-   *  line coefficients (cleaningNullSpace). */
-  int cleanLinesSlots() const { return 1 + nxn + nyn + nzn; }
   /** The Chebyshev interval of a local cleaning operator (printed). */
   ChebBounds cleaningChebBounds(const Lap27Op& op, const char* label);
   /** A field the right-hand side of a cleaning was computed from, weight
@@ -1068,13 +1074,6 @@ private:
   /*! Drift of the species */
   bool* DriftSpecies;
 
-  // Krylov vector lengths: 3 x interior nodes (Maxwell), interior cells
-  // (div(E) cleaning), interior nodes with one row plane along a flat axis
-  // (div(B) cleaning)
-  int maxwellKrylovSize_ = 0;
-  int divEKrylovSize_ = 0;
-  int divBKrylovSize_ = 0;
-
   /*! RESTART BOOLEAN */
   int restart1;
 
@@ -1114,6 +1113,28 @@ private:
   // Pressure tensor (node-based, species-indexed)
   GPUFieldArray4 d_pXXsn, d_pXYsn, d_pXZsn;
   GPUFieldArray4 d_pYYsn, d_pYZsn, d_pZZsn;
+
+  // One host/device pair per slot, in Moments::Component order.
+  struct MomentField {
+    pinned_array4_double EMfields3D::* host;
+    GPUFieldArray4 EMfields3D::* device;
+  };
+  inline static constexpr MomentField momentFields_[] = {
+      {&EMfields3D::rhons, &EMfields3D::d_rhons},
+      {&EMfields3D::Jxs, &EMfields3D::d_Jxs},
+      {&EMfields3D::Jys, &EMfields3D::d_Jys},
+      {&EMfields3D::Jzs, &EMfields3D::d_Jzs},
+      {&EMfields3D::pXXsn, &EMfields3D::d_pXXsn},
+      {&EMfields3D::pXYsn, &EMfields3D::d_pXYsn},
+      {&EMfields3D::pXZsn, &EMfields3D::d_pXZsn},
+      {&EMfields3D::pYYsn, &EMfields3D::d_pYYsn},
+      {&EMfields3D::pYZsn, &EMfields3D::d_pYZsn},
+      {&EMfields3D::pZZsn, &EMfields3D::d_pZZsn}};
+  static_assert(std::size(momentFields_) == Moments::Count);
+
+  template <class Visit>
+  static void fieldArrays(const iPic3D::LocalGrid& grid, int species,
+                          const iPic3D::SolverConfig& solver, Visit visit);
 
   // Potentials of the cleanings: PHI of div(E) on the centres, PSI of div(B)
   // on the nodes; both also unpack the Krylov vectors of their image
@@ -1159,12 +1180,8 @@ private:
   cudaSolverType* d_gmresW = nullptr;
   cudaSolverType* d_fgmresZ = nullptr;
 
-  // ---- Chebyshev solver workspace (4 Maxwell vectors, lazy) ----
-  cudaSolverType* d_chebY = nullptr;   // current iterate
-  cudaSolverType* d_chebW = nullptr;   // new iterate
-  cudaSolverType* d_chebZ = nullptr;   // previous iterate
-  cudaSolverType* d_chebTmp = nullptr; // operator output scratch
-  int chebAlloc = 0;                   // allocated length (0 = not yet)
+  // Current iterate, residual, previous iterate, operator output.
+  std::array<DeviceArray<cudaSolverType>, 4> cheb_;
 
   // The div(E) (cells) and div(B) (nodes) cleaning solves, and the one
   // FGMRES runs (its image and preconditioner read it)
@@ -1179,15 +1196,10 @@ private:
   cudaSolverType* d_cleanCheb_ = nullptr;
   int cleanChebLength_ = 0;
 
-  // Precomputed D^{-1} (9 entries per node, allocated lazily)
-  cudaSolverType* d_blockJacobiDinv = nullptr;
-  int blockJacobiDinvAlloc = 0; // allocated nodeSlice (0 = not yet)
+  static constexpr size_t inverseEntries = 9; // 3 x 3 per node
+  DeviceArray<cudaSolverType> blockJacobiInverse_;
   bool blockJacobiDinvStale = true;
-
-  // Block-Jacobi Richardson sweep scratch (separate from Chebyshev workspace)
-  double* d_bjScratch1 = nullptr; // residual vector
-  double* d_bjScratch2 = nullptr; // D^{-1} residual
-  int bjScratchAlloc = 0;         // allocated length (0 = not yet)
+  std::array<DeviceArray<cudaSolverType>, 2> bjScratch_;
 
   // Pinned host buffers shared by the Arnoldi processes.
   double* h_gmresReduceLocal = nullptr;

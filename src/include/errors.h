@@ -22,6 +22,7 @@
 #ifndef ERRORS_H
 #define ERRORS_H
 #include <cstdio>
+#include <stdexcept>
 #include <type_traits>
 
 // Debug messages and warnings return. Fatal messages flush and terminate.
@@ -39,6 +40,12 @@ fprintf_fileLine(FILE* fptr, const char* type, const char* func,
   fprintf_fileLine(stdout, "WARNING", __func__, __FILE__, __LINE__, __VA_ARGS__)
 
 namespace diagnostics {
+// Keep exception construction out of the inlined capacity checks.
+[[noreturn, gnu::cold, gnu::noinline]] inline void
+throwLengthError(const char* message) {
+  throw std::length_error(message);
+}
+
 // Maximum bytes in a record, including the final newline.
 inline constexpr std::size_t kRecordBytes = 1024;
 

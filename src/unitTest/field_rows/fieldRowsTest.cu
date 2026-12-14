@@ -2,6 +2,7 @@
  * EMfields3D::gpuMaxwellImage / gpuMaxwellSource): the boundary rows,
  * MUdot, PointList/FastDiv and the launch sets and kernels of the image.
  *
+ *   --case packed-field    mover corner ordering and partial final block
  *   --case open-rows       the boundary rows of one face (GPUFieldBoundary):
  *                          an inflow face's identity rows and E0 values, a
  *                          conductor's E_t = 0 and identity rows with its
@@ -47,6 +48,7 @@
  * Array layout as in the code: (i * ny + j) * nz + k; the image rows are
  * written into the interleaved Krylov image of gpuPhys2Solver3. */
 #include "GPUFieldBoundary.cuh"
+#include "GPUFieldPacking.cuh"
 #include "GPUMaxwellLocal.cuh"
 #include "GPUPhysicsKernels.cuh"
 #include "cudaTypeDef.cuh"
@@ -928,11 +930,47 @@ static void testNeutralOutflow() {
   }
 }
 
+// Include the final pair of records and a partial last block.
+static void testPackedField() {
+  constexpr int x = 7, y = 6, z = 9, nodes = x * y * z;
+  constexpr int records = PackedField::records(x, y, z);
+  Vec fields(9 * nodes);
+  for (size_t i = 0; i < fields.size(); ++i)
+    fields[i] = i + 1;
+  Dev src(fields), dst(Vec(24 * records + 1, -1));
+  T* p = src.p;
+  gpuPackFieldForPclsToCenter<<<getGridSize(records, kPackFieldBlock),
+                                kPackFieldBlock>>>(
+      dst.p, p, p + nodes, p + 2 * nodes, p + 3 * nodes, p + 4 * nodes,
+      p + 5 * nodes, p + 6 * nodes, p + 7 * nodes, p + 8 * nodes, x, y, z);
+  const auto packed = dst.get();
+  int bad = packed.back() != -1;
+  for (int i = 0; i < x - 1; ++i)
+    for (int j = 0; j < y - 1; ++j)
+      for (int k = 0; k < z - 1; ++k)
+        for (int c = 0; c < 8; ++c) {
+          const int ix = i + (c % 4 == 1 || c % 4 == 2);
+          const int iy = j + (c % 4 >= 2);
+          const int n = (ix * y + iy) * z + k + c / 4;
+          const int record = PackedField::record(i, j, k, y, z);
+          for (int a = 0; a < 3; ++a) {
+            const T b =
+                fields[(a + 3) * nodes + n] + fields[(a + 6) * nodes + n];
+            bad += packed[PackedField::offset(record, c, a)] != b;
+            bad += packed[PackedField::offset(record, c, a + 3)] !=
+                   fields[a * nodes + n];
+          }
+        }
+  check(!bad, "packed B + external B and E", bad);
+}
+
 int main(int argc, char** argv) {
   std::string which = "all";
   for (int a = 1; a + 1 < argc; a++)
     if (std::strcmp(argv[a], "--case") == 0)
       which = argv[a + 1];
+  if (which == "all" || which == "packed-field")
+    testPackedField();
   if (which == "all" || which == "open-rows") {
     testOpenRows();
     testNeutralOutflow();

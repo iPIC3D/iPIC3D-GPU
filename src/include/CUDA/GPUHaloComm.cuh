@@ -77,6 +77,9 @@ struct HaloPlan {
 class GPUHalo {
 public:
   GPUHalo() = default;
+  size_t deviceBytes() const {
+    return fields_.bytes() + send_.bytes() + recv_.bytes();
+  }
   ~GPUHalo() { (void)release(); }
   GPUHalo(const GPUHalo&) = delete;
   GPUHalo& operator=(const GPUHalo&) = delete;

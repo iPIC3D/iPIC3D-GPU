@@ -2,6 +2,7 @@
 #define OUTPUT_TAG_CONFIG_H
 
 #include "HeatFluxComponents.h"
+#include "MomentComponents.h"
 #include "OutputBackend.h"
 #include "parseNumber.h"
 #include <algorithm>
@@ -16,10 +17,6 @@
 /** The factor of the charge densities (rho) in the field output and in the
  *  probes: they are written times 4 pi, with these digits of pi. */
 inline constexpr double kOutputDensityScale = 4 * 3.1415926535897;
-
-// The order matches the pressure array accessors in FieldOutput.h.
-inline constexpr std::array<const char*, 6> kPressureNames = {
-    "PXX", "PXY", "PXZ", "PYY", "PYZ", "PZZ"};
 
 struct MomentSelection {
   std::set<int> species;
@@ -86,7 +83,7 @@ struct OutputVariable {
     case Quantity::Rho:
       return "rho";
     case Quantity::Pressure:
-      return kPressureNames[component];
+      return Moments::Names.pressure[component];
     case Quantity::HeatFlux:
       return HeatFlux::ComponentNames[component];
     }
@@ -99,7 +96,7 @@ struct OutputVariable {
 struct OutputTagConfig {
   bool writeB = false, writeE = false;
   MomentSelection rho, current;
-  std::array<MomentSelection, kPressureNames.size()> pressure;
+  std::array<MomentSelection, Moments::PressureCount> pressure;
   std::array<MomentSelection, HeatFlux::ComponentCount> heatFlux;
 
   // A checkpoint always stores the evolved fields and each species' raw
@@ -199,7 +196,7 @@ inline bool parseMomentToken(const std::string& tok, int ns,
     select(cfg.rho);
   else if (name == "J")
     select(cfg.current);
-  else if (!tensor("P", kPressureNames, cfg.pressure) &&
+  else if (!tensor("P", Moments::Names.pressure, cfg.pressure) &&
            !tensor("Q", HeatFlux::ComponentNames, cfg.heatFlux))
     return false;
   if (invalid)

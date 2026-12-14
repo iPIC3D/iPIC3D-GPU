@@ -24,8 +24,11 @@
 
 #include "Alloc.h" // for ALIGNED
 #include "asserts.h"
+#include "errors.h"
+#include "ipicdefs.h" // DVECWIDTH
 #include "ipicmath.h" // for pow2roundup
 #include "string.h"   // for memcpy
+#include <climits>
 
 // linear array (e.g. of particles)
 //
@@ -40,7 +43,8 @@
 //
 template <class type> class Larray {
 protected: // members
-  static const int num_elem_in_block = 8;
+  static constexpr int num_elem_in_block = 8;
+  static_assert(num_elem_in_block % DVECWIDTH == 0);
   type* list;
   int _size;     // number of particles in list
   int _capacity; // maximum number of particles
@@ -55,6 +59,14 @@ private:
 public: // access on list
   int size() const { return _size; }
   int capacity() const { return _capacity; }
+  static constexpr int maxCapacity =
+      INT_MAX / num_elem_in_block * num_elem_in_block;
+  static constexpr int roundedCapacity(int n) {
+    if (n < 0 || n > maxCapacity)
+      diagnostics::throwLengthError(
+          "Aligned array capacity exceeds the supported range");
+    return n ? ((n - 1) / num_elem_in_block + 1) * num_elem_in_block : 0;
+  }
 
 public: // operations
   type& back() { return list[_size - 1]; }
@@ -86,8 +98,9 @@ public: // operations
   }
   void push_back(const type& element) {
     if (__builtin_expect(_size >= _capacity, false)) {
-      int newcapacity = pow2roundup(_size + 1);
-      reserve(newcapacity);
+      if (_size == maxCapacity)
+        diagnostics::throwLengthError("Aligned array is full");
+      reserve(_size > INT_MAX / 2 ? maxCapacity : pow2roundup(_size + 1));
     }
     list[_size] = element;
     _size++;
@@ -149,10 +162,8 @@ public: // memory
     if (_size > newcapacity)
       return;
 
-    // round up size to a multiple of num_elem_in_block
-    // newcapacity = roundup_to_multiple(newcapacity,num_elem_in_block);
-    newcapacity =
-        ((newcapacity - 1) / num_elem_in_block + 1) * num_elem_in_block;
+    // The unregistered array keeps a minimum of one block.
+    newcapacity = roundedCapacity(newcapacity ? newcapacity : 1);
     if (newcapacity != _capacity) {
       _capacity = newcapacity;
       type* oldList = list;
@@ -194,8 +205,7 @@ public:
     if (newcapacity <= this->_capacity)
       return;
 
-    newcapacity = ((newcapacity - 1) / this->num_elem_in_block + 1) *
-                  this->num_elem_in_block;
+    newcapacity = this->roundedCapacity(newcapacity);
     this->_capacity = newcapacity;
     type* oldList = this->list;
     this->list = AlignedAllocPinned(type, this->_capacity);

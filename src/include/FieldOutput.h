@@ -52,12 +52,7 @@ struct TensorComponent {
 inline TensorComponent tensor(EMfields3D& f, OutputVariable v) {
   if (v.kind == Quantity::HeatFlux)
     return {f.getHeatFlux(), v.component};
-  using Getter = arr4_double (EMfields3D::*)();
-  static constexpr Getter pressure[] = {
-      &EMfields3D::getpXXsn, &EMfields3D::getpXYsn, &EMfields3D::getpXZsn,
-      &EMfields3D::getpYYsn, &EMfields3D::getpYZsn, &EMfields3D::getpZZsn};
-  static_assert(std::size(pressure) == kPressureNames.size());
-  return {(f.*pressure[v.component])(), -1};
+  return {f.pressureComponent(v.component), -1};
 }
 
 // Only the serial adapter accepts individual axes from legacy direct calls.

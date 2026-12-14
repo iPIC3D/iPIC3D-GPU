@@ -14,20 +14,16 @@
 int main(int argc, char** argv) {
   using namespace profileKernels;
   KernelProfile profile(argc, argv, "cellAwareMomentKernel", Order::CellSorted,
-                        nullptr, 0);
+                        nullptr);
   const CellSorter& sorter = profile.cellSorter();
   const std::uint32_t n = profile.particleCount();
-  const int numCells = sorter.getNumCells();
-  const int threads = numCells * WARP_SIZE; // one warp per cell
   cudaMomentType* moments = profile.moments();
 
   profile.time(
       "-", n, profiling::Region::MomentDeposit, [&] { profile.clearMoments(); },
       [&] {
-        cellAwareMomentKernel<<<getGridSize(threads, DEFAULT_BLOCK_SIZE),
-                                DEFAULT_BLOCK_SIZE, 0, profile.stream()>>>(
-            sorter.getCellStartOffsets(), numCells, n,
-            profile.pclsArrayDevice(), profile.gridCUDA(), moments);
+        launchMomentSorted(profile.pclsArrayDevice(), profile.gridCUDA(),
+                           moments, sorter, n, profile.stream());
       });
   return profile.finish(profile.checkDepositedCharge(0, n));
 }

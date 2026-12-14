@@ -20,7 +20,7 @@
 int main(int argc, char** argv) {
   using namespace profileKernels;
   KernelProfile profile(argc, argv, "momentKernelNew", Order::Shuffled,
-                        "--tail", 0);
+                        "--tail");
   const std::uint32_t n = profile.particleCount();
   const std::uint32_t tail = std::max<std::uint32_t>(
       1, (std::uint32_t)std::llround(profile.options().tail * n));
@@ -34,10 +34,8 @@ int main(int argc, char** argv) {
       fraction, tail, profiling::Region::MomentDeposit,
       [&] { profile.clearMoments(); },
       [&] {
-        momentKernelNew<<<getGridSize((int)tail, SMALL_BLOCK_SIZE),
-                          SMALL_BLOCK_SIZE, 0, profile.stream()>>>(
-            profile.pclsArrayDevice(), profile.gridCUDA(), moments,
-            (int)stayed);
+        launchMomentTail(profile.pclsArrayDevice(), profile.gridCUDA(), moments,
+                         int(stayed), tail, SMALL_BLOCK_SIZE, profile.stream());
       });
   return profile.finish(profile.checkDepositedCharge(stayed, tail));
 }

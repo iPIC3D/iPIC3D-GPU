@@ -19,10 +19,10 @@ __global__ void gpuPackFieldForPclsToCenter(
     const cudaSolverType* __restrict__ Bx_ext,
     const cudaSolverType* __restrict__ By_ext,
     const cudaSolverType* __restrict__ Bz_ext, int nxn, int nyn, int nzn) {
-  constexpr int W = 24;    // values per cell
+  constexpr int W = PackedField::Stride; // values per cell
   constexpr int P = W + 1; // padded row: conflict-free shared-memory writes
   __shared__ cudaFieldType tile[kPackFieldBlock * P];
-  const int ncells = (nxn - 1) * (nyn - 1) * nzn;
+  const int ncells = PackedField::records(nxn, nyn, nzn);
   const int first = blockIdx.x * kPackFieldBlock; // first cell of the block
   const int cell = first + threadIdx.x;           // = cellIndex of the layout
 
@@ -32,16 +32,18 @@ __global__ void gpuPackFieldForPclsToCenter(
     const int i = cell / (nzn * (nyn - 1));
     // grid points (i, j, k), (i+1, j, k), (i+1, j+1, k), (i, j+1, k)
     const int s0 = (i * nyn + j) * nzn + k;
-    const int s[4] = {s0, s0 + nyn * nzn, s0 + (nyn + 1) * nzn, s0 + nzn};
+    const int s[PackedField::Corners] = {s0, s0 + nyn * nzn,
+                                         s0 + (nyn + 1) * nzn, s0 + nzn};
     cudaFieldType* const row = tile + threadIdx.x * P;
 #pragma unroll
-    for (int p = 0; p < 4; p++) {
-      row[6 * p + 0] = (cudaFieldType)(Bxn[s[p]] + Bx_ext[s[p]]);
-      row[6 * p + 1] = (cudaFieldType)(Byn[s[p]] + By_ext[s[p]]);
-      row[6 * p + 2] = (cudaFieldType)(Bzn[s[p]] + Bz_ext[s[p]]);
-      row[6 * p + 3] = (cudaFieldType)Ex[s[p]];
-      row[6 * p + 4] = (cudaFieldType)Ey[s[p]];
-      row[6 * p + 5] = (cudaFieldType)Ez[s[p]];
+    for (int p = 0; p < PackedField::Corners; p++) {
+      auto* point = row + p * PackedField::Components;
+      point[PackedField::Bx] = (cudaFieldType)(Bxn[s[p]] + Bx_ext[s[p]]);
+      point[PackedField::By] = (cudaFieldType)(Byn[s[p]] + By_ext[s[p]]);
+      point[PackedField::Bz] = (cudaFieldType)(Bzn[s[p]] + Bz_ext[s[p]]);
+      point[PackedField::Ex] = (cudaFieldType)Ex[s[p]];
+      point[PackedField::Ey] = (cudaFieldType)Ey[s[p]];
+      point[PackedField::Ez] = (cudaFieldType)Ez[s[p]];
     }
   }
   __syncthreads();
@@ -50,7 +52,7 @@ __global__ void gpuPackFieldForPclsToCenter(
   // write their values, coalesced.
   const int left = ncells - first;
   const int cells = left < kPackFieldBlock ? left : kPackFieldBlock;
-  cudaFieldType* const dst = out + (size_t)first * W;
+  cudaFieldType* const dst = out + size_t(first) * W;
   for (int e = threadIdx.x; e < cells * W; e += kPackFieldBlock)
     dst[e] = tile[(e / W) * P + e % W];
 }

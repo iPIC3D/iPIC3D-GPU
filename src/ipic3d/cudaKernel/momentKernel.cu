@@ -1,8 +1,16 @@
+#include "ParticleGridLayout.cuh"
+#include "cellSortBuffers.cuh"
 #include "momentKernel.cuh"
+#include <algorithm>
 
 using commonType = cudaTypeDouble; // calculation type
 
 // ======= Nodes and weights, shared by the deposits =======
+
+__host__ __device__ __forceinline__ Moments::Layout
+momentLayout(const grid3DCUDA& grid) {
+  return {size_t(grid.nxn * grid.nyn * grid.nzn)};
+}
 
 /** The 8 nodes of the cell whose upper corner is node (ix, iy, iz), in the
  *  order of nodeWeights. */
@@ -52,17 +60,17 @@ __device__ __forceinline__ void nodeWeights(commonType invVOL, commonType qi,
  *  one, then u, v, w, then uu, uv, uw, vv, vw, ww. */
 __device__ __forceinline__ void velocityMoments(commonType one, commonType u,
                                                 commonType v, commonType w,
-                                                commonType vm[10]) {
-  vm[0] = one;
-  vm[1] = u;
-  vm[2] = v;
-  vm[3] = w;
-  vm[4] = u * u;
-  vm[5] = u * v;
-  vm[6] = u * w;
-  vm[7] = v * v;
-  vm[8] = v * w;
-  vm[9] = w * w;
+                                                commonType vm[Moments::Count]) {
+  vm[Moments::Rho] = one;
+  vm[Moments::Jx] = u;
+  vm[Moments::Jy] = v;
+  vm[Moments::Jz] = w;
+  vm[Moments::Pxx] = u * u;
+  vm[Moments::Pxy] = u * v;
+  vm[Moments::Pxz] = u * w;
+  vm[Moments::Pyy] = v * v;
+  vm[Moments::Pyz] = v * w;
+  vm[Moments::Pzz] = w * w;
 }
 
 // ======= Particle-based moment deposition =======
@@ -111,6 +119,7 @@ particleNodeWeights(uint32_t pidx, ParticleSoADevice* pclsArray,
               zeta1, weights);
 }
 
+template <class Index>
 __device__ __forceinline__ void
 depositParticleMomentsToNodes(uint32_t pidx, ParticleSoADevice* pclsArray,
                               const grid3DCUDA& grid,
@@ -121,21 +130,18 @@ depositParticleMomentsToNodes(uint32_t pidx, ParticleSoADevice* pclsArray,
   uint32_t posIndex[8];
   commonType weights[8];
   particleNodeWeights(pidx, pclsArray, grid, posIndex, weights);
-  commonType velmoments[10];
+  commonType velmoments[Moments::Count];
   velocityMoments(1.0, ui, vi, wi, velmoments);
 
-  const uint32_t oneDensity = grid.nxn * grid.nyn * grid.nzn;
-  for (int m = 0; m < 10; m++)  // 10 densities
-    for (int c = 0; c < 8; c++) // 8 grid nodes
-    {
-      atomicAdd(&moments[oneDensity * m + posIndex[c]],
-                velmoments[m] *
-                    weights[c]); // device scope atomic, should be system
-                                 // scope if p2p direct access
-    }
+  const auto layout = momentLayout(grid);
+  for (int m = 0; m < Moments::Count; ++m)
+    for (int c = 0; c < 8; ++c)
+      atomicAdd(&moments[layout.offset<Index>(m) + posIndex[c]],
+                velmoments[m] * weights[c]);
 }
 
 /** The deposit of the stayed particles (see momentKernel.cuh). */
+template <class Index>
 __global__ void momentKernelStayed(ParticleSoADevice* pclsArray,
                                    departureArrayElementType* departureArray,
                                    const uint32_t* appendCount,
@@ -150,10 +156,11 @@ __global__ void momentKernelStayed(ParticleSoADevice* pclsArray,
     if (departureArray[pidx].dest != 0)
       continue; // skip particles already marked for departure
 
-    depositParticleMomentsToNodes(pidx, pclsArray, grid, moments);
+    depositParticleMomentsToNodes<Index>(pidx, pclsArray, grid, moments);
   }
 }
 /** The deposit of an unsorted tail (see momentKernel.cuh). */
+template <class Index>
 __global__ void momentKernelNew(ParticleSoADevice* pclsArray,
                                 const KERNEL_CONSTANT grid3DCUDA grid,
                                 cudaTypeArray1<cudaMomentType> moments,
@@ -163,16 +170,17 @@ __global__ void momentKernelNew(ParticleSoADevice* pclsArray,
   if (pidx >= pclsArray->getNOP())
     return;
 
-  depositParticleMomentsToNodes(pidx, pclsArray, grid, moments);
+  depositParticleMomentsToNodes<Index>(pidx, pclsArray, grid, moments);
 }
 
 /** The heat flux of an unsorted species (see momentKernel.cuh). */
-__global__ void
-heatFluxKernelUnsorted(ParticleSoADevice* pclsArray,
-                       const KERNEL_CONSTANT grid3DCUDA grid,
-                       const cudaTypeArray1<cudaMomentType> bulkMoments,
-                       cudaTypeArray1<cudaMomentType> heatFlux,
-                       cudaMomentType qom, cudaMomentType rhoFloor) {
+template <class Index>
+__global__ void heatFluxKernelUnsorted(ParticleSoADevice* pclsArray,
+                                       const KERNEL_CONSTANT grid3DCUDA grid,
+                                       const cudaMomentType* bulkMoments,
+                                       cudaTypeArray1<cudaMomentType> heatFlux,
+                                       cudaMomentType qom,
+                                       cudaMomentType rhoFloor) {
   if (qom == 0.0)
     return;
 
@@ -187,16 +195,20 @@ heatFluxKernelUnsorted(ParticleSoADevice* pclsArray,
   commonType weights[8];
   particleNodeWeights(pidx, pclsArray, grid, posIndex, weights);
 
-  const uint32_t oneDensity = grid.nxn * grid.nyn * grid.nzn;
+  const auto layout = momentLayout(grid);
   for (int c = 0; c < 8; ++c) {
     const uint32_t node = posIndex[c];
-    const commonType rho = bulkMoments[node];
+    const commonType rho =
+        bulkMoments[layout.offset<Index>(Moments::Rho) + node];
     if (fabs(rho) <= rhoFloor)
       continue;
 
-    const commonType ux = bulkMoments[oneDensity + node] / rho;
-    const commonType uy = bulkMoments[2 * oneDensity + node] / rho;
-    const commonType uz = bulkMoments[3 * oneDensity + node] / rho;
+    const commonType ux =
+        bulkMoments[layout.offset<Index>(Moments::Jx) + node] / rho;
+    const commonType uy =
+        bulkMoments[layout.offset<Index>(Moments::Jy) + node] / rho;
+    const commonType uz =
+        bulkMoments[layout.offset<Index>(Moments::Jz) + node] / rho;
     const commonType cx = ui - ux;
     const commonType cy = vi - uy;
     const commonType cz = wi - uz;
@@ -205,12 +217,12 @@ heatFluxKernelUnsorted(ParticleSoADevice* pclsArray,
     const commonType cz2 = cz * cz;
     const commonType massWeight = weights[c] / qom;
 
-    const commonType q[10] = {cx2 * cx,     cx2 * cy, cx2 * cz, cx * cy2,
-                              cx * cy * cz, cx * cz2, cy2 * cy, cy2 * cz,
-                              cy * cz2,     cz2 * cz};
+    const commonType q[HeatFlux::ComponentCount] = {
+        cx2 * cx, cx2 * cy, cx2 * cz, cx * cy2, cx * cy * cz,
+        cx * cz2, cy2 * cy, cy2 * cz, cy * cz2, cz2 * cz};
 
-    for (int m = 0; m < 10; ++m)
-      atomicAdd(&heatFlux[oneDensity * m + node], q[m] * massWeight);
+    for (int m = 0; m < HeatFlux::ComponentCount; ++m)
+      atomicAdd(&heatFlux[layout.offset<Index>(m) + node], q[m] * massWeight);
   }
 }
 
@@ -252,8 +264,10 @@ cellAwareMomentKernel(const int* __restrict__ cell_start_offsets, int num_cells,
   const int iy = cy + 1;
   const int iz = cz + 1;
 
+  // Sorted grids are bounded by the scan capacity, even with guards.
+  static_assert(Moments::Layout{CellSort::MaxNodes}.fits32());
   // 8 surrounding node flat indices (shared by all particles in this cell)
-  const uint32_t oneDensity = grid.nxn * grid.nyn * grid.nzn;
+  const auto layout = momentLayout(grid);
   uint32_t posIndex[8];
   cellNodes(grid, ix, iy, iz, posIndex);
 
@@ -304,17 +318,68 @@ cellAwareMomentKernel(const int* __restrict__ cell_start_offsets, int num_cells,
     nodeWeights(grid.invVOL, qi, xpcl - xn_lo, xn_hi - xpcl, ypcl - yn_lo,
                 yn_hi - ypcl, zpcl - zn_lo, zn_hi - zpcl, wt);
 
-    commonType vm[10];
+    commonType vm[Moments::Count];
     velocityMoments(active ? 1.0 : 0.0, ui, vi, wi, vm);
 
     // Warp reduction + single atomicAdd per (moment, node) pair
-    for (int m = 0; m < 10; m++) {
+    for (int m = 0; m < Moments::Count; m++) {
       for (int c = 0; c < 8; c++) {
         commonType val = vm[m] * wt[c];
         val = warp_reduce_sum(val);
         if (lane == 0)
-          atomicAdd(&moments[oneDensity * m + posIndex[c]], val);
+          atomicAdd(&moments[layout.offset<uint32_t>(m) + posIndex[c]], val);
       }
     }
   }
+}
+
+void launchMomentSorted(ParticleSoADevice* particles, const grid3DCUDA& grid,
+                        cudaMomentType* moments, const CellSorter& sorter,
+                        uint32_t count, cudaStream_t stream) {
+  if (!count)
+    return;
+  const int cells = sorter.getNumCells();
+  const int blocks = getGridSize(cells * WARP_SIZE, DEFAULT_BLOCK_SIZE);
+  cellAwareMomentKernel<<<blocks, DEFAULT_BLOCK_SIZE, 0, stream>>>(
+      sorter.getCellStartOffsets(), cells, count, particles, grid, moments);
+}
+
+// Select the offset width once on the host. A single scalar plane always
+// fits in int, but the last component of an unsorted grid may need more.
+void launchMomentStayed(ParticleSoADevice* particles,
+                        departureArrayElementType* departures,
+                        const uint32_t* appended, const grid3DCUDA& grid,
+                        cudaMomentType* moments, uint32_t count,
+                        cudaStream_t stream) {
+  if (!count)
+    return;
+  const auto kernel = momentLayout(grid).fits32() ? momentKernelStayed<uint32_t>
+                                                  : momentKernelStayed<size_t>;
+  kernel<<<getGridSize(int(count), DEFAULT_BLOCK_SIZE), DEFAULT_BLOCK_SIZE, 0,
+           stream>>>(particles, departures, appended, grid, moments);
+}
+
+void launchMomentTail(ParticleSoADevice* particles, const grid3DCUDA& grid,
+                      cudaMomentType* moments, int prefix, uint32_t count,
+                      int blockSize, cudaStream_t stream) {
+  if (!count)
+    return;
+  const auto kernel = momentLayout(grid).fits32() ? momentKernelNew<uint32_t>
+                                                  : momentKernelNew<size_t>;
+  kernel<<<getGridSize(int(count), blockSize), blockSize, 0, stream>>>(
+      particles, grid, moments, prefix);
+}
+
+void launchHeatFlux(ParticleSoADevice* particles, const grid3DCUDA& grid,
+                    const cudaMomentType* bulk, cudaMomentType* heatFlux,
+                    cudaMomentType qom, cudaMomentType rhoFloor, uint32_t count,
+                    cudaStream_t stream) {
+  if (!count)
+    return;
+  constexpr int planes = std::max(HeatFlux::ComponentCount, Moments::BulkCount);
+  const auto kernel = momentLayout(grid).fits32(planes)
+                          ? heatFluxKernelUnsorted<uint32_t>
+                          : heatFluxKernelUnsorted<size_t>;
+  kernel<<<getGridSize(int(count), DEFAULT_BLOCK_SIZE), DEFAULT_BLOCK_SIZE, 0,
+           stream>>>(particles, grid, bulk, heatFlux, qom, rhoFloor);
 }

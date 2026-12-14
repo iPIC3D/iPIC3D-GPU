@@ -28,11 +28,10 @@
 
 #include "Alloc.h" // array3_int
 #include "ParticleLoading.h"
+#include "ParticleSoADevice.cuh"
 #include "aligned_vector.h" // vector_cudaParticleType_registered (pinned Larray)
 #include "cudaTypeDef.cuh"  // cudaParticleType, cudaCommonType
-#include "ipicdefs.h"       // DVECWIDTH
 #include "ipicfwd.h"        // Grid, Field, CollectiveIO, VirtualTopology3D
-#include "ipicmath.h"       // roundup_to_multiple
 
 // Forward declarations
 class moverParameter;
@@ -41,7 +40,7 @@ class moverParameter;
  * @brief Pinned-memory SoA host container for all particle data on a single
  *        MPI rank, for one species.
  *
- * Stores 8 SoA arrays in CUDA-registered (pinned) host memory.
+ * Stores seven value arrays and an optional ID array in pinned memory.
  * Contains all species parameters needed for particle generation,
  * GPU mover configuration, diagnostics, and IO.
  *
@@ -144,18 +143,16 @@ public:
   /** Resize all SoA vectors to hold exactly @p numParticles.
    *  Capacity is padded to DVECWIDTH alignment. */
   void prepareSoAForNOP(int numParticles) {
-    reserveSpace(numParticles);
-    for (auto* a : {&u, &v, &w, &q, &x, &y, &z})
+    for (auto* a : ParticleStorage::values(*this))
       a->resize(numParticles);
     id.resize(trackParticleID_ ? numParticles : 0);
   }
 
   void reserveSpace(int numParticles) {
-    const int padded = roundup_to_multiple(numParticles, DVECWIDTH);
-    for (auto* a : {&u, &v, &w, &q, &x, &y, &z})
-      a->reserve(padded);
+    for (auto* a : ParticleStorage::values(*this))
+      a->reserve(numParticles);
     if (trackParticleID_)
-      id.reserve(padded);
+      id.reserve(numParticles);
   }
 
   void clearParticles() { prepareSoAForNOP(0); }
@@ -188,7 +185,7 @@ public:
 
   /** Swap-remove particle at index. O(1). */
   void delete_particle(int particleIndex) {
-    for (auto* a : {&u, &v, &w, &q, &x, &y, &z})
+    for (auto* a : ParticleStorage::values(*this))
       a->delete_element(particleIndex);
     if (trackParticleID_)
       id.delete_element(particleIndex);

@@ -3,19 +3,14 @@
  * @brief GPU kernel packing E, B and B_ext into the cell-centered buffer read
  *        by the particle mover.
  *
- * Layout:
- *   out[cellIndex * 24 + nodeOffset * 6 + fieldOffset]
- * where cellIndex = (i * (nyn-1) + j) * nzn + k,
- *       nodeOffset ∈ {0,1,2,3}  for grid points (i,j,k), (i+1,j,k),
- *                                (i+1,j+1,k), (i,j+1,k),
- *       fieldOffset ∈ {0..5}   for Bx+Bx_ext, By+By_ext, Bz+Bz_ext,
- *                                Ex, Ey, Ez.
+ * PackedField defines the stride, component order and k-fastest indexing.
+ * Each record contains (i,j), (i+1,j), (i+1,j+1), (i,j+1) on one plane.
  */
 
 #ifndef GPU_FIELD_PACKING_CUH
 #define GPU_FIELD_PACKING_CUH
 
-#include "cudaTypeDef.cuh"
+#include "ParticleGridLayout.cuh"
 
 /** Threads per block of gpuPackFieldForPclsToCenter (its shared tile holds
  *  kPackFieldBlock cells). */

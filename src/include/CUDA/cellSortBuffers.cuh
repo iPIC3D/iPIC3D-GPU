@@ -1,7 +1,7 @@
 #ifndef CELL_SORT_BUFFERS_CUH
 #define CELL_SORT_BUFFERS_CUH
 
-#include "cudaTypeDef.cuh"
+#include "CellSortLayout.cuh"
 #include "gridCUDA.cuh"
 #include "particleArrayCUDA.cuh"
 #include <cstdint>
@@ -21,21 +21,6 @@
 //   enqueueSortAsync() -> launch GPU stages 1-3 asynchronously
 //   finishSort()       -> wait, then execute stage 4 and swap SoA pointers
 
-// ======= Shared scan configuration =======
-
-/**
- * @brief CUDA block size used by the Stage 2 prefix-sum kernels.
- */
-static constexpr int SORT_SCAN_BLOCK_SIZE = 256;
-
-/**
- * @brief Number of histogram entries scanned per block in the multi-block path.
- *
- * Each block processes two values per thread, so one tile contains
- * `2 * SORT_SCAN_BLOCK_SIZE` entries.
- */
-static constexpr int SORT_SCAN_ELEMENTS_PER_BLOCK =
-    2 * SORT_SCAN_BLOCK_SIZE; // 512
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
 
@@ -137,20 +122,13 @@ struct CellSorter {
   /**
    * @brief Allocate the per-species sort state shared by all later sort calls.
    */
-  __host__ void init(const grid3DCUDA& grid, uint32_t initial_capacity) {
-    // Phase 2 scans at most 8192 tile totals in one block of shared memory.
-    constexpr int maxCells = 8192 * SORT_SCAN_ELEMENTS_PER_BLOCK;
-    int cells = 1;
-    for (int extent : {grid.nxc, grid.nyc, grid.nzc}) {
-      if (extent < 0 || (extent && cells > maxCells / extent))
-        throw std::length_error("Cell sort requires nonnegative extents and at "
-                                "most " +
-                                std::to_string(maxCells) +
-                                " guarded cells per MPI rank");
-      cells *= extent;
-    }
+  __host__ void init(int cells, uint32_t initial_capacity) {
+    if (!CellSort::supports(cells))
+      throw std::length_error("Cell sort requires 1 to " +
+                              std::to_string(CellSort::MaxCells) +
+                              " guarded cells per MPI rank");
     num_cells = cells;
-    const int blocks = getGridSize(num_cells, SORT_SCAN_ELEMENTS_PER_BLOCK);
+    const int blocks = CellSort::tiles(cells);
     buffers.cell_counts = DeviceArray<int>(num_cells);
     buffers.cell_offsets = DeviceArray<int>(num_cells);
     buffers.cell_start_offsets = DeviceArray<int>(num_cells);
@@ -160,7 +138,7 @@ struct CellSorter {
     buffers.diagnostic_phase1_block_sums = DeviceArray<int>(blocks);
 #endif
     // Scratch must hold one full SoA field for the cycling swap.
-    scratch.reserveDiscard(initial_capacity * sizeof(cudaPclType_U));
+    scratch.reserveDiscard(CellSort::scratchBytes(initial_capacity));
     initialized = true;
   }
 

@@ -30,9 +30,8 @@
 #include "aligned_vector.h"
 #include "cudaTypeDef.cuh"
 #include "injectionKernel.cuh"
-#include "ipicdefs.h"
 #include "ipicfwd.h"
-#include "ipicmath.h"
+#include <algorithm>
 #include <random>
 
 /**
@@ -69,9 +68,9 @@ public:
    *  (avoids expensive pinned-memory realloc every cycle). */
   void prepareCommBufferForNOP(int numParticles) {
     if (numParticles > commPcls.capacity()) {
-      const int padded =
-          roundup_to_multiple(static_cast<int>(numParticles * 1.5), DVECWIDTH);
-      commPcls.reserve(padded);
+      const int spare =
+          std::clamp(commPcls.maxCapacity - numParticles, 0, numParticles / 2);
+      commPcls.reserve(numParticles + spare);
     }
     commPcls.setSize(numParticles);
   }
@@ -80,10 +79,7 @@ public:
   void clearCommBuffer() { commPcls.resize(0); }
 
   /** Reserve space in the comm buffer (grow-only). */
-  void reserveCommBuffer(int capacity) {
-    const int padded = roundup_to_multiple(capacity, DVECWIDTH);
-    commPcls.reserve(padded);
-  }
+  void reserveCommBuffer(int capacity) { commPcls.reserve(capacity); }
 
   // ===== AoS comm buffer pointers (for H↔D transfer) =====
 

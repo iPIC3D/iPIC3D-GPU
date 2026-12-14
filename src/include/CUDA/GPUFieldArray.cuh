@@ -30,6 +30,7 @@ public:
     Storage::operator=(Storage::zeroed(count));
   }
 
+  using Storage::bytes;
   using Storage::copyFromHost;
   using Storage::copyFromHostAsync;
   using Storage::copyToHost;

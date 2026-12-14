@@ -9,7 +9,8 @@
 // bins of the macrocell in global memory at the end of the block: written
 // with one slice per macrocell, added with several.
 
-#include "cudaTypeDef.cuh"
+#include "CellSortLayout.cuh"
+#include "ParticleGridLayout.cuh"
 #include "gridCUDA.cuh"
 #include "macrocellSpectra.cuh"
 
@@ -92,15 +93,15 @@ __global__ void macrocellSpectraKernel(
     const int s = cellStartOffsets[c];
 
     // Preload 8 corners x 3 B components from fieldForPcls.
-    // previousIndex layout matches GridFields in moverKernel.cu:
-    //   previousIndex = (cx*(nyn-1) + cy)*nzn + cz
-    //   field[previousIndex*24 + corner*6 + comp]
-    const int previousIndex = (cx * (nyn - 1) + cy) * nzn + cz;
+    const int record = PackedField::record(cx, cy, cz, nyn, nzn);
     if (threadIdx.x < macrocellSpectra::kCornerB) {
       const int corner = threadIdx.x / 3;
       const int comp = threadIdx.x % 3;
-      shB[corner * 3 + comp] = static_cast<cudaCommonType>(
-          fieldForPcls[previousIndex * 24 + corner * 6 + comp]);
+      // Each packed record uses a subset of the guarded node grid.
+      static_assert(CellSort::MaxNodes * PackedField::Stride <= INT_MAX);
+      const int offset =
+          PackedField::offset<int>(record, corner, PackedField::Bx + comp);
+      shB[threadIdx.x] = static_cast<cudaCommonType>(fieldForPcls[offset]);
     }
     __syncthreads();
 

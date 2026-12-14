@@ -37,10 +37,10 @@ using std::string;
 
 #include "BenchmarkMode.h"
 #include "ExosphereIonization.h"
-#include "HeatFluxComponents.h"
 #include "OutflowCurrent.h"
 #include "OutputTagConfig.h" // ParticleOutputArrays
 #include "ParticleCommInjection.h"
+#include "ParticleGridLayout.cuh"
 #include "ParticleSoAHost.h"
 #include "RestartParticleCellMetadata.h"
 #include "arrayCUDA.cuh"
@@ -281,6 +281,7 @@ private:
    * @param synchronize Wait for the packing kernel before returning.
    */
   void refreshFieldForPclsDeviceBuffer(bool synchronize);
+  void initCellSorter(int species);
   /**
    * @brief Sort a species by cell on its stream, creating its sorter on first
    * use. No kernel of the species may be in flight (the sorter may
@@ -296,9 +297,7 @@ private:
   void scheduleMerging();
   /** @brief Sort a species by cell and merge particles in its full cells. */
   void mergeParticles(int species, bool waitForHeatFlux);
-  /** @brief Copy one species' rho/J bulk moments device→device from the
-   * field solver's arrays. */
-  void copyHeatFluxBulkD2D(int species, cudaStream_t stream);
+  void clearMoments(int species);
   /** @brief Copy one species' heat-flux tensor from device to host storage. */
   void copyHeatFluxD2H(int species, cudaStream_t stream);
   /** @brief Complete heat-flux D2H, halo communication, and make data writable.
@@ -307,6 +306,7 @@ private:
   /** @brief Return true when this cycle requests the optional heat-flux
    * calculation. */
   bool needsHeatFluxCalculation(int cycle) const;
+#if IPIC3D_COMPILE_DISK_OUTPUT
   /** @brief Ensure restart particle cell metadata buffers match the local grid.
    */
   void ensureRestartParticleCellMetadataBuffers();
@@ -317,6 +317,7 @@ private:
   /** @brief Convert guarded sorter cell metadata to active-cell restart
    * metadata. */
   void submitCheckpoint(int cycle, double planetCharge);
+#endif
   /** @brief Wait on the host for the copies and sums of the last
    * outputCopyAsync (eventOutputCopy). */
   void awaitOutputCopy();
@@ -372,10 +373,12 @@ private:
   // the stationary probes and the moving ones; null without them
   std::array<std::unique_ptr<Probes>, 2> probes_;
 
+#if IPIC3D_COMPILE_DISK_OUTPUT
   RestartParticleCellMetadata restartParticleCellMetadata_;
   // per species, page-locked: copied from the device
   std::vector<PinnedVector<int>> restartGuardedCellOffsets_;
   std::vector<PinnedVector<int>> restartGuardedCellCounts_;
+#endif
 
   int cudaDeviceOnNode; // the device this rank should use
   cudaStream_t* streams;
@@ -419,6 +422,8 @@ private:
 
   // ======= Shared device buffers =======
   // [10][nxn][nyn][nzn] packed moment storage per species.
+  Moments::Layout momentLayout_{};
+  int packedRecords_ = 0;
   cudaTypeArray1<cudaMomentType>* momentsCUDAPtr; // for every species
   // [10][nxn][nyn][nzn] packed heat-flux storage per species.
   cudaTypeArray1<cudaMomentType>* heatFluxCUDAPtr; // for every species

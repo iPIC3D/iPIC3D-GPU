@@ -21,17 +21,24 @@
 
 #include "Collective.h"
 #include "BenchmarkMode.h"
+#include "CellSortLayout.cuh"
 #include "ConfigFile.h"
-#include "HeatFluxComponents.h"
+#include "EMfields3D.h"
 #include "MPIdata.h"
+#include "Parameters.h"
+#include "Particle.h"
 #include "ParticleArrayConfig.h"
+#include "ParticleGridLayout.cuh"
+#include "ParticleSoADevice.cuh"
 #include "RankSplit.h"
 #include "RestartReader.h"
+#include "aligned_vector.h"
 #include "asserts.h" // for assert_ge
 #include "dataAnalysisConfig.cuh"
 #include "debug.h"
 #include "ipicmath.h" // subluminal
 #include "limits.h"   // for INT_MAX
+#include "particleExchange.cuh"
 #include "string.h"
 #include <algorithm>
 #include <cmath>
@@ -154,8 +161,8 @@ const char* Collective::get_name_of_enum(int in) {
 // a - (1-a)(2d-3)/3, negative below a = (2d-3)/(2d): 1/2 in 3D, 1/4 in 2D,
 // never in 1D.
 double Collective::smoothFlipBound() const {
-  const int d = !(nxc == 1 && periodicAxis[0]) +
-                !(nyc == 1 && periodicAxis[1]) + !(nzc == 1 && periodicAxis[2]);
+  const auto flat = flatFieldAxes();
+  const int d = std::count(flat.begin(), flat.end(), false);
   return d > 1 ? (2.0 * d - 3.0) / (2.0 * d) : 0.0;
 }
 
@@ -528,12 +535,12 @@ void Collective::ReadInput(const ConfigFile& config) try {
   ZLEN = config.read<int>("ZLEN", 1);
   // the last rank along an axis has the cells that the others leave
   // (RankSplit), which must be at least one
-  auto requireSplit = [&](const char* cellKey, int cells, const char* rankKey,
-                          int ranks) {
+  auto requireSplit = [&](const char* cellKey, const char* rankKey,
+                          RankSplit split) {
+    const auto [cells, ranks] = split;
     requireInput(cells >= 1 && ranks >= 1,
                  "%s and %s must be positive, not %d and %d", cellKey, rankKey,
                  cells, ranks);
-    const RankSplit split{cells, ranks};
     requireInput(split.valid(),
                  "%s = %d over %s = %d ranks of %d cells each leaves the last "
                  "rank no cells; choose values that leave it at least one, "
@@ -541,9 +548,10 @@ void Collective::ReadInput(const ConfigFile& config) try {
                  cellKey, cells, rankKey, ranks, split.regularCells(), rankKey,
                  cellKey);
   };
-  requireSplit("nxc", nxc, "XLEN", XLEN);
-  requireSplit("nyc", nyc, "YLEN", YLEN);
-  requireSplit("nzc", nzc, "ZLEN", ZLEN);
+  const auto splits = rankSplits();
+  requireSplit("nxc", "XLEN", splits[0]);
+  requireSplit("nyc", "YLEN", splits[1]);
+  requireSplit("nzc", "ZLEN", splits[2]);
   requireInput(XLEN <= INT_MAX / YLEN / ZLEN,
                "XLEN * YLEN * ZLEN exceeds the maximum MPI rank count (%d)",
                INT_MAX);
@@ -658,8 +666,15 @@ void Collective::ReadInput(const ConfigFile& config) try {
   // The largest rank has the regular extent on each axis. Cell and
   // particle indices in the stencils, sorter and exchange are signed ints.
   const auto [nx, ny, nz] = largestRankCells();
-  requireInput(nx + 3LL <= INT_MAX / (ny + 3LL) / (nz + 3LL),
-               "local node count exceeds the supported index range");
+  const iPic3D::LocalGrid grid({nx, ny, nz});
+  const Moments::Layout layout{size_t(grid.nodes())};
+  requireInput(size_t(ns) <= SIZE_MAX / layout.bytes(),
+               "species moments exceed addressable memory");
+  if (writeHeatFlux())
+    requireInput(ns <= INT_MAX / HeatFlux::ComponentCount &&
+                     size_t(ns) <=
+                         SIZE_MAX / layout.bytes(HeatFlux::ComponentCount),
+                 "species heat flux exceeds the supported range");
   // A zero per-cell count is allowed for species that start empty.
   // Nonempty fresh species also need a charge sign (checked below).
   for (int is = 0; is < ns + nstestpart; is++) {
@@ -676,7 +691,7 @@ void Collective::ReadInput(const ConfigFile& config) try {
       continue;
     // Leave room for host vector alignment before converting to int.
     requireInput(
-        ppc <= (INT_MAX - std::max(8, int(DVECWIDTH))) / nx / ny / nz &&
+        ppc <= Larray<cudaParticleType>::maxCapacity / grid.interiorCells() &&
             ParticleArrayConfig::roundedCapacity(
                 maxInitialParticles(is) * ParticleArrayConfig::HEADROOM) <=
                 UINT32_MAX,
@@ -812,6 +827,8 @@ void Collective::ReadInput(const ConfigFile& config) try {
     if (nzc % ZLEN)
       warning_printf("ZLEN=%d does not divide nzc=%d\n", ZLEN, nzc);
   }
+} catch (const std::length_error& error) {
+  requireInput(false, "%s", error.what());
 } catch (const ConfigFile::InputError& error) {
   requireInput(false, "%s", error.what());
 }
@@ -852,7 +869,7 @@ void Collective::readOpenFaceControls(const ConfigFile& config) {
   openFaceSheath = readFaceMask(config, "OpenFaceSheath");
   zeroCurrentOutflowFaces = readFaceMask(config, "OpenFaceZeroCurrent");
   openFaceSheathSpecies = -1;
-  const int cells[] = {nxc, nyc, nzc}, ranks[] = {XLEN, YLEN, ZLEN};
+  const auto splits = rankSplits();
   const double length[] = {Lx, Ly, Lz};
   for (int f = 0; f < kFaces; ++f) {
     const bool sheath = getOpenFaceSheath(f);
@@ -867,10 +884,10 @@ void Collective::readOpenFaceControls(const ConfigFile& config) {
                  "OpenFaceZeroCurrent: %s must be an open particle outflow",
                  kFaceNames[f]);
     const int a = faceAxis(f);
-    if (ranks[a] == 1)
+    const auto split = splits[a];
+    if (split.ranks == 1)
       continue;
-    const RankSplit split{cells[a], ranks[a]};
-    const int own = split.cellsOf(faceHigh(f) ? ranks[a] - 1 : 0);
+    const int own = split.cellsOf(faceHigh(f) ? split.ranks - 1 : 0);
     if (outflow)
       requireInput(
           own > BCparticles::kOpenFaceLayers,
@@ -890,7 +907,7 @@ void Collective::readOpenFaceControls(const ConfigFile& config) {
                                                 : 0);
       }
     if (ownerLayers >= 0) {
-      const double beyond = (own - ownerLayers) * length[a] / cells[a];
+      const double beyond = (own - ownerLayers) * length[a] / split.cells;
       // A sheath hit exactly on the inner edge belongs to the band. An
       // ordinary outflow loss requires going strictly beyond the face.
       requireInput(ownerLayers ? beyond > pushReach() : beyond >= pushReach(),
@@ -912,11 +929,11 @@ void Collective::readOpenFaceControls(const ConfigFile& config) {
   for (int a = 0; a < 3; ++a) {
     const int layers =
         openInflowLayerCells(2 * a) + openInflowLayerCells(2 * a + 1);
-    requireInput(cells[a] > layers,
+    requireInput(splits[a].cells > layers,
                  "OpenFaceSheath needs cells between the layers of the "
                  "open-inflow faces along %c, which has %d cells, %d of them "
                  "in the layers",
-                 "xyz"[a], cells[a], layers);
+                 "xyz"[a], splits[a].cells, layers);
   }
   // The reference species: refilled (with qom != 0 and particles per cell,
   // checked above) and with a thermal spread, q < 0 first
@@ -1306,6 +1323,26 @@ Collective::Collective(int argc, char** argv) {
   if (RESTART1 && MPIdata::get_rank() == 0)
     std::cout << "Restarting..." << endl;
   ReadInput(inputfile);
+
+  // Only a simulation (including --check) runs the output and analysis
+  // schedules. Standalone kernel profiles select their own particle order.
+  const iPic3D::LocalGrid grid(largestRankCells());
+  if (!CellSort::supports(grid.cells())) {
+    bool conditional = false;
+    for (int s = 0; s < ns; ++s) {
+      const auto demand = sortDemand(s);
+      requireInput(
+          demand != SortDemand::Eager && demand != SortDemand::Scheduled,
+          "cell sort for species %d needs %d guarded cells on the "
+          "largest rank (%dx%dx%d), limit %d",
+          s, grid.cells(), grid.nxc, grid.nyc, grid.nzc, CellSort::MaxCells);
+      conditional |= demand == SortDemand::Conditional;
+    }
+    if (conditional && MPIdata::get_rank() == 0)
+      warning_printf("A population-dependent sort may exceed the limit of %d "
+                     "guarded cells per rank (largest rank %d)\n",
+                     CellSort::MaxCells, grid.cells());
+  }
 }
 
 Collective::Collective(const ConfigFile& config, const std::string& input_name,
@@ -1315,10 +1352,69 @@ Collective::Collective(const ConfigFile& config, const std::string& input_name,
   ReadInput(config);
 }
 
-std::array<int, 3> Collective::largestRankCells() const {
-  return {RankSplit{nxc, XLEN}.regularCells(),
-          RankSplit{nyc, YLEN}.regularCells(),
-          RankSplit{nzc, ZLEN}.regularCells()};
+// First multiple in the half-open run interval. Never add to the cycle
+// number, which can be close to INT_MAX on restart.
+bool Collective::dueInRun(int interval) const {
+  if (interval <= 0 || !ncycles)
+    return false;
+  const int remainder = firstCycle() % interval;
+  return remainder == 0 || interval - remainder < ncycles;
+}
+
+bool Collective::calculateHeatFlux() const {
+  return BenchmarkConfig::DIAGNOSTIC_CALCULATIONS_ENABLED &&
+         Parameters::get_doWriteOutput() && fieldOutputRequested() &&
+         outputConfig_.needsAnyHeatFlux();
+}
+
+bool Collective::writeHeatFlux() const {
+  return BenchmarkConfig::DISK_OUTPUT_ENABLED && calculateHeatFlux();
+}
+
+bool Collective::finalCheckpointRequested() const {
+  return CallFinalize && Parameters::get_doWriteOutput();
+}
+
+bool Collective::checkpointInRun() const {
+  return BenchmarkConfig::DISK_OUTPUT_ENABLED && defaultFileBackend() &&
+         restartOutputRequested() &&
+         (finalCheckpointRequested() || dueInRun(RestartOutputCycle));
+}
+
+Collective::SortDemand Collective::sortDemand(int s) const {
+  if (SortingCycle > 0)
+    return SortDemand::Eager;
+  if (BenchmarkConfig::DIAGNOSTIC_CALCULATIONS_ENABLED &&
+      dueInRun(dataAnalysis_.cycle) && dataAnalysis_.sortsSpecies(s))
+    return SortDemand::Scheduled;
+
+  const bool capped =
+      BenchmarkConfig::DISK_OUTPUT_ENABLED && defaultFileBackend() &&
+      Parameters::get_doWriteOutput() && dueInRun(ParticlesOutputCycle) &&
+      particleOutputMaxPerCell(s) > 0 && particleOutputArrays(s).any() &&
+      std::binary_search(ParticlesOutputSpecies.begin(),
+                         ParticlesOutputSpecies.end(), s);
+  if (checkpointInRun() || capped) {
+    // Fresh runs output at cycle zero. Empty species may fill later, and
+    // restart populations are not known until the particle data are read.
+    if (!restart_ && getNpcel(s) > 0)
+      return SortDemand::Scheduled;
+    return SortDemand::Conditional;
+  }
+  // The first decision follows a completed cycle, for the next mover.
+  if (ParticleMerging && ncycles > 1 && s < numSolarWindSpecies && getNpcel(s))
+    return SortDemand::Conditional;
+  return SortDemand::None;
+}
+
+std::array<int, 3> Collective::rankCells(std::array<int, 3> coords) const {
+  const auto [x, y, z] = rankSplits();
+  return {x.cellsOf(coords[0]), y.cellsOf(coords[1]), z.cellsOf(coords[2])};
+}
+
+std::array<bool, 3> Collective::flatFieldAxes() const {
+  return {nxc == 1 && periodicAxis[0], nyc == 1 && periodicAxis[1],
+          nzc == 1 && periodicAxis[2]};
 }
 
 // On a fresh load the next sequence after a global maximum-ID scan is
@@ -1846,91 +1942,79 @@ void Collective::Print() {
   cout << "Estimated Memory Per Rank" << endl;
   cout << "---------------------" << endl;
 
-  const auto [nxc_r, nyc_r, nzc_r] = largestRankCells();
-  const int nxc_loc = nxc_r + 2, nyc_loc = nyc_r + 2, nzc_loc = nzc_r + 2;
-  const int nxn_loc = nxc_loc + 1;
-  const int nyn_loc = nyc_loc + 1;
-  const int nzn_loc = nzc_loc + 1;
-  const long long gridN = (long long)nxn_loc * nyn_loc * nzn_loc;
-  const long long gridC = (long long)nxc_loc * nyc_loc * nzc_loc;
-  const long long fieldSize =
-      (long long)nzn_loc * (nyn_loc - 1) * (nxn_loc - 1);
-  const double MB = 1024.0 * 1024.0;
+  const iPic3D::LocalGrid grid(largestRankCells());
+  const Moments::Layout moments{size_t(grid.nodes())};
+  const auto fields =
+      EMfields3D::storage(grid, flatFieldAxes().data(), ns, solver_);
+  constexpr double MB = 1024.0 * 1024.0;
 
-  cout << "Local grid (with ghosts): " << nxc_loc << "x" << nyc_loc << "x"
-       << nzc_loc << " cells, " << nxn_loc << "x" << nyn_loc << "x" << nzn_loc
-       << " nodes" << endl;
+  cout << "Local grid (with ghosts): " << grid.nxc << "x" << grid.nyc << "x"
+       << grid.nzc << " cells, " << grid.nxn << "x" << grid.nyn << "x"
+       << grid.nzn << " nodes" << endl;
 
-  // Interior cell counts (no ghost layers) — used for particle estimates
-  const double intC = (double)nxc_r * nyc_r * nzc_r;
-
-  // Particle SoA arrays (host and device): x, y, z, u, v, w, q, and the ID of
-  // the species with TrackParticleID, 8 bytes each
-  auto soaArrays = [&](int species) {
-    return 7.0 + (getTrackParticleID(species) ? 1.0 : 0.0);
-  };
-
-  // Heat flux is computed only when field output writes it (as in
-  // c_Solver::initCUDA)
-  const bool heatFlux = heatFluxRequested();
-
-  // --- HOST ---
-  // EMfields3D (its constructor): 16 node arrays (E, B, rhon, J, the 3
-  // initialization temporaries, B_ext) and 4 cell arrays (PHI, Bc);
-  // plus the 10 node moments per species.
-  double hostEMf = ((16.0 + 10.0 * ns) * gridN + 4.0 * gridC) * 8;
-  // The HeatFlux::ComponentCount node heat-flux arrays of each species are
-  // allocated only when the output writes the heat flux
   const double hostHeatFlux =
-      heatFlux ? ns * HeatFlux::ComponentCount * gridN * 8.0 : 0.0;
-  // Restart cell metadata when checkpoints are written: offsets and counts
-  // (int) of the guarded and of the active cells, per species
+      writeHeatFlux() ? double(ns) * moments.bytes(HeatFlux::ComponentCount)
+                      : 0.;
+  // Offsets and counts of guarded and active cells, per species.
   const double hostRestart =
-      restartOutputRequested() ? ns * 2.0 * (gridC + intC) * 4 : 0.0;
+      checkpointInRun()
+          ? ns * 2.0 * (double(grid.cells()) + grid.interiorCells()) *
+                sizeof(int)
+          : 0.;
+  double lazySort = 0;
   double hostPcl = 0, hostComm = 0;
   double devPcl = 0, devBuf = 0, devSort = 0, devPlanet = 0;
 
   for (int i = 0; i < ns; i++) {
-    const long long nop_i = maxInitialParticles(i);
-    hostPcl += nop_i * soaArrays(i) * 8;
-    hostComm += ParticleArrayConfig::AUX_BUFFER_FRACTION * nop_i * 64.0;
-    const double cap_i = ParticleArrayConfig::roundedCapacity(
-        nop_i * ParticleArrayConfig::HEADROOM);
-    const double aux = ParticleArrayConfig::roundedCapacity(
-        nop_i * ParticleArrayConfig::AUX_BUFFER_FRACTION);
+    const int nop_i = maxInitialParticles(i);
+    const bool tracked = getTrackParticleID(i);
+    hostPcl += ParticleStorage::bytes(
+        Larray<cudaParticleType>::roundedCapacity(nop_i), tracked);
+    const double exchange = ParticleArrayConfig::AUX_BUFFER_FRACTION * nop_i;
+    hostComm +=
+        Larray<SpeciesParticle>::roundedCapacity(static_cast<int>(exchange)) *
+        sizeof(SpeciesParticle);
+    const auto cap_i =
+        ParticleArrayConfig::capacity(nop_i * ParticleArrayConfig::HEADROOM);
+    const auto aux = ParticleArrayConfig::capacity(exchange);
 
-    devPcl += cap_i * soaArrays(i) * 8;
+    devPcl += ParticleStorage::bytes(cap_i, tracked);
     // Departure flags, shared exchange records, and filler indices.
-    devBuf += cap_i * 8.0 + aux * (64.0 + 4.0);
+    devBuf += cap_i * sizeof(departureArrayElementType) +
+              aux * (sizeof(SpeciesParticle) + sizeof(int));
 
-    if (SortingCycle > 0 || ParticleMerging) // merging sorts by cell
-      devSort += 3.0 * gridC * 4 +
-                 cap_i * (4.0 + 8.0); // histograms + indices + scratch
+    const auto sort = sortDemand(i);
+    if (sort != SortDemand::None) {
+      auto& bytes = sort == SortDemand::Eager ? devSort : lazySort;
+      bytes += CellSort::bytes(grid.cells(), cap_i);
+    }
 
     if (hasPlanet())
-      devPlanet += ParticleArrayConfig::roundedCapacity(
+      devPlanet += ParticleArrayConfig::capacity(
                        nop_i * ParticleArrayConfig::PLANET_BUFFER_FRACTION) *
-                   64.0;
+                   sizeof(SpeciesParticle);
   }
   // Fresh device loads allocate physical host mirrors only when output
   // requests them. A checkpoint or full output may need them on cycle 0.
   const bool deferred = loadPhysicalParticlesOnDevice();
-  double hostTest = 0, deviceTest = 0;
+  size_t hostTest = 0, deviceTest = 0;
   for (int i = ns; i < ns + nstestpart; ++i) {
     const int count = maxInitialParticles(i);
-    hostTest += count * soaArrays(i) * 8;
+    const bool tracked = getTrackParticleID(i);
+    hostTest += ParticleStorage::bytes(
+        Larray<cudaParticleType>::roundedCapacity(count), tracked);
     if (deviceLoading_) {
       const auto batch = ParticleArrayConfig::testBatchCount(count);
-      deviceTest =
-          std::max(deviceTest, ParticleArrayConfig::roundedCapacity(batch) *
-                                   soaArrays(i) * 8);
+      deviceTest = std::max(deviceTest,
+                            ParticleStorage::bytes(
+                                ParticleArrayConfig::capacity(batch), tracked));
     }
   }
   const double resident = (deferred ? 0. : hostPcl) + hostTest;
   const double hostTotal =
-      (hostEMf + hostHeatFlux + hostRestart + resident + hostComm) / MB;
+      (fields.host + hostHeatFlux + hostRestart + resident + hostComm) / MB;
 
-  cout << "HOST:   EMfields = " << hostEMf / MB << " MB"
+  cout << "HOST:   EMfields = " << fields.host / MB << " MB"
        << ", particles = " << resident / MB << " MB"
        << ", comm = " << hostComm / MB << " MB";
   if (hostHeatFlux > 0)
@@ -1950,62 +2034,30 @@ void Collective::Print() {
   // --- DEVICE ---
   // Approximate initial populations from particles per interior cell.
 
-  double devFieldBuf = fieldSize * 24.0 * 8;
-  double devMoments = ns * gridN * 10.0 * 8;
-  // GPU field solver (EMfields3D::gpuSolverAllocate): 35 node arrays (and PSI
-  // with the div(B) cleaning), plus the smoothed E(n+theta) the mover samples
-  // when E is smoothed, the 10 node moments of each species, 16 cell arrays,
-  // the Krylov vectors (Maxwell x and b, x and b of each cleaning that is
-  // on), the shared Krylov basis V and w, the lazily allocated
-  // FGMRES basis Z and Chebyshev-solver / block-Jacobi vectors, the two
-  // Chebyshev iterates of the cleaning preconditioner, and the halo send and
-  // receive buffers (an estimate from the rank faces, before plan creation).
-  const bool smoothE = solver_.smoothing.enabled();
-  const double intN = (double)(nxn_loc - 2) * (nyn_loc - 2) * (nzn_loc - 2);
-  const double nMaxwell = 3.0 * intN;
-  const bool divE = solver_.divE.enabled, divB = solver_.divB.enabled;
-  // the div(B) rows: the interior nodes, one row plane along a flat axis
-  // (EMfields3D::divBExtent)
-  const double intB =
-      (double)(nxc == 1 && periodicAxis[0] ? nxc_r : nxn_loc - 2) *
-      (nyc == 1 && periodicAxis[1] ? nyc_r : nyn_loc - 2) *
-      (nzc == 1 && periodicAxis[2] ? nzc_r : nzn_loc - 2);
-  const auto krylov = solver_.workspace(nMaxwell, intC, intB, ns);
-  double devSolver =
-      (35.0 + (divB ? 1.0 : 0.0) + (smoothE ? 3.0 : 0.0) + 10.0 * ns) * gridN +
-      16.0 * gridC + 2.0 * nMaxwell + (divE ? 2.0 * intC : 0.0) +
-      (divB ? 2.0 * intB : 0.0) + krylov.v + krylov.w + krylov.z +
-      krylov.reductionSlots;
-  if (solver_.method == MaxwellSolver::Chebyshev)
-    devSolver += 4.0 * nMaxwell;
-  if (solver_.cleaningEnabled())
-    devSolver += 2.0 * std::max(divE ? intC : 0.0, divB ? intB : 0.0);
-  if (solver_.method == MaxwellSolver::FGMRESBlockJacobi) {
-    devSolver += 9.0 * gridN;
-    if (solver_.blockJacobiSweeps > 1)
-      devSolver += 2.0 * nMaxwell;
-  }
-  // One send and two receive regions. Self copies use no message buffer.
-  devSolver += 3.0 * iPic3D::kHaloMaxBatch * 2.0 *
-               ((XLEN > 1 ? (double)nyn_loc * nzn_loc : 0.0) +
-                (YLEN > 1 ? (double)nxn_loc * nzn_loc : 0.0) +
-                (ZLEN > 1 ? (double)nxn_loc * nyn_loc : 0.0));
-  devSolver *= 8;
-
-  // Heat flux (c_Solver::initCUDA): the components and the 4 bulk moments of
-  // each species, when computed
+  const double devFieldBuf =
+      PackedField::bytes(PackedField::records(grid.nxn, grid.nyn, grid.nzn));
+  const double devMoments = double(ns) * moments.bytes();
   const double devHeatFlux =
-      heatFlux ? ns * (HeatFlux::ComponentCount + 4.0) * gridN * 8 : 0.0;
-
-  double devTotal = (devFieldBuf + devMoments + devPcl + devBuf + devSort +
-                     devPlanet + devSolver + devHeatFlux) /
-                    MB;
+      calculateHeatFlux()
+          ? double(ns) *
+                moments.bytes(HeatFlux::ComponentCount + Moments::BulkCount)
+          : 0.;
+  // Approximate remote faces until the halo and boundary plans are built.
+  const double halo = 3.0 * iPic3D::kHaloMaxBatch * 2 * sizeof(cudaSolverType) *
+                      ((XLEN > 1 ? double(grid.nyn) * grid.nzn : 0.) +
+                       (YLEN > 1 ? double(grid.nxn) * grid.nzn : 0.) +
+                       (ZLEN > 1 ? double(grid.nxn) * grid.nyn : 0.));
+  const double devTotal =
+      (devFieldBuf + devMoments + devPcl + devBuf + devSort + devPlanet +
+       fields.device + halo + devHeatFlux) /
+      MB;
 
   cout << "DEVICE: particles = " << devPcl / MB << " MB"
        << ", buffers = " << devBuf / MB << " MB"
        << ", moments = " << devMoments / MB << " MB"
        << ", field = " << devFieldBuf / MB << " MB"
-       << ", field solver = " << devSolver / MB << " MB";
+       << ", field solver = " << fields.device / MB << " MB"
+       << ", halo (approx.) = " << halo / MB << " MB";
   if (devSort > 0)
     cout << ", sort = " << devSort / MB << " MB";
   if (devPlanet > 0)
@@ -2015,6 +2067,11 @@ void Collective::Print() {
   cout << endl;
   cout << "        TOTAL = " << devTotal << " MB (" << devTotal / 1024 << " GB)"
        << "  (+ 500 MB CUDA context)" << endl;
+
+  if (fields.lazy || lazySort)
+    cout << "        Additional device storage on demand at initial capacity: "
+         << "field solver = " << fields.lazy / MB
+         << " MB, sort = " << lazySort / MB << " MB" << endl;
 
   cout << "COMBINED = " << (hostTotal + devTotal) << " MB ("
        << (hostTotal + devTotal) / 1024 << " GB)" << endl;

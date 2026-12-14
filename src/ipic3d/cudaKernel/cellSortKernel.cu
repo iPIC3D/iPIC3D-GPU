@@ -303,7 +303,7 @@ __host__ inline void launch_cell_sort_prefix_sum(int* cell_offsets,
   }
 
   // ======= Phase 1: Scan each tile and record tile totals =======
-  const int nblocks = getGridSize(num_cells, SORT_SCAN_ELEMENTS_PER_BLOCK);
+  const int nblocks = CellSort::tiles(num_cells);
   size_t phase1_shmem = SORT_SCAN_ELEMENTS_PER_BLOCK * sizeof(int);
 
   cell_sort_prefix_sum_phase1_kernel<<<nblocks, SORT_SCAN_BLOCK_SIZE,
@@ -657,7 +657,7 @@ __host__ void CellSorter::prepareBuffers(particleArrayCUDA* hostPtr) {
   // sorting.
   const uint32_t cap = hostPtr->getCapacity();
   buffers.sorted_indices.reserveDiscard(cap);
-  scratch.reserveDiscard(cap * sizeof(cudaPclType_U));
+  scratch.reserveDiscard(CellSort::scratchBytes(cap));
 }
 
 // ======= CellSorter staging =======
@@ -810,13 +810,8 @@ __host__ void CellSorter::finishSort(cudaStream_t s) {
         reinterpret_cast<std::byte*>(field_ptr), soa->capacity * sizeof(FT)));
   };
 
-  scatter_and_swap(soa->u);
-  scatter_and_swap(soa->v);
-  scatter_and_swap(soa->w);
-  scatter_and_swap(soa->q);
-  scatter_and_swap(soa->x);
-  scatter_and_swap(soa->y);
-  scatter_and_swap(soa->z);
+  for (auto** field : ParticleStorage::values(*soa))
+    scatter_and_swap(*field);
   if (soa->trackParticleID)
     scatter_and_swap(soa->id);
 

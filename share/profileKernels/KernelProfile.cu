@@ -22,6 +22,8 @@
 #include "ConfigFile.h"
 #include "MPIdata.h"
 #include "Parameters.h"
+#include "ParticleArrayConfig.h"
+#include "ParticleGridLayout.cuh"
 
 namespace profileKernels {
 
@@ -29,30 +31,22 @@ namespace {
 
 /** Device memory that every allocation check leaves free, in bytes. */
 constexpr std::size_t kMemoryMarginBytes = std::size_t(512) << 20;
-/** Capacity of the particle arrays, times the particle count: the profiled
- *  kernels append no particle. */
-constexpr float kParticleCapacityFactor = 1.0f;
 /** Seed of the random particle order (Order::Shuffled). */
 constexpr std::uint64_t kShuffleSeed = 0x5eed5eedULL;
 /** Largest relative error of the deposited charge (checkDepositedCharge):
  *  the atomic additions only reorder the sum. */
 constexpr double kChargeTolerance = 1.0e-10;
-/** Moment arrays of a species (charge density, current, pressure), as the
- *  solver's momentsCUDAPtr. */
-constexpr int kMomentCount = 10;
-/** Device bytes per particle of the particle arrays (no particle IDs). */
-constexpr std::size_t kParticleBytes =
-    sizeof(cudaPclType_U) + sizeof(cudaPclType_V) + sizeof(cudaPclType_W) +
-    sizeof(cudaPclType_Q) + sizeof(cudaPclType_X) + sizeof(cudaPclType_Y) +
-    sizeof(cudaPclType_Z);
-/** Device bytes per particle of the cell sort: the permutation and the
- *  scratch field of its scatter (CellSorter::init). */
-constexpr std::size_t kSortBytes = sizeof(unsigned int) + sizeof(double);
 /** The input-file keys of the cells and of the length of each axis. */
 constexpr const char* kAxisKeys[3][2] = {
     {"nxc", "Lx"}, {"nyc", "Ly"}, {"nzc", "Lz"}};
-/** Host bytes per particle of the shuffle: the permutation and one field. */
-constexpr std::size_t kShuffleBytes = sizeof(std::uint32_t) + sizeof(double);
+// Only one field temporary is live alongside the permutation.
+using ShuffleIndex = std::uint32_t;
+constexpr std::size_t shuffleBytes(std::size_t n, bool tracked) {
+  const size_t field =
+      tracked ? std::max(sizeof(cudaParticleType), sizeof(cudaPclType_ID))
+              : sizeof(cudaParticleType);
+  return n * (sizeof(ShuffleIndex) + field);
+}
 /** Bytes per mebibyte, for the output. */
 constexpr double kMiB = 1024.0 * 1024.0;
 /** Nanoseconds per millisecond. */
@@ -176,26 +170,24 @@ std::string everySpecies(int speciesCount, int value) {
 /** Put the particles of every field in one random order. */
 void shuffleParticles(ParticleSoAHost& particles) {
   const std::size_t n = particles.getNOP();
-  std::vector<std::uint32_t> order(n);
+  std::vector<ShuffleIndex> order(n);
   std::iota(order.begin(), order.end(), 0u);
   std::shuffle(order.begin(), order.end(), std::mt19937_64(kShuffleSeed));
-  const auto permute = [&](auto* field) {
-    if (field == nullptr)
-      return;
-    std::vector<std::remove_pointer_t<decltype(field)>> moved(n);
+  // Reuse one temporary for all fields of the same type.
+  const auto permute = [&](auto fields) {
+    using T = std::remove_pointer_t<decltype(fields.front()->getList())>;
+    std::vector<T> moved(n);
+    for (auto* values : fields) {
+      auto* field = values->getList();
 #pragma omp parallel for
-    for (std::size_t i = 0; i < n; ++i)
-      moved[i] = field[order[i]];
-    std::copy(moved.begin(), moved.end(), field);
+      for (std::size_t i = 0; i < n; ++i)
+        moved[i] = field[order[i]];
+      std::copy(moved.begin(), moved.end(), field);
+    }
   };
-  permute(particles.getUallMut());
-  permute(particles.getVallMut());
-  permute(particles.getWallMut());
-  permute(particles.getQallMut());
-  permute(particles.getXallMut());
-  permute(particles.getYallMut());
-  permute(particles.getZallMut());
-  permute(particles.getIDallMut());
+  permute(ParticleStorage::values(particles));
+  if (particles.tracksParticleID())
+    permute(std::array{&particles.id});
 }
 
 /** The sum of the values, compensated (Neumaier): millions of equal charges
@@ -244,15 +236,17 @@ std::string jsonString(const std::string& text) {
 
 KernelProfile::KernelProfile(int argc, char** argv, const char* kernel,
                              Order order, const char* extraOption,
-                             std::size_t extraBytesPerParticle)
+                             MoverBoundaries* mover)
     : kernel_(kernel), order_(order) {
-  buildHost(argc, argv, extraOption, extraBytesPerParticle);
-  buildDevice();
+  buildGrid(argc, argv, extraOption);
+  if (mover)
+    *mover = MoverBoundaries::build(*col_, *grid_);
+  buildParticles(mover && mover->outflowFaces ? ParticleArrayConfig::HEADROOM
+                                              : 1.0);
   printSetup();
 }
 
-void KernelProfile::buildHost(int argc, char** argv, const char* extraOption,
-                              std::size_t extraBytesPerParticle) {
+void KernelProfile::buildGrid(int argc, char** argv, const char* extraOption) {
   MPIdata::init(&argc, &argv);
   if (MPIdata::get_nprocs() != 1)
     fail("a kernel profile runs on one process");
@@ -305,20 +299,35 @@ void KernelProfile::buildHost(int argc, char** argv, const char* extraOption,
   }
   npcel_ = {col_->getNpcelx(s), col_->getNpcely(s), col_->getNpcelz(s)};
 
-  // the memory of the whole profile, before the particles are made
-  const std::uint64_t n = col_->maxInitialParticles(s);
-  const std::size_t sortBytes = order_ == Order::CellSorted ? kSortBytes : 0;
-  requireDeviceMemory(n * (kParticleBytes + sortBytes + extraBytesPerParticle),
-                      "the particles of this profile");
-  const std::size_t shuffleBytes =
-      order_ == Order::Shuffled ? kShuffleBytes : 0;
-  requireHostMemory(n * (kParticleBytes + shuffleBytes),
-                    "the host particle arrays");
-
   vct_ = std::make_unique<VCtopology3D>(*col_);
   vct_->setup_vctopology(MPIdata::get_PicGlobalComm());
   grid_ = std::make_unique<Grid3DCU>(col_.get(), vct_.get());
   cells_ = {grid_->getNXC() - 2, grid_->getNYC() - 2, grid_->getNZC() - 2};
+}
+
+void KernelProfile::buildParticles(double headroom) {
+  const int s = options_.species;
+  const int count = col_->maxInitialParticles(s);
+  if (!count)
+    fail("the selected species has no particles to profile");
+  const auto capacity = ParticleArrayConfig::capacity(count * headroom);
+  const bool tracked = col_->getTrackParticleID(s);
+  const int cells = grid_->sizes().cells();
+  std::size_t device =
+      ParticleStorage::bytes(capacity, tracked) + sizeof(ParticleSoADevice);
+  if (order_ == Order::CellSorted) {
+    if (!CellSort::supports(cells))
+      fail("grid exceeds the cell sort limit of " +
+           std::to_string(CellSort::MaxCells) + " guarded cells");
+    device += CellSort::bytes(cells, capacity);
+  }
+  requireDeviceMemory(device, "the particles of this profile");
+  std::size_t host = ParticleStorage::bytes(
+      Larray<cudaParticleType>::roundedCapacity(count), tracked);
+  if (order_ == Order::Shuffled)
+    host += shuffleBytes(count, tracked);
+  requireHostMemory(host, "the host particle arrays");
+
   fields_ = std::make_unique<EMfields3D>(col_.get(), grid_.get(), vct_.get());
   fields_->init();
   particlesHost_ =
@@ -327,9 +336,7 @@ void KernelProfile::buildHost(int argc, char** argv, const char* extraOption,
   const auto plan =
       particlesHost_->planInitialLoad(iPic3D::loading::Profile::Uniform);
   particlesHost_->loadOnHost(plan, *fields_);
-}
 
-void KernelProfile::buildDevice() {
   cudaErrChk(cudaStreamCreate(&stream_));
   cudaErrChk(cudaEventCreate(&start_));
   cudaErrChk(cudaEventCreate(&stop_));
@@ -338,13 +345,13 @@ void KernelProfile::buildDevice() {
   if (order_ == Order::Shuffled)
     shuffleParticles(*particlesHost_);
   const std::size_t n = particlesHost_->getNOP();
-  pclsArrayHost_ = newHostPinnedObject<particleArrayCUDA>(
-      particlesHost_.get(), kParticleCapacityFactor, stream_);
+  pclsArrayHost_ = newHostPinnedObject<particleArrayCUDA>(particlesHost_.get(),
+                                                          headroom, stream_);
   pclsArrayDevice_ = pclsArrayHost_->copyToDevice(stream_);
   gridCUDA_ = grid3DCUDA(grid_.get());
 
   if (order_ == Order::CellSorted) {
-    cellSorter_.init(gridCUDA_, pclsArrayHost_->getCapacity());
+    cellSorter_.init(cells, pclsArrayHost_->getCapacity());
     cellSorter_.sort(pclsArrayHost_, gridCUDA_, n, stream_);
     // the sort swapped the SoA pointers on the host (sortSpeciesByCell)
     pclsArrayHost_->copyToDeviceAsync(pclsArrayDevice_, stream_);
@@ -388,16 +395,13 @@ void KernelProfile::printSetup() const {
                                           : "in random order");
 }
 
-std::size_t KernelProfile::nodeCount() const {
-  return std::size_t(grid_->getNXN()) * grid_->getNYN() * grid_->getNZN();
-}
+std::size_t KernelProfile::nodeCount() const { return grid_->sizes().nodes(); }
 
 // ======= Buffers of the solver's particle step =======
 
 cudaMomentType* KernelProfile::moments() {
   if (moments_ == nullptr) {
-    const std::size_t bytes =
-        nodeCount() * kMomentCount * sizeof(cudaMomentType);
+    const std::size_t bytes = Moments::Layout{nodeCount()}.bytes();
     requireDeviceMemory(bytes, "the moments");
     cudaErrChk(cudaMalloc(&moments_, bytes));
   }
@@ -405,9 +409,8 @@ cudaMomentType* KernelProfile::moments() {
 }
 
 void KernelProfile::clearMoments() {
-  cudaErrChk(cudaMemsetAsync(
-      moments(), 0, nodeCount() * kMomentCount * sizeof(cudaMomentType),
-      stream_));
+  cudaErrChk(cudaMemsetAsync(moments(), 0, Moments::Layout{nodeCount()}.bytes(),
+                             stream_));
 }
 
 bool KernelProfile::checkDepositedCharge(std::uint32_t first,

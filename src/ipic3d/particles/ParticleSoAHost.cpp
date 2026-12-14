@@ -544,6 +544,8 @@ void ParticleSoAHost::sort_particles_parallel(int* cellCount, int* cellOffset) {
 void ParticleSoAHost::appendFromAoS(const SpeciesParticle* buffer, int count) {
   if (count <= 0)
     return;
+  if (count > u.maxCapacity - getNOP())
+    eprintf("Host particle count exceeds the supported capacity");
   reserveSpace(getNOP() + count);
   for (int i = 0; i < count; ++i) {
     const auto& p = buffer[i];

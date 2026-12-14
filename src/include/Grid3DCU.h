@@ -29,6 +29,7 @@
 #ifndef GRID_3D_CU_H
 #define GRID_3D_CU_H
 
+#include "LocalGrid.h"
 #include "arraysfwd.h"
 #include "ipicfwd.h"
 #include "math.h" // for floor
@@ -42,8 +43,7 @@
  * @version 3.0
  *
  */
-class Grid3DCU // :public Grid
-{
+class Grid3DCU : private iPic3D::LocalGrid {
 public:
   /** constructor */
   Grid3DCU(CollectiveIO* col, VirtualTopology3D* vct);
@@ -203,21 +203,6 @@ private:
   //
 private:
   const VirtualTopology3D& _vct;
-  /** number of cells - X direction, including + 2 (guard cells) */
-  int nxc;
-  /** number of nodes - X direction, including + 2 extra nodes for guard cells
-   */
-  int nxn;
-  /** number of cell - Y direction, including + 2 (guard cells) */
-  int nyc;
-  /** number of nodes - Y direction, including + 2 extra nodes for guard cells
-   */
-  int nyn;
-  /** number of cell - Z direction, including + 2 (guard cells) */
-  int nzc;
-  /** number of nodes - Z direction, including + 2 extra nodes for guard cells
-   */
-  int nzn;
   /** dx = space step - X direction */
   double dx;
   /** dy = space step - Y direction */
@@ -234,13 +219,6 @@ private:
   double VOL;
   /** invol = inverse of volume*/
   double invVOL;
-  // number of cells excluding guard cells
-  // (i.e. restricted to proper subdomain)
-  int nxc_r;
-  int nyc_r;
-  int nzc_r;
-  // number of subdomain cells in a regular (untruncated) subdomain grid
-  int num_cells_rr;
   /** node coordinate */
   pfloat* pfloat_node_xcoord;
   pfloat* pfloat_node_ycoord;
@@ -259,16 +237,16 @@ private:
 
 public: // accessors (inline)
   const VirtualTopology3D& get_vct() const { return _vct; }
+  const iPic3D::LocalGrid& sizes() const { return *this; }
   int getNXC() const { return (nxc); }
   int getNXN() const { return (nxn); }
   int getNYC() const { return (nyc); }
   int getNYN() const { return (nyn); }
   int getNZC() const { return (nzc); }
   int getNZN() const { return (nzn); }
-  int get_nxc_r() const { return nxc_r; }
-  int get_nyc_r() const { return nyc_r; }
-  int get_nzc_r() const { return nzc_r; }
-  int get_num_cells_rr() const { return num_cells_rr; } // not used
+  int get_nxc_r() const { return nxc - 2; }
+  int get_nyc_r() const { return nyc - 2; }
+  int get_nzc_r() const { return nzc - 2; }
   double getDX() const { return (dx); }
   double getDY() const { return (dy); }
   double getDZ() const { return (dz); }

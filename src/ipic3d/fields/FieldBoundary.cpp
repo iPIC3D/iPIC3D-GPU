@@ -108,9 +108,9 @@ FieldBoundarySpec FieldBoundarySpec::build(const Collective& col,
                                            double dy) {
   const int self = vct.getCartesian_rank();
   auto s = checkedLayerLayout(col, vct, vct.getCoordinates(), cells, self);
+  const auto flat = col.flatFieldAxes();
   for (int a = 0; a < 3; ++a) {
-    s.flat[a] = cells[a] - 2 == 1 && vct.neighbour(2 * a) == self &&
-                vct.neighbour(2 * a + 1) == self;
+    s.flat[a] = flat[a];
     s.conductorAxis[a] = !s.periodic[a] &&
                          col.getBcEMface(2 * a) == BCfields::CONDUCTOR &&
                          col.getBcEMface(2 * a + 1) == BCfields::CONDUCTOR;

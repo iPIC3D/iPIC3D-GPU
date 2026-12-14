@@ -23,6 +23,7 @@
 #include "BuildInfo.h"
 #include "Collective.h"
 #include "FieldOutput.h"
+#include "MPIdata.h"
 #include "VCtopology3D.h"
 #include "debug.h"
 #include "errors.h"
@@ -45,10 +46,8 @@ OwnedNodes::OwnedNodes(const Grid3DCU& grid, const CollectiveIO& col,
 void checkOutputMPI(int error, const char* operation, const std::string& path) {
   if (error == MPI_SUCCESS)
     return;
-  char message[MPI_MAX_ERROR_STRING];
-  int length = 0;
-  MPI_Error_string(error, message, &length);
-  eprintf("%s failed for %s: %.*s", operation, path.c_str(), length, message);
+  eprintf("%s failed for %s: %s", operation, path.c_str(),
+          MPIErrorText(error).text);
 }
 
 namespace {
@@ -180,7 +179,7 @@ VTKWriter::~VTKWriter() {
   for (const auto& dataset : datasets_)
     if (dataset.file != MPI_FILE_NULL) {
       dprintf(
-          "Pending VTK writes at shutdown. IOManager::finalize was missed.\n");
+          "Pending VTK writes at shutdown. IOManager::finalize was missed.");
       break;
     }
 }

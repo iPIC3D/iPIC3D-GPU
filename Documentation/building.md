@@ -66,7 +66,7 @@ cmake -DPROFILING=ON ..                             # NVTX/ROCTX ranges for Nsig
 | `CMAKE_BUILD_TYPE` | Result |
 |---|---|
 | `Release` | Optimised, executable `iPIC3D` |
-| `Debug` | Debug checks (`DEBUG_MODE`), executable `iPIC3D_d` |
+| `Debug` | Assertions and [host halo diagnostics](architecture.md#mpi-and-host-diagnostics), executable `iPIC3D_d` |
 | Any value outside the CMake build types, such as `Default` | No optimisation flags |
 
 ## OpenMP

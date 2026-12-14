@@ -25,25 +25,23 @@
 #ifndef DEBUG_H
 #define DEBUG_H
 
-#include <cstdarg>
-#include <cstdio>
-
 #include "errors.h"
 
-void fprintf_fileLine(FILE* fptr, const char* type, const char* func,
-                      const char* file, int line_number, const char* format,
-                      ...);
+#define dprintf(...)                                                           \
+  fprintf_fileLine(stdout, "DEBUG", __func__, __FILE__, __LINE__, __VA_ARGS__)
+#define dprint(var) printvar_fileLine(__func__, __FILE__, __LINE__, #var, var)
 
-#define dprintf(args...)                                                       \
-  fprintf_fileLine(stdout, "DEBUG", __func__, __FILE__, __LINE__, ##args)
-#define dprint(var) printvar_fileLine(__func__, __FILE__, __LINE__, #var, var);
-#define declare_dprintvar_fileLine(type)                                       \
-  void printvar_fileLine(const char*, const char*, int, const char*, type);
+namespace diagnostics {
+void printVariable(const char* func, const char* file, int line,
+                   const char* name, const char* text);
+} // namespace diagnostics
 
-declare_dprintvar_fileLine(int);
-declare_dprintvar_fileLine(long long);
-declare_dprintvar_fileLine(double);
-declare_dprintvar_fileLine(const char*);
-declare_dprintvar_fileLine(const void*);
+template <class T>
+void printvar_fileLine(const char* func, const char* file, int line,
+                       const char* name, T value) {
+  diagnostics::Buffer buffer;
+  diagnostics::printVariable(func, file, line, name,
+                             diagnostics::valueText(buffer, value, "%e"));
+}
 
 #endif // DEBUG_H

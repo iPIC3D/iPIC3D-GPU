@@ -4,6 +4,7 @@
  */
 
 #include "ProbeExchange.h"
+#include "MPIdata.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@ namespace {
 
 /** The tag of the messages, one per pair of ranks and sample. */
 constexpr int kSumsTag = 0;
+constexpr char kContext[] = "probes";
 /** What check() adds up over the cells of a box: 1, then the global index of
  *  the cell along x, y and z. */
 constexpr int kBoxChecks = 4;
@@ -37,7 +39,7 @@ double boxSum(int check, const std::array<int, 3>& first,
 ProbeExchange::ProbeExchange(MPI_Comm comm, const ProbePlan& plan, int values,
                              double* sums)
     : values_(values), sums_(sums) {
-  MPI_Comm_dup(comm, &comm_);
+  MPIdata::checkMPI(comm, MPI_Comm_dup(comm, &comm_), kContext, "MPI_Comm_dup");
   setPlan(plan);
 }
 
@@ -47,46 +49,52 @@ ProbeExchange::~ProbeExchange() {
   if (finalized)
     return;
   setPlan(ProbePlan()); // no message: frees the requests
-  MPI_Comm_free(&comm_);
+  MPIdata::checkMPI(MPI_COMM_WORLD, MPI_Comm_free(&comm_), kContext,
+                    "MPI_Comm_free");
 }
 
 void ProbeExchange::setPlan(const ProbePlan& plan) {
   for (MPI_Request& request : requests_)
-    MPI_Request_free(&request);
+    MPIdata::checkMPI(comm_, MPI_Request_free(&request), kContext,
+                      "MPI_Request_free");
   requests_.clear();
-  // before the requests, which keep its address
+  requests_.reserve(plan.receives.size() + plan.sends.size());
+
+  // Persistent requests retain buffer addresses until the next plan.
   received_.assign(plan.receivedOwned.size() * values_, 0.0);
-  for (const ProbeMessage& m : plan.receives) {
-    requests_.emplace_back();
-    MPI_Recv_init(received_.data() + (size_t)m.first * values_,
-                  m.count * values_, MPI_DOUBLE, m.rank, kSumsTag, comm_,
-                  &requests_.back());
-  }
+  const auto append = [&](const std::vector<ProbeMessage>& messages,
+                          double* data, auto init, const char* operation) {
+    for (const auto& m : messages) {
+      auto& request = requests_.emplace_back();
+      const int error =
+          init(data + (size_t)m.first * values_, m.count * values_, MPI_DOUBLE,
+               m.rank, kSumsTag, comm_, &request);
+      MPIdata::checkMPI(comm_, error, kContext, operation);
+    }
+  };
+  append(plan.receives, received_.data(), MPI_Recv_init, "MPI_Recv_init");
   receiveCount_ = (int)requests_.size();
-  for (const ProbeMessage& m : plan.sends) {
-    requests_.emplace_back();
-    MPI_Send_init(sums_ + (size_t)m.first * values_, m.count * values_,
-                  MPI_DOUBLE, m.rank, kSumsTag, comm_, &requests_.back());
-  }
+  append(plan.sends, sums_, MPI_Send_init, "MPI_Send_init");
 }
 
-// A rank may have no message: an MPI library can refuse the null pointer of
-// an empty array of requests, even with the count 0 (Open MPI does)
-
+// Keep the two starts separate. The host can prepare the send buffer while
+// receives are active. An empty plan has no request array to pass to MPI.
 void ProbeExchange::startReceives() {
   if (receiveCount_ > 0)
-    MPI_Startall(receiveCount_, requests_.data());
+    MPIdata::checkMPI(comm_, MPI_Startall(receiveCount_, requests_.data()),
+                      "probe receives", "MPI_Startall");
 }
 
 void ProbeExchange::startSends() {
   const int sendCount = (int)requests_.size() - receiveCount_;
   if (sendCount > 0)
-    MPI_Startall(sendCount, requests_.data() + receiveCount_);
+    MPIdata::checkMPI(comm_,
+                      MPI_Startall(sendCount, requests_.data() + receiveCount_),
+                      "probe sends", "MPI_Startall");
 }
 
 void ProbeExchange::finish() {
-  if (!requests_.empty())
-    MPI_Waitall((int)requests_.size(), requests_.data(), MPI_STATUSES_IGNORE);
+  MPIdata::waitAll(comm_, kContext, (int)requests_.size(), requests_.data());
 }
 
 void ProbeExchange::check(const std::vector<Probe>& probes,
@@ -148,7 +156,9 @@ void ProbeExchange::check(const std::vector<Probe>& probes,
   }
 
   int first[2];
-  MPI_Allreduce(wrong, first, 2, MPI_INT, MPI_MIN, comm_);
+  MPIdata::checkMPI(comm_,
+                    MPI_Allreduce(wrong, first, 2, MPI_INT, MPI_MIN, comm_),
+                    kContext, "MPI_Allreduce");
   if (first[0] != INT_MAX)
     throw std::runtime_error("probes: the ranks mix up the sums of probe " +
                              std::to_string(first[0]) +

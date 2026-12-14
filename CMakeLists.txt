@@ -16,10 +16,6 @@ if(NOT CMAKE_CONFIGURATION_TYPES)
                Debug Release RelWithDebInfo MinSizeRel)
 endif()
 
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-  add_compile_definitions(DEBUG_MODE)
-endif()
-
 macro(DP var)
   message(NOTICE "${var} = '${${var}}'")
 endmacro()

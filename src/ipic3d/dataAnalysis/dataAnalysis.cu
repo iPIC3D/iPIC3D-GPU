@@ -634,8 +634,9 @@ void dataAnalysisPipelineImpl::startAnalysis(int cycle) {
  *  thrown again here, on the main thread. */
 void dataAnalysisPipelineImpl::waitForAnalysis() {
   if (analysisFuture.valid())
-    awaitTask(analysisFuture,
-              "data analysis of cycle " + std::to_string(analysisCycle));
+    awaitTask(analysisFuture, [this] {
+      return "data analysis of cycle " + std::to_string(analysisCycle);
+    });
 }
 
 dataAnalysisPipeline::dataAnalysisPipeline(iPic3D::c_Solver& KCode)

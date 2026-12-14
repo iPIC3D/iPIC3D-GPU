@@ -20,6 +20,7 @@ using warp_mask_t = uint64_t;
 #include <limits>
 #include <new>
 #include <sstream>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -141,27 +142,22 @@ template <class T, int dim2> using cudaTypeArray2 = T (*)[dim2];
 
 template <class T> using cudaTypeArray1 = T*;
 
-/////////////////////////////////// CUDA API HOST call wrapper
-
-#define ERROR_CHECK_C_LIKE false
-
-#define cudaErrChk(call) cudaCheck((call), __FILE__, __LINE__)
+// Keep the exception formatter out of every successful CUDA/HIP call.
+// The header also serves standalone device tests without the solver library.
+[[noreturn, gnu::cold, gnu::noinline]] __host__ inline void
+throwDeviceError(cudaError_t code, const char* file, int line) {
+  std::ostringstream message;
+  message << "CUDA Check: " << cudaGetErrorString(code) << " File: " << file
+          << " Line: " << line;
+  throw std::runtime_error(message.str());
+}
 
 __host__ inline void cudaCheck(cudaError_t code, const char* file, int line) {
-  if (code != cudaSuccess) {
-#if ERROR_CHECK_C_LIKE == true
-    std::cerr << "CUDA Check: " << cudaGetErrorString(code) << " File: " << file
-              << " Line: " << line << std::endl;
-    abort();
-#else
-    std::ostringstream oss;
-    oss << "CUDA Check: " << cudaGetErrorString(code) << " File: " << file
-        << " Line: " << line;
-    throw std::runtime_error(oss.str());
-#endif
-  }
+  if (code != cudaSuccess)
+    throwDeviceError(code, file, line);
 }
-#undef ERROR_CHECK_C_LIKE
+
+#define cudaErrChk(call) cudaCheck((call), __FILE__, __LINE__)
 
 /////////////////////////////////// Stream priorities
 

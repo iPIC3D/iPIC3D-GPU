@@ -35,6 +35,16 @@ ctest --test-dir build-field-rows --output-on-failure
 
 Choose [the architecture and compiler for your GPU](building.md). Separate build directories compile their own dependencies. Use one root build to share objects across executables.
 
+### Diagnostics and MPI failures
+
+Run `ctest -R '^thread_errors$' --output-on-failure` to check [host diagnostics](architecture.md#mpi-and-host-diagnostics) on two ranks without a GPU. The test deliberately ends four MPI jobs. A pass requires the expected error from rank 1 and evidence that `MPI_Abort` ended the job.
+
+The [task case](../src/unitTest/thread_errors/threadErrorsTest.cpp#L104-L115) checks that a successful wait skips diagnostic formatting and a failure includes the task name. The remaining cases cover an uncaught thread exception, a batch with successful, failed and pending requests, and a real receive with too little space. The test also checks concurrent records from the thread pool and, with `USE_OPENMP=ON`, an OpenMP team. It checks truncation of both the prefix and body. Debug builds also check divisibility with zero, the minimum signed integer and operands of different signedness.
+
+The [halo tests](../src/unitTest/halo_communication/haloCommunicationTest.cu) use process coordinates to predict the copied values for all eight host variants and twelve GPU plans. They check that face-only exchanges leave edges and corners untouched. Full host exchanges leave physical corners undefined. A boundary test checks the corners after applying the face rules. An independent `MPI_Allreduce` supplies the reference sum for shared nodes. The host checks also verify that the particle communicator keeps its error handler.
+
+The [GPU pipeline test](../src/unitTest/halo_communication/haloCommunicationTest.cu#L791-L815) frees and reallocates halo buffers on the same field object before running six exchanges without host synchronisation between them. It runs once with blocking calls and once with alternating split and blocking calls.
+
 ### Local Open MPI startup
 
 The solver groups start up to 53 MPI jobs in total. Even one second of transport discovery per launch adds nearly a minute. On a single CUDA node with Open MPI 5 where OFI and UCT discovery is slow, try the following from the build directory.
@@ -75,7 +85,7 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `halo_distributed` | 8 | CPU and GPU halo exchange, all four host boundary functions, mixed field and particle periodicity, edges, corners and untouched species |
 | `halo_self` | 1 | Halo exchange with the same rank and preservation of periodic ghosts by the host boundary functions |
 | `halo_distributed27` | 27 | The same on 27 ranks, registered only when `MPIEXEC_MAX_NUMPROCS` is at least 27 at configure time |
-| `thread_errors` | 2 | An error on any thread ends every rank |
+| `thread_errors` | 2 | [Concurrent diagnostics and MPI failures](#diagnostics-and-mpi-failures) |
 | `output_host` | 1 | Output tags, backend names, checkpoint paths, deduplication, combined host transfers, deferred writes, error handling, analysis records and, when HDF5 is enabled, restart files and topology |
 | `probes_host` | 1 | The split of the cells among the ranks; cells, weights, boxes and messages of the probes on every rank of several decompositions, stationary and moving along trajectories; an orbit against what the two-body problem keeps and against Kepler's equation; their writer (CPU only) |
 | `probes` | 8 | Stationary and moving probes on the GPU with arrays of the test, their messages (none for stationary ones without averaging) and their check, their files on a restart, and their weights against those of the mover |

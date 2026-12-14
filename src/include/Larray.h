@@ -156,10 +156,9 @@ public: // memory
     if (newcapacity != _capacity) {
       _capacity = newcapacity;
       type* oldList = list;
-      // the next two lines assume that type has no indirection
       list = AlignedAlloc(type, _capacity);
-      memcpy(list, oldList, sizeof(type) * _size);
-      // for(int i=0;i<_size;i++) list[i] = oldList[i];
+      if (_size > 0)
+        memcpy(list, oldList, sizeof(type) * _size);
       AlignedFree(oldList);
     }
   }

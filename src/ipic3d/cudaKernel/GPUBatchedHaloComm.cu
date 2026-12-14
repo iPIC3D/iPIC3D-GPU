@@ -12,15 +12,17 @@
  * and one self-copy launch move the boxes of all its fields.
  */
 
-#include "EMfields3D.h"
 #include "GPUHaloComm.cuh" // HaloPlan
 #include "GPUSolverMPITypes.h"
+#include "MPIdata.h"
 #include "SolverConfig.h"
 #include "VCtopology3D.h"
+#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 // =========================================================================
 //  Helper: linear index into a flat (nx, ny, nz) row-major array
@@ -29,7 +31,7 @@ __device__ __forceinline__ int bidx3(int i, int j, int k, int ny, int nz) {
   return (i * ny + j) * nz + k;
 }
 
-static constexpr int HALO_BLOCK = 256; // threads per block of every launch
+static constexpr int HALO_BLOCK = 256; // copy and accumulation kernels
 
 static inline int haloBlocks(int threads) {
   return 1 + (threads - 1) / HALO_BLOCK;
@@ -97,231 +99,55 @@ __global__ void k_haloSetPointers(const HaloFieldPointers h,
   table[threadIdx.x] = h.p[threadIdx.x];
 }
 
-// =========================================================================
-//  BATCHED PACK / UNPACK KERNELS (not used: k_haloCopy moves all boxes)
-//
-//  k_batchPack2D / k_batchUnpack2D handle any rectangular 2D region
-//  described by (base, outerStride, innerStride, outerCount, innerCount).
-//  This covers faces, edges (innerCount=1), and single elements.
-// =========================================================================
+// Faces and edges share the node layout. The field index is a separate
+// grid dimension so even a large batch never multiplies a face size by
+// the number of fields in a signed index.
+struct AddGrid {
+  int inner[3];
+  int stride[3];
 
-__global__ void k_batchPack2D(cudaSolverType* __restrict__ buf,
-                              cudaSolverType* const* __restrict__ fields,
-                              int nFields, int base, int outerStride,
-                              int innerStride, int outerCount, int innerCount) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  int elemsPerField = outerCount * innerCount;
-  int total = elemsPerField * nFields;
-  if (tid >= total)
+  __host__ __device__ int faceSize(int axis) const {
+    return inner[slowAxis(axis)] * inner[fastAxis(axis)];
+  }
+};
+
+template <int Axis>
+__global__ void k_batchAddFace(cudaSolverType* const* __restrict__ fields,
+                               AddGrid grid, bool high, bool low) {
+  const int p = blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= grid.faceSize(Axis))
     return;
-
-  int f = tid / elemsPerField;
-  int rem = tid % elemsPerField;
-  int oi = rem / innerCount;
-  int ii = rem % innerCount;
-
-  buf[tid] = fields[f][base + oi * outerStride + ii * innerStride];
+  constexpr int a = slowAxis(Axis), b = fastAxis(Axis);
+  const int base = (p / grid.inner[b] + 1) * grid.stride[a] +
+                   (p % grid.inner[b] + 1) * grid.stride[b];
+  auto* line = fields[blockIdx.y] + base;
+  const int step = grid.stride[Axis];
+  const int last = grid.inner[Axis] * step;
+  if (high)
+    line[last] += line[last + step];
+  if (low)
+    line[step] += line[0];
 }
 
-__global__ void k_batchUnpack2D(const cudaSolverType* __restrict__ buf,
-                                cudaSolverType* const* __restrict__ fields,
-                                int nFields, int base, int outerStride,
-                                int innerStride, int outerCount,
-                                int innerCount) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  int elemsPerField = outerCount * innerCount;
-  int total = elemsPerField * nFields;
-  if (tid >= total)
+template <int Axis>
+__global__ void k_batchAddEdge(cudaSolverType* const* __restrict__ fields,
+                               AddGrid grid, bool highA, bool lowA, bool highB,
+                               bool lowB) {
+  const int p = blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= grid.inner[Axis])
     return;
-
-  int f = tid / elemsPerField;
-  int rem = tid % elemsPerField;
-  int oi = rem / innerCount;
-  int ii = rem % innerCount;
-
-  fields[f][base + oi * outerStride + ii * innerStride] = buf[tid];
-}
-
-// =========================================================================
-//  CORNER PACK / UNPACK  (4 scattered elements per field per direction; not
-//  used)
-// =========================================================================
-
-__global__ void k_batchPackCorners4(cudaSolverType* __restrict__ buf,
-                                    cudaSolverType* const* __restrict__ fields,
-                                    int nFields,
-                                    int base, // ix * ny * nz
-                                    int ny, int nz) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= nFields * 4)
-    return;
-
-  int f = tid / 4;
-  int c = tid % 4;
-
-  // 4 corners of the YZ face: (iy,iz) ∈ {(0,0),(0,nz-1),(ny-1,0),(ny-1,nz-1)}
-  int offsets[4] = {0, nz - 1, (ny - 1) * nz, ny * nz - 1};
-  buf[tid] = fields[f][base + offsets[c]];
-}
-
-__global__ void
-k_batchUnpackCorners4(const cudaSolverType* __restrict__ buf,
-                      cudaSolverType* const* __restrict__ fields, int nFields,
-                      int base, int ny, int nz) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= nFields * 4)
-    return;
-
-  int f = tid / 4;
-  int c = tid % 4;
-
-  int offsets[4] = {0, nz - 1, (ny - 1) * nz, ny * nz - 1};
-  fields[f][base + offsets[c]] = buf[tid];
-}
-
-// =========================================================================
-//  BATCHED ADDITIVE ACCUMULATION KERNELS  (for interp / moments)
-//
-//  After the halo exchange populates ghost cells, these kernels add ghost
-//  values into the adjacent interior boundary for nFields arrays at once.
-// =========================================================================
-
-__global__ void k_batchAddFaceX(cudaSolverType* const* __restrict__ fields,
-                                int nFields, int nx, int ny, int nz,
-                                bool hasRight, bool hasLeft) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  int faceSize = (ny - 2) * (nz - 2);
-  int total = faceSize * nFields;
-  if (tid >= total)
-    return;
-
-  int f = tid / faceSize;
-  int rem = tid % faceSize;
-  int j = rem / (nz - 2) + 1;
-  int k = rem % (nz - 2) + 1;
-
-  if (hasRight)
-    fields[f][bidx3(nx - 2, j, k, ny, nz)] +=
-        fields[f][bidx3(nx - 1, j, k, ny, nz)];
-  if (hasLeft)
-    fields[f][bidx3(1, j, k, ny, nz)] += fields[f][bidx3(0, j, k, ny, nz)];
-}
-
-__global__ void k_batchAddFaceY(cudaSolverType* const* __restrict__ fields,
-                                int nFields, int nx, int ny, int nz,
-                                bool hasRight, bool hasLeft) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  int faceSize = (nx - 2) * (nz - 2);
-  int total = faceSize * nFields;
-  if (tid >= total)
-    return;
-
-  int f = tid / faceSize;
-  int rem = tid % faceSize;
-  int i = rem / (nz - 2) + 1;
-  int k = rem % (nz - 2) + 1;
-
-  if (hasRight)
-    fields[f][bidx3(i, ny - 2, k, ny, nz)] +=
-        fields[f][bidx3(i, ny - 1, k, ny, nz)];
-  if (hasLeft)
-    fields[f][bidx3(i, 1, k, ny, nz)] += fields[f][bidx3(i, 0, k, ny, nz)];
-}
-
-__global__ void k_batchAddFaceZ(cudaSolverType* const* __restrict__ fields,
-                                int nFields, int nx, int ny, int nz,
-                                bool hasRight, bool hasLeft) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  int faceSize = (nx - 2) * (ny - 2);
-  int total = faceSize * nFields;
-  if (tid >= total)
-    return;
-
-  int f = tid / faceSize;
-  int rem = tid % faceSize;
-  int i = rem / (ny - 2) + 1;
-  int j = rem % (ny - 2) + 1;
-
-  if (hasRight)
-    fields[f][bidx3(i, j, nz - 2, ny, nz)] +=
-        fields[f][bidx3(i, j, nz - 1, ny, nz)];
-  if (hasLeft)
-    fields[f][bidx3(i, j, 1, ny, nz)] += fields[f][bidx3(i, j, 0, ny, nz)];
-}
-
-__global__ void k_batchAddEdgeZ(cudaSolverType* const* __restrict__ fields,
-                                int nFields, int nx, int ny, int nz, bool hasXR,
-                                bool hasXL, bool hasYR, bool hasYL) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  int edgeLen = nz - 2;
-  int total = edgeLen * nFields;
-  if (tid >= total)
-    return;
-
-  int f = tid / edgeLen;
-  int k = tid % edgeLen + 1;
-
-  if (hasXR && hasYR)
-    fields[f][bidx3(nx - 2, ny - 2, k, ny, nz)] +=
-        fields[f][bidx3(nx - 1, ny - 1, k, ny, nz)];
-  if (hasXL && hasYL)
-    fields[f][bidx3(1, 1, k, ny, nz)] += fields[f][bidx3(0, 0, k, ny, nz)];
-  if (hasXR && hasYL)
-    fields[f][bidx3(nx - 2, 1, k, ny, nz)] +=
-        fields[f][bidx3(nx - 1, 0, k, ny, nz)];
-  if (hasXL && hasYR)
-    fields[f][bidx3(1, ny - 2, k, ny, nz)] +=
-        fields[f][bidx3(0, ny - 1, k, ny, nz)];
-}
-
-__global__ void k_batchAddEdgeY(cudaSolverType* const* __restrict__ fields,
-                                int nFields, int nx, int ny, int nz, bool hasXR,
-                                bool hasXL, bool hasZR, bool hasZL) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  int edgeLen = ny - 2;
-  int total = edgeLen * nFields;
-  if (tid >= total)
-    return;
-
-  int f = tid / edgeLen;
-  int j = tid % edgeLen + 1;
-
-  if (hasXR && hasZR)
-    fields[f][bidx3(nx - 2, j, nz - 2, ny, nz)] +=
-        fields[f][bidx3(nx - 1, j, nz - 1, ny, nz)];
-  if (hasXL && hasZL)
-    fields[f][bidx3(1, j, 1, ny, nz)] += fields[f][bidx3(0, j, 0, ny, nz)];
-  if (hasXL && hasZR)
-    fields[f][bidx3(1, j, nz - 2, ny, nz)] +=
-        fields[f][bidx3(0, j, nz - 1, ny, nz)];
-  if (hasXR && hasZL)
-    fields[f][bidx3(nx - 2, j, 1, ny, nz)] +=
-        fields[f][bidx3(nx - 1, j, 0, ny, nz)];
-}
-
-__global__ void k_batchAddEdgeX(cudaSolverType* const* __restrict__ fields,
-                                int nFields, int nx, int ny, int nz, bool hasYR,
-                                bool hasYL, bool hasZR, bool hasZL) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  int edgeLen = nx - 2;
-  int total = edgeLen * nFields;
-  if (tid >= total)
-    return;
-
-  int f = tid / edgeLen;
-  int i = tid % edgeLen + 1;
-
-  if (hasYR && hasZR)
-    fields[f][bidx3(i, ny - 2, nz - 2, ny, nz)] +=
-        fields[f][bidx3(i, ny - 1, nz - 1, ny, nz)];
-  if (hasYL && hasZL)
-    fields[f][bidx3(i, 1, 1, ny, nz)] += fields[f][bidx3(i, 0, 0, ny, nz)];
-  if (hasYL && hasZR)
-    fields[f][bidx3(i, 1, nz - 2, ny, nz)] +=
-        fields[f][bidx3(i, 0, nz - 1, ny, nz)];
-  if (hasYR && hasZL)
-    fields[f][bidx3(i, ny - 2, 1, ny, nz)] +=
-        fields[f][bidx3(i, ny - 1, 0, ny, nz)];
+  auto* plane = fields[blockIdx.y] + (p + 1) * grid.stride[Axis];
+  constexpr int a = slowAxis(Axis), b = fastAxis(Axis);
+  const int da = grid.stride[a], db = grid.stride[b];
+  const int lastA = grid.inner[a] * da, lastB = grid.inner[b] * db;
+  if (highA && highB)
+    plane[lastA + lastB] += plane[lastA + da + lastB + db];
+  if (lowA && lowB)
+    plane[da + db] += plane[0];
+  if (lowA && highB)
+    plane[da + lastB] += plane[lastB + db];
+  if (highA && lowB)
+    plane[lastA + db] += plane[lastA + da];
 }
 
 __global__ void k_batchAddCorner(cudaSolverType* const* __restrict__ fields,
@@ -359,24 +185,28 @@ __global__ void k_batchAddCorner(cudaSolverType* const* __restrict__ fields,
 
 /** Add the ghosts of the faces, edges and corners with a neighbour (present:
  *  XL XR YL YR ZL ZR) into the nodes they share with it. */
-static void launchHaloAdd(const bool present[6], cudaSolverType* const* fields,
-                          int nFields, int nx, int ny, int nz,
-                          cudaStream_t stream) {
-  const bool xl = present[0], xr = present[1], yl = present[2], yr = present[3],
-             zl = present[4], zr = present[5];
-  const int nxr = nx - 2, nyr = ny - 2, nzr = nz - 2;
-  k_batchAddFaceX<<<haloBlocks(nyr * nzr * nFields), HALO_BLOCK, 0, stream>>>(
-      fields, nFields, nx, ny, nz, xr, xl);
-  k_batchAddFaceY<<<haloBlocks(nxr * nzr * nFields), HALO_BLOCK, 0, stream>>>(
-      fields, nFields, nx, ny, nz, yr, yl);
-  k_batchAddFaceZ<<<haloBlocks(nxr * nyr * nFields), HALO_BLOCK, 0, stream>>>(
-      fields, nFields, nx, ny, nz, zr, zl);
-  k_batchAddEdgeZ<<<haloBlocks(nzr * nFields), HALO_BLOCK, 0, stream>>>(
-      fields, nFields, nx, ny, nz, xr, xl, yr, yl);
-  k_batchAddEdgeY<<<haloBlocks(nyr * nFields), HALO_BLOCK, 0, stream>>>(
-      fields, nFields, nx, ny, nz, xr, xl, zr, zl);
-  k_batchAddEdgeX<<<haloBlocks(nxr * nFields), HALO_BLOCK, 0, stream>>>(
-      fields, nFields, nx, ny, nz, yr, yl, zr, zl);
+static void launchHaloAdd(const bool present[kFaces],
+                          cudaSolverType* const* fields, int nFields, int nx,
+                          int ny, int nz, cudaStream_t stream) {
+  const bool xl = present[FACE_XL], xr = present[FACE_XR];
+  const bool yl = present[FACE_YL], yr = present[FACE_YR];
+  const bool zl = present[FACE_ZL], zr = present[FACE_ZR];
+  const AddGrid grid{{nx - 2, ny - 2, nz - 2}, {ny * nz, nz, 1}};
+  const auto blocks = [nFields](int points) {
+    return dim3(haloBlocks(points), nFields);
+  };
+  k_batchAddFace<0><<<blocks(grid.faceSize(0)), HALO_BLOCK, 0, stream>>>(
+      fields, grid, xr, xl);
+  k_batchAddFace<1><<<blocks(grid.faceSize(1)), HALO_BLOCK, 0, stream>>>(
+      fields, grid, yr, yl);
+  k_batchAddFace<2><<<blocks(grid.faceSize(2)), HALO_BLOCK, 0, stream>>>(
+      fields, grid, zr, zl);
+  k_batchAddEdge<2><<<blocks(grid.inner[2]), HALO_BLOCK, 0, stream>>>(
+      fields, grid, xr, xl, yr, yl);
+  k_batchAddEdge<1><<<blocks(grid.inner[1]), HALO_BLOCK, 0, stream>>>(
+      fields, grid, xr, xl, zr, zl);
+  k_batchAddEdge<0><<<blocks(grid.inner[0]), HALO_BLOCK, 0, stream>>>(
+      fields, grid, yr, yl, zr, zl);
   k_batchAddCorner<<<haloBlocks(nFields), HALO_BLOCK, 0, stream>>>(
       fields, nFields, nx, ny, nz, xr, xl, yr, yl, zr, zl);
   cudaErrChk(cudaGetLastError());
@@ -397,10 +227,12 @@ static void launchHaloAdd(const bool present[6], cudaSolverType* const* fields,
 //  evenly among the processes.
 // =========================================================================
 
-static constexpr int HALO_SELF = 13;
+static constexpr char HALO_CONTEXT[] = "GPU batched-halo";
+static constexpr int HALO_SELF = kHaloDirections / 2;
 static constexpr int HALO_STRIDE[3] = {9, 3, 1}; // of a step along x, y, z
-// XL XR YL YR ZL ZR, the order of HaloPlan::present
-static constexpr int HALO_FACE_DIRECTION[6] = {4, 22, 10, 16, 12, 14};
+static constexpr int haloFaceIndex(int f) {
+  return HALO_SELF + (faceHigh(f) ? 1 : -1) * HALO_STRIDE[faceAxis(f)];
+}
 // One tag: an exchange sends one message per neighbour pair and completes
 // before the next one starts, and MPI keeps the order of the messages
 // between two ranks
@@ -419,30 +251,18 @@ static inline bool haloFaceDirection(int d) {
 }
 
 [[noreturn]] static void batchedHaloContractFailure(const char* reason) {
-  std::fprintf(stderr, "GPU batched-halo contract failure: %s\n", reason);
+  std::fprintf(stderr, "%s contract failure: %s\n", HALO_CONTEXT, reason);
   MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
-  std::abort();
-}
-
-[[noreturn]] static void batchedHaloMpiFailure(int error, MPI_Comm comm,
-                                               const char* operation) {
-  char message[MPI_MAX_ERROR_STRING] = {};
-  int length = 0;
-  MPI_Error_string(error, message, &length);
-  std::fprintf(stderr, "GPU batched-halo MPI failure in %s: %.*s\n", operation,
-               length, message);
-  MPI_Abort(comm, error);
   std::abort();
 }
 
 /** The neighbour rank of every direction on a Cartesian communicator:
  *  periodic axes wrap, a step beyond a non-periodic edge is MPI_PROC_NULL. */
-static void haloNeighbors(MPI_Comm comm, int neighbor[27]) {
+static void haloNeighbors(MPI_Comm comm, int neighbor[kHaloDirections]) {
   int dims[3], periods[3], coords[3];
-  int error = MPI_Cart_get(comm, 3, dims, periods, coords);
-  if (error != MPI_SUCCESS)
-    batchedHaloMpiFailure(error, comm, "MPI_Cart_get");
-  for (int d = 0; d < 27; ++d) {
+  MPIdata::checkMPI(comm, MPI_Cart_get(comm, 3, dims, periods, coords),
+                    HALO_CONTEXT, "MPI_Cart_get");
+  for (int d = 0; d < kHaloDirections; ++d) {
     int c[3];
     bool outside = false;
     for (int a = 0; a < 3; ++a) {
@@ -455,18 +275,16 @@ static void haloNeighbors(MPI_Comm comm, int neighbor[27]) {
       }
     }
     neighbor[d] = MPI_PROC_NULL;
-    if (!outside) {
-      error = MPI_Cart_rank(comm, c, &neighbor[d]);
-      if (error != MPI_SUCCESS)
-        batchedHaloMpiFailure(error, comm, "MPI_Cart_rank");
-    }
+    if (!outside)
+      MPIdata::checkMPI(comm, MPI_Cart_rank(comm, c, &neighbor[d]),
+                        HALO_CONTEXT, "MPI_Cart_rank");
   }
 }
 
 /** Append a box of extents ext from the array index origin to t. */
 static HaloBox& haloAddBox(HaloCopyTable& t, const int ext[3], int origin) {
-  if (t.boxes == 26)
-    batchedHaloContractFailure("more than 26 halo boxes");
+  if (t.boxes >= kHaloMaxPeers)
+    batchedHaloContractFailure("halo box table overflow");
   HaloBox& b = t.box[t.boxes++];
   b = HaloBox{};
   b.block = t.blocks;
@@ -482,10 +300,10 @@ static HaloBox& haloAddBox(HaloCopyTable& t, const int ext[3], int origin) {
 /** Builds the plan of one communicator, array geometry and extent. */
 class HaloPlanBuilder {
 public:
-  HaloPlanBuilder(const int neighbor[27], int rank, const int n[3], int offset,
-                  bool faceOnly)
-      : neighbor_(neighbor), offset_(offset), faceOnly_(faceOnly) {
-    const int minExtent = offset == 0 ? 3 : 4;
+  HaloPlanBuilder(const int neighbor[kHaloDirections], int rank, const int n[3],
+                  halo::Geometry geometry, bool faceOnly)
+      : neighbor_(neighbor), geometry_(geometry), faceOnly_(faceOnly) {
+    const int minExtent = 3 + geometry.offset;
     for (int a = 0; a < 3; ++a) {
       if (n[a] < minExtent)
         batchedHaloContractFailure("invalid canonical halo geometry");
@@ -501,15 +319,15 @@ public:
   HaloPlan build(MPI_Comm comm) const {
     HaloPlan plan;
     plan.comm = comm;
-    for (int f = 0; f < 6; ++f)
-      plan.present[f] = neighbor_[HALO_FACE_DIRECTION[f]] != MPI_PROC_NULL;
+    for (int f = 0; f < kFaces; ++f)
+      plan.present[f] = neighbor_[haloFaceIndex(f)] != MPI_PROC_NULL;
     for (HaloCopyTable* t : {&plan.pack, &plan.unpack, &plan.fill}) {
       t->ny = n_[1];
       t->nz = n_[2];
     }
     // one message per distinct remote neighbour, in the order of its first
     // direction
-    for (int d = 0; d < 27; ++d) {
+    for (int d = 0; d < kHaloDirections; ++d) {
       if (!sent(d) || hasPeer(plan, neighbor_[d]))
         continue;
       HaloPeer& peer = plan.peer[plan.peers++];
@@ -528,7 +346,7 @@ public:
     // box of the direction without the self steps, which the unpack writes
     // (fill launch, after it).  No copy reads a ghost box that another copy
     // of its launch writes.
-    for (int d = 0; d < 27; ++d) {
+    for (int d = 0; d < kHaloDirections; ++d) {
       if (!exchanged(d) || !stepsAlong(d, true))
         continue;
       int ext[3];
@@ -541,9 +359,9 @@ public:
   }
 
 private:
-  const int* neighbor_; // [27], by direction
+  const int* neighbor_; // indexed by direction
   int n_[3];
-  int offset_;
+  halo::Geometry geometry_;
   bool faceOnly_;
   bool selfAxis_[3];
 
@@ -580,8 +398,8 @@ private:
       const int s = haloStep(d, a);
       ext[a] = s == 0 ? n_[a] - 2 : 1;
       o[a] = s == 0  ? 1
-             : s < 0 ? (send[a] ? 1 + offset_ : 0)
-                     : (send[a] ? n_[a] - 2 - offset_ : n_[a] - 1);
+             : s < 0 ? (send[a] ? geometry_.lowSource() : 0)
+                     : (send[a] ? geometry_.highSource(n_[a]) : n_[a] - 1);
     }
     return (o[0] * n_[1] + o[1]) * n_[2] + o[2];
   }
@@ -600,8 +418,8 @@ private:
   int addMessage(HaloCopyTable& t, const HaloPeer& peer, bool send) const {
     const int first = t.boxes;
     int length = 0;
-    for (int i = 0; i < 27; ++i) {
-      const int d = send ? i : 26 - i;
+    for (int i = 0; i < kHaloDirections; ++i) {
+      const int d = send ? i : kHaloDirections - 1 - i;
       if (!sent(d) || neighbor_[d] != peer.rank)
         continue;
       int ext[3];
@@ -617,162 +435,201 @@ private:
   }
 };
 
-void EMfields3D::gpuInitializeHaloPlans() {
-  const VirtualTopology3D& vct = get_vct();
-  // extents and send offsets of HALO_CENTER_OFFSET0, _NODE_OFFSET1, _OFFSET0
-  const int extents[3][3] = {{nxc, nyc, nzc}, {nxn, nyn, nzn}, {nxn, nyn, nzn}};
-  const int offsets[3] = {0, 1, 0};
-  for (int kind = HALO_FIELD; kind <= HALO_PARTICLE; ++kind) {
-    const bool particle = kind == HALO_PARTICLE;
-    const MPI_Comm comm = particle ? vct.getParticleComm() : vct.getFieldComm();
-    if (comm == MPI_COMM_NULL)
+void GPUHalo::allocate(const Grid& grid, const VirtualTopology3D& topology,
+                       bool overlap) {
+  if (fields_.devPtr())
+    return;
+
+  size_t points = 0;
+  for (size_t g = 0; g < std::size(geometries); ++g)
+    layouts_[g].n = geometries[g].extents(grid);
+  for (bool particle : {false, true}) {
+    const auto cart = topology.cartesian(particle);
+    if (cart.comm == MPI_COMM_NULL)
       batchedHaloContractFailure("halo topology is not initialized");
-    int rank = MPI_PROC_NULL;
-    const int error = MPI_Comm_rank(comm, &rank);
-    if (error != MPI_SUCCESS)
-      batchedHaloMpiFailure(error, comm, "MPI_Comm_rank");
-    int neighbor[27];
-    haloNeighbors(comm, neighbor);
-    const int faceNeighbor[6] = {
-        particle ? vct.getXleft_neighbor_P() : vct.getXleft_neighbor(),
-        particle ? vct.getXright_neighbor_P() : vct.getXright_neighbor(),
-        particle ? vct.getYleft_neighbor_P() : vct.getYleft_neighbor(),
-        particle ? vct.getYright_neighbor_P() : vct.getYright_neighbor(),
-        particle ? vct.getZleft_neighbor_P() : vct.getZleft_neighbor(),
-        particle ? vct.getZright_neighbor_P() : vct.getZright_neighbor()};
-    for (int f = 0; f < 6; ++f)
-      if (neighbor[HALO_FACE_DIRECTION[f]] != faceNeighbor[f])
+    int neighbor[kHaloDirections];
+    haloNeighbors(cart.comm, neighbor);
+    for (int f = 0; f < kFaces; ++f)
+      if (neighbor[haloFaceIndex(f)] != cart.neighbours[f])
         batchedHaloContractFailure("halo neighbours disagree with topology");
-    for (int g = 0; g < 3; ++g)
-      for (int faceOnly = 0; faceOnly < 2; ++faceOnly)
-        haloPlans_[kind][g][faceOnly] =
-            HaloPlanBuilder(neighbor, rank, extents[g], offsets[g],
-                            faceOnly == 1)
-                .build(comm);
+    for (size_t g = 0; g < std::size(geometries); ++g) {
+      auto& layout = layouts_[g];
+      for (bool facesOnly : {false, true}) {
+        auto& plan = layout.plans[particle][facesOnly];
+        plan = HaloPlanBuilder(neighbor, cart.rank, layout.n.data(),
+                               geometries[g], facesOnly)
+                   .build(cart.comm);
+        points = std::max(points, static_cast<size_t>(plan.bufferPoints));
+      }
+    }
+  }
+
+  points *= iPic3D::kHaloMaxBatch;
+  if (points > INT_MAX)
+    batchedHaloContractFailure("halo messages exceed INT_MAX elements");
+
+  // Keep the buffers local until all allocations and stream creation succeed.
+  DeviceArray<cudaSolverType*> fields(iPic3D::kHaloMaxBatch);
+  DeviceArray<cudaSolverType> send(points), recv(2 * points);
+  haloStream_ = overlap ? createPriorityStream(StreamPriority::Halo) : nullptr;
+  fields_ = std::move(fields);
+  send_ = std::move(send);
+  recv_ = std::move(recv);
+
+  if (!haloStream_)
+    return;
+  for (auto& event : events_) {
+    cudaEvent_t next;
+    const auto status = cudaEventCreateWithFlags(&next, cudaEventDisableTiming);
+    if (status != cudaSuccess) {
+      (void)release();
+      cudaErrChk(status);
+    }
+    event = next;
   }
 }
 
-const HaloPlan&
-EMfields3D::gpuSelectHaloPlan(cudaSolverType* const* h_fieldPtrs, int nFields,
-                              int nx, int ny, int nz, bool offsetZero,
-                              bool faceOnly, bool isParticle) const {
-  if (!haloBufsAllocated_)
+cudaError_t GPUHalo::release() noexcept {
+  if (!fields_.devPtr())
+    return cudaSuccess;
+  if (pending_.plan)
+    batchedHaloContractFailure("freeing buffers during an active exchange");
+
+  // Teardown must also work during rollback. Preserve the first failure
+  // while releasing every handle, even after an asynchronous device error.
+  cudaError_t status = cudaSuccess;
+  const auto record = [&](cudaError_t result) {
+    if (status == cudaSuccess)
+      status = result;
+  };
+  // Wait for the last queued unpack before freeing its buffers.
+  if (events_[BuffersReady])
+    record(cudaEventSynchronize(events_[BuffersReady]));
+
+  record(send_.clear());
+  record(recv_.clear());
+  recvSlot_ = 0;
+  for (auto& event : events_)
+    if (event)
+      record(cudaEventDestroy(std::exchange(event, nullptr)));
+  if (haloStream_)
+    record(cudaStreamDestroy(std::exchange(haloStream_, nullptr)));
+  record(fields_.clear());
+  return status;
+}
+
+const HaloPlan& GPUHalo::select(const Batch& batch) const {
+  if (!fields_.devPtr())
     batchedHaloContractFailure("halo buffers and plans are not initialized");
-  if (haloExchange_.active)
+  if (pending_.plan)
     batchedHaloContractFailure("overlapping use of shared GPU halo buffers");
-  if (!h_fieldPtrs)
+  if (!batch.fields)
     batchedHaloContractFailure("null halo field table");
-  if (nFields <= 0 || nFields > iPic3D::kHaloMaxBatch)
+  if (batch.count <= 0 || batch.count > iPic3D::kHaloMaxBatch)
     batchedHaloContractFailure("invalid halo field count");
-  int geometry;
-  if (nx == nxc && ny == nyc && nz == nzc && offsetZero)
-    geometry = HALO_CENTER_OFFSET0;
-  else if (nx == nxn && ny == nyn && nz == nzn)
-    geometry = offsetZero ? HALO_NODE_OFFSET0 : HALO_NODE_OFFSET1;
-  else
-    batchedHaloContractFailure(
-        "exchange does not match a cached halo geometry");
-  return haloPlans_[isParticle ? HALO_PARTICLE : HALO_FIELD][geometry]
-                   [faceOnly ? 1 : 0];
+
+  for (size_t g = 0; g < std::size(geometries); ++g) {
+    const auto& layout = layouts_[g];
+    if (batch.offsetZero == geometries[g].offsetZero() &&
+        batch.nx == layout.n[0] && batch.ny == layout.n[1] &&
+        batch.nz == layout.n[2])
+      return layout.plans[batch.particle][batch.facesOnly];
+  }
+  batchedHaloContractFailure("exchange does not match a cached halo geometry");
 }
 
 // =========================================================================
 //  ONE EXCHANGE ROUND: receives, pack, sends, one MPI_Waitall, unpack
 // =========================================================================
 
-cudaSolverType* EMfields3D::gpuHaloPostReceives(const HaloPlan& plan,
-                                                int nFields,
-                                                MPI_Request* requests) {
+cudaSolverType* GPUHalo::postReceives(const HaloPlan& plan, int nFields,
+                                      MPI_Request* requests) {
   if (plan.peers == 0)
     return nullptr;
-  cudaSolverType* const recv = d_haloRecv_[haloRecvSlot_];
-  haloRecvSlot_ ^= 1;
+  cudaSolverType* const recv = recv_.devPtr() + recvSlot_ * send_.size();
+  recvSlot_ ^= 1;
   for (int p = 0; p < plan.peers; ++p) {
     const HaloPeer& peer = plan.peer[p];
     const int error =
         MPI_Irecv(recv + (size_t)peer.offset * nFields, peer.length * nFields,
                   mpiTypeOf<cudaSolverType>(), peer.rank, HALO_TAG, plan.comm,
                   &requests[p]);
-    if (error != MPI_SUCCESS)
-      batchedHaloMpiFailure(error, plan.comm, "MPI_Irecv");
+    MPIdata::checkMPI(plan.comm, error, HALO_CONTEXT, "MPI_Irecv");
   }
   return recv;
 }
 
-void EMfields3D::gpuHaloPack(const HaloPlan& plan,
-                             cudaSolverType* const* h_fieldPtrs, int nFields,
-                             cudaStream_t stream) {
+void GPUHalo::pack(const HaloPlan& plan, const Batch& batch,
+                   cudaStream_t stream) {
+  const int nFields = batch.count;
   HaloFieldPointers h;
-  std::memcpy(h.p, h_fieldPtrs, nFields * sizeof(cudaSolverType*));
-  k_haloSetPointers<<<1, nFields, 0, stream>>>(h, d_ptrArray_);
-  launchHaloCopy<true>(plan.pack, d_haloSend_, d_ptrArray_, nFields, stream);
+  std::memcpy(h.p, batch.fields, nFields * sizeof(cudaSolverType*));
+  k_haloSetPointers<<<1, nFields, 0, stream>>>(h, fields_.devPtr());
+  launchHaloCopy<true>(plan.pack, send_.devPtr(), fields_.devPtr(), nFields,
+                       stream);
   cudaErrChk(cudaGetLastError());
 }
 
-void EMfields3D::gpuHaloSendAndWait(const HaloPlan& plan, int nFields,
-                                    MPI_Request* requests) {
+void GPUHalo::sendAndWait(const HaloPlan& plan, int nFields,
+                          MPI_Request* requests) {
   if (plan.peers == 0)
     return;
   for (int p = 0; p < plan.peers; ++p) {
     const HaloPeer& peer = plan.peer[p];
     const int error =
-        MPI_Isend(d_haloSend_ + (size_t)peer.offset * nFields,
+        MPI_Isend(send_.devPtr() + (size_t)peer.offset * nFields,
                   peer.length * nFields, mpiTypeOf<cudaSolverType>(), peer.rank,
                   HALO_TAG, plan.comm, &requests[plan.peers + p]);
-    if (error != MPI_SUCCESS)
-      batchedHaloMpiFailure(error, plan.comm, "MPI_Isend");
+    MPIdata::checkMPI(plan.comm, error, HALO_CONTEXT, "MPI_Isend");
   }
-  MPI_Status statuses[2 * 26];
-  const int error = MPI_Waitall(2 * plan.peers, requests, statuses);
-  if (error != MPI_SUCCESS)
-    batchedHaloMpiFailure(error, plan.comm, "MPI_Waitall");
+  MPI_Status statuses[kHaloMaxRequests];
+  MPIdata::waitAll(plan.comm, HALO_CONTEXT, 2 * plan.peers, requests, statuses);
   // a longer message fails in MPI; a shorter one would leave stale ghosts
   for (int p = 0; p < plan.peers; ++p) {
     int count = -1;
-    MPI_Get_count(&statuses[p], mpiTypeOf<cudaSolverType>(), &count);
+    const int error =
+        MPI_Get_count(&statuses[p], mpiTypeOf<cudaSolverType>(), &count);
+    MPIdata::checkMPI(plan.comm, error, HALO_CONTEXT, "MPI_Get_count");
     if (count != plan.peer[p].length * nFields)
       batchedHaloContractFailure("halo message shorter than its plan");
   }
 }
 
-void EMfields3D::gpuHaloUnpack(const HaloPlan& plan, cudaSolverType* recv,
-                               int nFields, cudaStream_t stream) {
-  launchHaloCopy<false>(plan.unpack, recv, d_ptrArray_, nFields, stream);
+void GPUHalo::unpack(const HaloPlan& plan, cudaSolverType* recv, int nFields,
+                     cudaStream_t stream) {
+  launchHaloCopy<false>(plan.unpack, recv, fields_.devPtr(), nFields, stream);
   // the fill holds self copies only, which the PACK variant runs
-  launchHaloCopy<true>(plan.fill, nullptr, d_ptrArray_, nFields, stream);
+  launchHaloCopy<true>(plan.fill, nullptr, fields_.devPtr(), nFields, stream);
   cudaErrChk(cudaGetLastError());
 }
 
-void EMfields3D::gpuBatchedHaloExchange(cudaSolverType* const* h_fieldPtrs,
-                                        int nFields, int nx, int ny, int nz,
-                                        bool offsetZero, bool isFaceOnlyFlag,
-                                        bool needInterp, bool isParticle,
-                                        cudaStream_t stream) {
-  const HaloPlan& plan = gpuSelectHaloPlan(
-      h_fieldPtrs, nFields, nx, ny, nz, offsetZero, isFaceOnlyFlag, isParticle);
-  if (needInterp && (!offsetZero || isFaceOnlyFlag))
+void GPUHalo::exchange(const Batch& batch, bool additive, cudaStream_t stream) {
+  const HaloPlan& plan = select(batch);
+  const int nFields = batch.count;
+  if (additive && (!batch.offsetZero || batch.facesOnly))
     batchedHaloContractFailure("additive exchange needs every box, offset 0");
 
-  MPI_Request requests[2 * 26];
-  cudaSolverType* const recv = gpuHaloPostReceives(plan, nFields, requests);
+  MPI_Request requests[kHaloMaxRequests];
+  cudaSolverType* const recv = postReceives(plan, nFields, requests);
   // With the split exchange resources (HaloOverlap), this orders a blocking
   // exchange on an arbitrary CUDA stream after the final buffer consumer of
   // the preceding blocking or split exchange.
-  if (haloBuffersReady_)
-    cudaErrChk(cudaStreamWaitEvent(stream, haloBuffersReady_, 0));
-  gpuHaloPack(plan, h_fieldPtrs, nFields, stream);
+  if (events_[BuffersReady])
+    cudaErrChk(cudaStreamWaitEvent(stream, events_[BuffersReady], 0));
+  pack(plan, batch, stream);
   // CUDA-aware MPI may read the send buffer only once packed; without a
   // remote neighbour the exchange stays asynchronous
   if (plan.peers > 0)
     cudaErrChk(cudaStreamSynchronize(stream));
-  gpuHaloSendAndWait(plan, nFields, requests);
-  gpuHaloUnpack(plan, recv, nFields, stream);
+  sendAndWait(plan, nFields, requests);
+  unpack(plan, recv, nFields, stream);
   // moments: the ghosts now hold the neighbours' values of the shared nodes
-  if (needInterp)
-    launchHaloAdd(plan.present, d_ptrArray_, nFields, nx, ny, nz, stream);
+  if (additive)
+    launchHaloAdd(plan.present, fields_.devPtr(), nFields, batch.nx, batch.ny,
+                  batch.nz, stream);
 
-  if (haloBuffersReady_)
-    cudaErrChk(cudaEventRecord(haloBuffersReady_, stream));
+  if (events_[BuffersReady])
+    cudaErrChk(cudaEventRecord(events_[BuffersReady], stream));
 }
 
 // =========================================================================
@@ -780,46 +637,38 @@ void EMfields3D::gpuBatchedHaloExchange(cudaSolverType* const* h_fieldPtrs,
 //  completion and unpacking in End
 // =========================================================================
 
-void EMfields3D::gpuBatchedHaloBeginExchange(cudaSolverType* const* h_fieldPtrs,
-                                             int nFields, int nx, int ny,
-                                             int nz, bool offsetZero,
-                                             bool isFaceOnlyFlag,
-                                             bool isParticle,
-                                             cudaStream_t computeStream) {
-  const HaloPlan& plan = gpuSelectHaloPlan(
-      h_fieldPtrs, nFields, nx, ny, nz, offsetZero, isFaceOnlyFlag, isParticle);
-  if (!haloStream_ || !haloInputReady_ || !haloPacked_ || !haloBuffersReady_)
+void GPUHalo::begin(const Batch& batch, cudaStream_t computeStream) {
+  const HaloPlan& plan = select(batch);
+  if (!haloStream_)
     batchedHaloContractFailure("split halo stream/events are not initialized");
 
-  haloExchange_.active = true;
-  haloExchange_.plan = &plan;
-  haloExchange_.nFields = nFields;
-  haloExchange_.computeStream = computeStream;
+  pending_.plan = &plan;
+  pending_.nFields = batch.count;
+  pending_.computeStream = computeStream;
   // receives first: a neighbour that packs sooner can deliver at once
-  haloExchange_.recv =
-      gpuHaloPostReceives(plan, nFields, haloExchange_.requests);
+  pending_.recv = postReceives(plan, batch.count, pending_.requests);
 
   // Capture the producer tail before the caller queues dependency-free work.
-  cudaErrChk(cudaEventRecord(haloInputReady_, computeStream));
-  cudaErrChk(cudaStreamWaitEvent(haloStream_, haloInputReady_, 0));
-  cudaErrChk(cudaStreamWaitEvent(haloStream_, haloBuffersReady_, 0));
-  gpuHaloPack(plan, h_fieldPtrs, nFields, haloStream_);
+  cudaErrChk(cudaEventRecord(events_[InputReady], computeStream));
+  cudaErrChk(cudaStreamWaitEvent(haloStream_, events_[InputReady], 0));
+  cudaErrChk(cudaStreamWaitEvent(haloStream_, events_[BuffersReady], 0));
+  pack(plan, batch, haloStream_);
   // End waits at this exact point before CUDA-aware MPI reads send buffers.
-  cudaErrChk(cudaEventRecord(haloPacked_, haloStream_));
+  cudaErrChk(cudaEventRecord(events_[Packed], haloStream_));
 }
 
-void EMfields3D::gpuBatchedHaloEndExchange() {
-  if (!haloExchange_.active)
+void GPUHalo::end() {
+  if (!pending_.plan)
     batchedHaloContractFailure("EndExchange without a matching BeginExchange");
 
-  const HaloPlan& plan = *haloExchange_.plan;
-  const int nFields = haloExchange_.nFields;
+  const HaloPlan& plan = *pending_.plan;
+  const int nFields = pending_.nFields;
   if (plan.peers > 0)
-    cudaErrChk(cudaEventSynchronize(haloPacked_));
-  gpuHaloSendAndWait(plan, nFields, haloExchange_.requests);
-  gpuHaloUnpack(plan, haloExchange_.recv, nFields, haloStream_);
-  cudaErrChk(cudaEventRecord(haloBuffersReady_, haloStream_));
+    cudaErrChk(cudaEventSynchronize(events_[Packed]));
+  sendAndWait(plan, nFields, pending_.requests);
+  unpack(plan, pending_.recv, nFields, haloStream_);
+  cudaErrChk(cudaEventRecord(events_[BuffersReady], haloStream_));
   cudaErrChk(
-      cudaStreamWaitEvent(haloExchange_.computeStream, haloBuffersReady_, 0));
-  haloExchange_ = HaloExchangeState{};
+      cudaStreamWaitEvent(pending_.computeStream, events_[BuffersReady], 0));
+  pending_.plan = nullptr;
 }

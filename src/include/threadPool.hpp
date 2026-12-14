@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 class ThreadPool {
@@ -83,21 +84,24 @@ private:
 };
 
 /**
- * Wait for a task of a ThreadPool (its std::future or std::shared_future) and
- * return its result. An exception of the task is thrown again on the calling
- * thread, its message prefixed with `task` (what failed); uncaught, it ends
- * every rank (MPIdata).
+ * Propagate a task failure to the waiting thread with its context. Pass a
+ * label or a callable to avoid formatting species, cycle or job names on
+ * successful waits. The callable runs synchronously, only on failure.
  */
-template <typename Future>
-auto awaitTask(Future& future, const std::string& task)
-    -> decltype(future.get()) {
+template <typename Future, typename Task>
+auto awaitTask(Future& future, const Task& task) -> decltype(future.get()) {
   try {
 #if defined(IPIC3D_TIME_RANKS)
     profiling::ActivityTimer wait(profiling::HostActivity::TaskWait);
 #endif
     return future.get();
   } catch (const std::exception& error) {
-    throw std::runtime_error(task + ": " + error.what());
+    std::string message;
+    if constexpr (std::is_invocable_v<const Task&>)
+      message = task();
+    else
+      message = task;
+    throw std::runtime_error(message.append(": ").append(error.what()));
   }
 }
 

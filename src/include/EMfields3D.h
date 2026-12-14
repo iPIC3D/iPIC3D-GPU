@@ -30,6 +30,7 @@
 
 #include "Alloc.h"
 #include "Basic.h"
+#include "Com3DNonblk.h"
 #include "asserts.h"
 #include "ipicfwd.h"
 #include "mpi.h"
@@ -391,40 +392,6 @@ public:
 
   /*! print electromagnetic fields info (not used; empty) */
   void print(void) const;
-
-  // get MPI Derived Datatype
-  MPI_Datatype getYZFacetype(bool isCenterFlag) {
-    return isCenterFlag ? yzFacetypeC : yzFacetypeN;
-  }
-  MPI_Datatype getXZFacetype(bool isCenterFlag) {
-    return isCenterFlag ? xzFacetypeC : xzFacetypeN;
-  }
-  MPI_Datatype getXYFacetype(bool isCenterFlag) {
-    return isCenterFlag ? xyFacetypeC : xyFacetypeN;
-  }
-  MPI_Datatype getXEdgetype(bool isCenterFlag) {
-    return isCenterFlag ? xEdgetypeC : xEdgetypeN;
-  }
-  MPI_Datatype getYEdgetype(bool isCenterFlag) {
-    return isCenterFlag ? yEdgetypeC : yEdgetypeN;
-  }
-  MPI_Datatype getZEdgetype(bool isCenterFlag) {
-    return isCenterFlag ? zEdgetypeC : zEdgetypeN;
-  }
-  MPI_Datatype getXEdgetype2(bool isCenterFlag) {
-    return isCenterFlag ? xEdgetypeC2 : xEdgetypeN2;
-  }
-  MPI_Datatype getYEdgetype2(bool isCenterFlag) {
-    return isCenterFlag ? yEdgetypeC2 : yEdgetypeN2;
-  }
-  MPI_Datatype getZEdgetype2(bool isCenterFlag) {
-    return isCenterFlag ? zEdgetypeC2 : zEdgetypeN2;
-  }
-  MPI_Datatype getCornertype(bool isCenterFlag) {
-    return isCenterFlag ? cornertypeC : cornertypeN;
-  }
-
-  void freeDataType();
 
   // ---- GPU Solver: lifecycle ----
   /** Allocate all GPU-resident field arrays (called once after construction).
@@ -862,7 +829,8 @@ public:
 
 public: // accessors
   const Collective& get_col() const { return _col; }
-  const Grid& get_grid() const { return _grid; };
+  const Grid& get_grid() const { return _grid; }
+  const halo::HostExchange& hostHalo() const { return hostHalo_; }
   const VirtualTopology3D& get_vct() const { return _vct; }
 
 private: // initialization helpers
@@ -1124,29 +1092,7 @@ private:
   /*! RESTART BOOLEAN */
   int restart1;
 
-  // MPI Derived Datatype for Center Halo Exchange
-  MPI_Datatype yzFacetypeC;
-  MPI_Datatype xzFacetypeC;
-  MPI_Datatype xyFacetypeC;
-  MPI_Datatype xEdgetypeC;
-  MPI_Datatype yEdgetypeC;
-  MPI_Datatype zEdgetypeC;
-  MPI_Datatype xEdgetypeC2;
-  MPI_Datatype yEdgetypeC2;
-  MPI_Datatype zEdgetypeC2;
-  MPI_Datatype cornertypeC;
-
-  // MPI Derived Datatype for Node Halo Exchange
-  MPI_Datatype yzFacetypeN;
-  MPI_Datatype xzFacetypeN;
-  MPI_Datatype xyFacetypeN;
-  MPI_Datatype xEdgetypeN;
-  MPI_Datatype yEdgetypeN;
-  MPI_Datatype zEdgetypeN;
-  MPI_Datatype xEdgetypeN2;
-  MPI_Datatype yEdgetypeN2;
-  MPI_Datatype zEdgetypeN2;
-  MPI_Datatype cornertypeN;
+  halo::HostExchange hostHalo_{_grid};
 
   // =========================================================================
   //  Device field arrays of the field solver
@@ -1275,78 +1221,7 @@ private:
   // operator), built once by gpuSolverAllocate
   MaxwellImageBoxes imageBoxes_{};
 
-  // ---- Halo exchange (GPUBatchedHaloComm.cu) ----
-  // An exchange fills every ghost box from the neighbour across it, the 26
-  // directions (6 faces, 12 edges, 8 corners), with one message per
-  // distinct neighbour rank: the receives are posted first, then all sends,
-  // and one MPI_Waitall completes them.  Along a self axis (periodic on one
-  // process) the ghost boxes are copies within the array, so only the boxes
-  // with no step along a self axis travel: in 2D (one cell along z) the
-  // z-ghosts of the received boxes are copied after the unpack, not sent.
-  // Callers split exchanges larger than iPic3D::kHaloMaxBatch.
-  cudaSolverType* d_haloSend_ = nullptr; // the messages one after another
-  // Receive buffers, used by alternate exchanges with a remote neighbour: an
-  // exchange posts its receives before packing, into the buffer of the
-  // last-but-one such exchange.  Its unpack has completed: the host waited
-  // for the pack of the last such exchange, which the GPU queues after it
-  // (haloBuffersReady_, or the one stream of the blocking exchanges).
-  cudaSolverType* d_haloRecv_[2] = {};
-  int haloRecvSlot_ = 0;
-  cudaSolverType** d_ptrArray_ = nullptr; // device table of the field pointers
-  bool haloBufsAllocated_ = false;
-
-  // Topology and local mesh dimensions do not change while an EMfields3D
-  // instance is alive: gpuAllocateHaloBuffers builds the plans once, for
-  // each topology (field, particle communicator), geometry (centres, nodes
-  // with send offset 1 or 0) and extent (all boxes, faces only); an
-  // exchange selects one.
-  enum HaloTopologyKind { HALO_FIELD = 0, HALO_PARTICLE = 1 };
-  enum HaloGeometryKind {
-    HALO_CENTER_OFFSET0 = 0,
-    HALO_NODE_OFFSET1 = 1,
-    HALO_NODE_OFFSET0 = 2
-  };
-  HaloPlan haloPlans_[2][3][2] = {}; // [topology][geometry][faces only]
-
-  void gpuInitializeHaloPlans();
-  /** The plan of an exchange of nFields arrays of (nx, ny, nz); aborts on
-   *  arguments outside the contract of the exchanges. */
-  const HaloPlan& gpuSelectHaloPlan(cudaSolverType* const* h_fieldPtrs,
-                                    int nFields, int nx, int ny, int nz,
-                                    bool offsetZero, bool faceOnly,
-                                    bool isParticle) const;
-  /** Post the receives of plan into the next receive buffer; returns it and
-   *  sets requests[0, plan.peers). */
-  cudaSolverType* gpuHaloPostReceives(const HaloPlan& plan, int nFields,
-                                      MPI_Request* requests);
-  /** Upload the field pointers and queue the pack launch on stream. */
-  void gpuHaloPack(const HaloPlan& plan, cudaSolverType* const* h_fieldPtrs,
-                   int nFields, cudaStream_t stream);
-  /** Post the sends of plan (the send buffer is packed) into
-   *  requests[plan.peers, 2 plan.peers) and complete all of them. */
-  void gpuHaloSendAndWait(const HaloPlan& plan, int nFields,
-                          MPI_Request* requests);
-  /** Queue the unpack of recv and the self copies after it on stream. */
-  void gpuHaloUnpack(const HaloPlan& plan, cudaSolverType* recv, int nFields,
-                     cudaStream_t stream);
-
-  // ---- Split halo exchange state ----
-  // Communication kernels use a separate stream so packing, MPI and
-  // unpacking can overlap the dependency-free stencil core on solverStream_.
-  // Created only with HaloOverlap on (gpuAllocateHaloBuffers).
-  cudaStream_t haloStream_ = 0;
-  cudaEvent_t haloInputReady_ = nullptr;
-  cudaEvent_t haloPacked_ = nullptr;
-  cudaEvent_t haloBuffersReady_ = nullptr;
-
-  struct HaloExchangeState {
-    bool active = false;
-    const HaloPlan* plan = nullptr;
-    int nFields = 0;
-    cudaStream_t computeStream = 0;
-    cudaSolverType* recv = nullptr;    // receive buffer of this exchange
-    MPI_Request requests[2 * 26] = {}; // receives, then sends
-  } haloExchange_;
+  GPUHalo gpuHalo_;
 
   // Flag tracking whether GPU solver arrays have been allocated
   bool gpuSolverAllocated_ = false;

@@ -249,7 +249,7 @@ static std::string printStartupReport(Collective& col, VCtopology3D& topology,
   }
   const std::string provenance = out.str();
   cout << provenance;
-  MPIdata::instance().Print();
+  MPIdata::Print();
   topology.Print();
   col.Print();
   return provenance;
@@ -271,7 +271,6 @@ void iPic3D::checkInput(int argc, char** argv) {
        << topology.getZLEN() << ")" << endl;
 }
 
-// MPIdata* iPic3D::c_Solver::mpi=0;
 c_Solver::c_Solver()
     : col(0), vct(0), grid(0), EMf(0), particlesCommInj(nullptr),
       particlesHost(nullptr), testpart(nullptr), exosphereIonization(nullptr),
@@ -327,8 +326,7 @@ c_Solver::~c_Solver() {
   delete[] Qtot;
   delete[] Qremoved;
 
-  // EMfields3D::freeDataType() dereferences its borrowed configuration, grid,
-  // and topology references; keep those owners alive through field teardown.
+  // The fields borrow the grid, topology and configuration until teardown.
   delete EMf;
   delete grid;
   delete vct;
@@ -354,11 +352,7 @@ int c_Solver::Init(int argc, char** argv) {
 #if defined(__MIC__)
   assert_eq(DVECWIDTH, 8);
 #endif
-  // initialized MPI environment
-  // nprocs = number of processors
-  // myrank = rank of tha process*/
   Parameters::init_parameters();
-  // mpi = &MPIdata::instance();
   nprocs = MPIdata::get_nprocs();
   myrank = MPIdata::get_rank();
 
@@ -2115,8 +2109,9 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
   {
     profiling::Range wait(profiling::Region::MoverWait);
     for (int i = 0; i < ns; i++) {
-      const int x = awaitTask(exitingResults[i], // holes
-                              "particle mover of species " + std::to_string(i));
+      const int holes = awaitTask(exitingResults[i], [i] {
+        return "particle mover of species " + std::to_string(i);
+      });
       const auto& appendCounters = openBCCountsHost_[i];
       if (appendCounters.rejected != 0) {
         openBCAppendRejected = true;
@@ -2129,7 +2124,7 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
                   << " accepted=" << appendCounters.accepted
                   << " rejected=" << appendCounters.rejected << std::endl;
       }
-      stayedParticle[i] = pclsArrayHostPtr[i]->getNOP() - x;
+      stayedParticle[i] = pclsArrayHostPtr[i]->getNOP() - holes;
     }
   }
 
@@ -3550,90 +3545,41 @@ void c_Solver::pad_particle_capacities() {
  */
 int c_Solver::LastCycle() { return (col->getNcycles() + first_cycle); }
 
-/**
- * @brief Inject photoionized exosphere particles into host particle buffers.
- *
- * For each planetary species (index >= numSolarWindSpecies), this method
- * samples new macro-particles from the Chamberlain neutral density profile via
- * ExosphereIonization, then appends them to the AoS comm buffer
- * particlesCommInj[i]. The particles will be copied to the GPU by the
- * subsequent H2D transfer.
- *
- * Memory-aware injection: before sampling, the method queries GPU free memory
- * and computes a per-species particle budget to prevent out-of-memory
- * conditions. The current implementation applies a fixed low-memory heuristic
- * and keeps a portion of the currently free GPU memory in reserve for field
- * arrays, moments, and other runtime allocations.
- *
- * Task-based parallelism: each planetary species is submitted as an independent
- * task to the thread pool (same pool used by the mover). Each task uses its own
- * RNG, particle buffer, and particlesCommInj[i] — no cross-species contention.
- * All futures are collected before returning, so
- * particlesCommInj[i].getCommNOP() is finalized for the subsequent H2D copy
- * loop.
- */
+// Each planetary species owns its RNG and communication buffer. Join all
+// sampling tasks before copying the appended particles to the device.
 void c_Solver::injectExosphereParticles() {
   if (exosphereIonization == nullptr)
     return;
   profiling::Range range(profiling::Region::Exosphere);
 
-  // ======= Compute a memory-aware per-species injection budget =======
-  // Only activate a budget when GPU memory is actually scarce or a hard cap
-  // is configured.  When memory is plentiful, maxParticlesPerSpecies stays 0
-  // (unlimited), so sampleIonizedParticles takes its unbudgeted path
-  // (hasBudget == false, no per-cell budget check).
-  const int numPlanetSpecies = ns - numSolarWindSpecies;
-  int maxParticlesPerSpecies = 0; // 0 = unlimited (fast path)
-
-  // (1) Configurable hard cap from input file (0 = unlimited)
-  const int configCap = col->getMaxExosphereParticlesPerSpecies();
-  if (configCap > 0)
-    maxParticlesPerSpecies = configCap;
-
-  // (2) GPU memory-based dynamic cap — only when free memory is low
+  // Zero means unlimited. Low device memory can further limit the input cap.
+  int maxParticlesPerSpecies =
+      std::max(0, col->getMaxExosphereParticlesPerSpecies());
   size_t gpuFree = 0, gpuTotal = 0;
   if (cudaMemGetInfo(&gpuFree, &gpuTotal) == cudaSuccess && gpuTotal > 0) {
     const double freeRatio = static_cast<double>(gpuFree) / gpuTotal;
 
-    // Only impose a memory budget when <30% of GPU memory remains.
-    // Above this threshold, pass 0 (unlimited) for zero overhead.
     constexpr double memoryPressureThreshold = 0.30;
     if (freeRatio < memoryPressureThreshold) {
       // Keep 20% of current free memory as safety margin
       const size_t usableBytes = static_cast<size_t>(gpuFree * 0.80);
       const size_t bytesPerParticle =
           static_cast<size_t>(sizeof(SpeciesParticle) * 1.5);
-      const int gpuBudgetPerSpecies =
-          (numPlanetSpecies > 0)
-              ? static_cast<int>(usableBytes / bytesPerParticle) /
-                    numPlanetSpecies
-              : static_cast<int>(usableBytes / bytesPerParticle);
-
-      // Take the tighter of config cap and GPU budget
-      if (maxParticlesPerSpecies > 0)
-        maxParticlesPerSpecies =
-            std::min(maxParticlesPerSpecies, gpuBudgetPerSpecies);
-      else
+      // Init only creates the source when numPlanetarySpecies is positive.
+      const int gpuBudgetPerSpecies = static_cast<int>(
+          usableBytes / bytesPerParticle / numPlanetarySpecies);
+      if (!maxParticlesPerSpecies ||
+          gpuBudgetPerSpecies < maxParticlesPerSpecies)
         maxParticlesPerSpecies = gpuBudgetPerSpecies;
     }
   }
 
-  // ======= Enqueue one sampling task per planetary species =======
-  // Each task: (1) samples particles via thread-safe RNG, (2) appends to
-  // particlesCommInj[i] AoS comm buffer. No shared mutable state between tasks
-  // — safe for concurrent execution. numSolarWindSpecies, numPlanetarySpecies,
-  // and exosphereTaskFutures are persistent class members initialized once in
-  // Init() — no per-call recomputation or allocation.
   exosphereTaskFutures.clear();
 
   for (int i = numSolarWindSpecies; i < ns; i++) {
     exosphereTaskFutures.push_back(
         threadPoolPtr->enqueue([this, i, maxParticlesPerSpecies]() {
           profiling::Range range(profiling::Region::ExosphereSample, i);
-          // sampleIonizedParticles is thread-safe for different species
-          // indices: each species uses its own std::mt19937_64 RNG, particle
-          // buffer, and charge accumulator (no global rand() or shared mutable
-          // state).
           const std::vector<SpeciesParticle>& exosphereParticles =
               exosphereIonization->sampleIonizedParticles(
                   i, maxParticlesPerSpecies);
@@ -3641,18 +3587,15 @@ void c_Solver::injectExosphereParticles() {
           if (exosphereParticles.empty())
             return;
 
-          // Append exosphere particles to AoS comm buffer (after MPI-incoming +
-          // repopulated) Each task operates on its own particlesCommInj[i] — no
-          // cross-species contention.
           particlesCommInj[i]->appendFromAoS(
               exosphereParticles.data(),
               static_cast<int>(exosphereParticles.size()));
         }));
   }
 
-  // Wait for every species task before the subsequent H2D copy loop runs.
   for (size_t k = 0; k < exosphereTaskFutures.size(); k++)
-    awaitTask(exosphereTaskFutures[k],
-              "exosphere injection of species " +
-                  std::to_string(numSolarWindSpecies + (int)k));
+    awaitTask(exosphereTaskFutures[k], [&] {
+      return "exosphere injection of species " +
+             std::to_string(numSolarWindSpecies + k);
+    });
 }

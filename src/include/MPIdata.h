@@ -30,67 +30,62 @@ email                : markidis@lanl.gov, lapenta@lanl.gov
 
 #ifndef MPI_DATA_H
 #define MPI_DATA_H
+#include <cstdio>
 #ifndef NO_MPI
 #include <mpi.h>
+
+// Own the translated text for the lifetime of the diagnostic.
+struct MPIErrorText {
+  explicit MPIErrorText(int code);
+  char text[MPI_MAX_ERROR_STRING + 1];
+};
 #endif
-/**
- * MPI Data Structure. This class contains:
- *
- * - rank of process
- * - number of processors
- * - size of communication buffer
- *
- *
- * @date Fri Jun 4 2004
- * @par Copyright:
- * (C) 2004 Los Alamos National Laboratory
- * @author Stefano Markidis, Giovanni Lapenta
- * @version 1.0
- *
- * I made this class a singleton.  It should only be created once,
- * since MPI_Init should be called only once. -Alec
- */
+
+/** Process-wide MPI state. Initialise on the main thread before starting
+ *  workers. Diagnostics may read the cached rank without calling MPI. */
 class MPIdata {
 public:
-  static MPIdata& instance();
-
-private:
-  // disable constructor and destructor of this singleton
-  // by making them private.
-  ~MPIdata() {}
-  MPIdata() {}
-
-public:
-  /** initialize MPI environment */
   static void init(int*, char***);
-  /** close MPI environment */
   static void finalize_mpi();
-  /** finalize and exit with error code */
-  static void exit(int code);
-  /** print MPI data structure */
-  void Print(void);
-  /** MPI status during the communication */
-  // MPI_Status status;
-public:
-  static int get_rank() { return instance().rank; }
-  static int get_nprocs() { return instance().nprocs; }
-  static MPI_Comm get_PicGlobalComm() { return instance().PIC_COMM; }
+  [[noreturn]] static void exit(int code);
+  static void Print();
+  static int get_rank() noexcept { return rank; }
+  static int get_nprocs() noexcept { return nprocs; }
+  static bool onMainThread() noexcept;
+#ifndef NO_MPI
+  // The common case is a single branch. Error translation stays off the
+  // success path, including when rank timing wraps the MPI calls.
+  static void checkMPI(MPI_Comm comm, int error, const char* context,
+                       const char* operation, int count = 0,
+                       const MPI_Status* statuses = nullptr) {
+    if (error != MPI_SUCCESS)
+      abortMPI(comm, error, context, operation, count, statuses);
+  }
+
+  static void waitAll(MPI_Comm comm, const char* context, int count,
+                      MPI_Request* requests,
+                      MPI_Status* statuses = MPI_STATUSES_IGNORE) {
+    if (count != 0)
+      checkMPI(comm, MPI_Waitall(count, requests, statuses), context,
+               "MPI_Waitall", count, statuses);
+  }
+  static MPI_Comm get_PicGlobalComm() noexcept { return PIC_COMM; }
+#endif
 
 private:
-  /*iPIC3D Global Communicator*/
-  static MPI_Comm PIC_COMM;
-  /** rank of the process */
-  static int rank;
-  /** number of processes */
-  static int nprocs;
+  MPIdata() = delete;
+#ifndef NO_MPI
+  [[noreturn]] static void abortMPI(MPI_Comm comm, int error,
+                                    const char* context, const char* operation,
+                                    int count, const MPI_Status* statuses);
 
-  // evidently unused...
-  // char *buffer;
-  // int buffer_size;
+  static MPI_Comm PIC_COMM;
+#endif
+  static int rank;
+  static int nprocs;
 };
 
-#define printf0(first, args...)                                                \
-  if (!MPIdata::get_rank())                                                    \
-    printf(first, ##args);
+#define printf0(...)                                                           \
+  (MPIdata::get_rank() == 0 ? (void)std::printf(__VA_ARGS__) : (void)0)
 
 #endif // MPI_DATA_H

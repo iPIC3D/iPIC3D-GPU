@@ -19,53 +19,64 @@
  * limitations under the License.
  */
 
-#ifndef NO_MPI
-#include <mpi.h>
-#endif
 #include "MPIdata.h"
+#include "errors.h"
 #include "ompdefs.h" // for omp_get_max_threads
-#include <assert.h>
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <thread>
 
-// code to check that init() is called before instance()
-//
-// no need for this to have more than file scope
 int MPIdata::rank = -1;
 int MPIdata::nprocs = -1;
-MPI_Comm MPIdata::PIC_COMM = MPI_COMM_NULL;
-static bool MPIdata_is_initialized = false;
-bool MPIdata_assert_initialized() {
-  assert(MPIdata_is_initialized);
-  return true;
-}
-
-MPIdata& MPIdata::instance() {
-  // This is executed on the first call to check that
-  // MPIdata has first been initialized.
-  static bool check = MPIdata_assert_initialized();
-  static MPIdata* instance = new MPIdata;
-  // After the first call, this is the only line
-  // that is actually executed.
-  return *instance;
-}
-
 static std::thread::id mainThread;
 
-/**
- * std::terminate: an exception that no one catches, on any thread (one of a
- * worker is thrown again by the main thread that waits for the task), or a
- * throwing destructor. It prints the error and ends every rank: a rank that
- * stops alone leaves the others waiting in its collectives. With no handler
- * GCC and Clang call it before unwinding the stack, so no destructor waits on
- * a thread or a collective first (only the frames up to a noexcept function
- * or an OpenMP region are unwound). It builds no string: the error may be a
- * failed allocation (the rethrow takes the emergency pool of the C++ runtime
- * then). MPI_Abort from a worker thread, while the main thread may be in an
- * MPI call, is beyond MPI_THREAD_FUNNELED; Open MPI and MPICH accept it.
- */
+bool MPIdata::onMainThread() noexcept {
+  return std::this_thread::get_id() == mainThread;
+}
+
+#ifndef NO_MPI
+MPI_Comm MPIdata::PIC_COMM = MPI_COMM_NULL;
+
+MPIErrorText::MPIErrorText(int code) {
+  int length = 0;
+  if (MPI_Error_string(code, text, &length) == MPI_SUCCESS && length > 0 &&
+      length <= MPI_MAX_ERROR_STRING)
+    text[length] = '\0';
+  else
+    std::snprintf(text, sizeof(text), "MPI error %d", code);
+}
+
+[[noreturn]] void MPIdata::abortMPI(MPI_Comm comm, int error,
+                                    const char* context, const char* operation,
+                                    int count, const MPI_Status* statuses) {
+  fprintf_fileLine(stderr, "ERROR", __func__, __FILE__, __LINE__,
+                   "%s MPI failure in %s: %s", context, operation,
+                   MPIErrorText(error).text);
+  // MPI_STATUSES_IGNORE can be a non-null sentinel. Only an in-status
+  // failure defines the per-request MPI_ERROR fields.
+  int errorClass;
+  if (statuses && statuses != MPI_STATUSES_IGNORE &&
+      MPI_Error_class(error, &errorClass) == MPI_SUCCESS &&
+      errorClass == MPI_ERR_IN_STATUS) {
+    for (int i = 0; i < count; ++i) {
+      const int code = statuses[i].MPI_ERROR;
+      if (code != MPI_SUCCESS)
+        fprintf_fileLine(stderr, "ERROR", __func__, __FILE__, __LINE__,
+                         "%s request %d: %s", context, i,
+                         code == MPI_ERR_PENDING ? "pending"
+                                                 : MPIErrorText(code).text);
+    }
+  }
+  MPI_Abort(comm, error);
+  std::abort();
+}
+#endif
+
+// An exception escaping a task normally reaches the MPI thread via
+// awaitTask. For an uncaught exception elsewhere, try to stop the other
+// ranks too. MPI_Abort from a secondary thread exceeds MPI_THREAD_FUNNELED.
 [[noreturn]] static void abortAllRanks() {
   const char* error = "std::terminate called";
   // keeps the exception, and so its what(), alive
@@ -79,11 +90,10 @@ static std::thread::id mainThread;
       error = "an exception of unknown type";
     }
   }
-  const bool onMainThread = std::this_thread::get_id() == mainThread;
   std::fflush(stdout);
-  std::fprintf(stderr, "[!] Fatal error on rank %d%s: %s\n",
-               MPIdata::get_rank(),
-               onMainThread ? "" : " (on a secondary thread)", error);
+  std::fprintf(
+      stderr, "[!] Fatal error on rank %d%s: %s\n", MPIdata::get_rank(),
+      MPIdata::onMainThread() ? "" : " (on a secondary thread)", error);
   std::fflush(stderr);
 #ifndef NO_MPI
   int initialized = 0, finalized = 0;
@@ -96,34 +106,35 @@ static std::thread::id mainThread;
 }
 
 void MPIdata::init(int* argc, char*** argv) {
-  assert(!MPIdata_is_initialized);
+  assert(rank == -1);
   mainThread = std::this_thread::get_id();
   std::set_terminate(abortAllRanks);
 
 #ifdef NO_MPI
   rank = 0;
   nprocs = 1;
-#else // NO_MPI
-  /* Initialize the MPI API: only the main thread makes MPI calls, while
-   * the thread pool and OpenMP run others */
+#else
+  constexpr int required = MPI_THREAD_FUNNELED;
   int provided;
-  MPI_Init_thread(argc, argv, MPI_THREAD_FUNNELED, &provided);
+  const int result = MPI_Init_thread(argc, argv, required, &provided);
+  if (result != MPI_SUCCESS)
+    eprintf("MPI_Init_thread failed with code %d", result);
 
-  MPI_Comm_dup(MPI_COMM_WORLD, &PIC_COMM);
-  MPI_Comm_rank(PIC_COMM, &rank);
-  MPI_Comm_size(PIC_COMM, &nprocs);
-  if (rank == 0 && provided < MPI_THREAD_FUNNELED)
+  constexpr char context[] = "MPI initialization";
+  checkMPI(MPI_COMM_WORLD, MPI_Comm_dup(MPI_COMM_WORLD, &PIC_COMM), context,
+           "MPI_Comm_dup");
+  checkMPI(PIC_COMM, MPI_Comm_rank(PIC_COMM, &rank), context, "MPI_Comm_rank");
+  checkMPI(PIC_COMM, MPI_Comm_size(PIC_COMM, &nprocs), context,
+           "MPI_Comm_size");
+  if (rank == 0 && provided < required)
     std::fprintf(stderr,
-                 "[!] Warning: the MPI library gives the thread level %d, "
-                 "below MPI_THREAD_FUNNELED (%d) that this run needs\n",
-                 provided, MPI_THREAD_FUNNELED);
-
-#endif // NO_MPI
-
-  MPIdata_is_initialized = true;
+                 "[!] Warning: MPI thread level %d is below the required "
+                 "MPI_THREAD_FUNNELED (%d)\n",
+                 provided, required);
+#endif
 }
 
-void MPIdata::exit(int code) {
+[[noreturn]] void MPIdata::exit(int code) {
   finalize_mpi();
   ::exit(code);
 }
@@ -134,7 +145,7 @@ void MPIdata::finalize_mpi() {
 #endif
 }
 
-void MPIdata::Print(void) {
+void MPIdata::Print() {
   printf("\n"
          "Number of processes = %d\n"
          "-------------------------\n"
@@ -142,5 +153,3 @@ void MPIdata::Print(void) {
          "-------------------------\n",
          get_nprocs(), omp_get_max_threads());
 }
-
-// extern MPIdata *mpi; // instantiated in iPIC3D.cpp

@@ -20,698 +20,381 @@
  */
 
 #include "Com3DNonblk.h"
+#include "BcFields3D.h"
+#include "BoundaryFaces.h"
+#include "EMfields3D.h"
+#include "Grid3DCU.h"
+#include "MPIdata.h"
+#include "VCtopology3D.h"
+#include <cassert>
+#include <iterator>
 
-// isCenterFlag: 1 communicateCenter; 0 communicateNode
-void NBDerivedHaloComm(int nx, int ny, int nz, double*** vector,
-                       const VirtualTopology3D* vct, EMfields3D* EMf,
-                       bool isCenterFlag, bool isFaceOnlyFlag, bool needInterp,
-                       bool isParticle) {
-  const MPI_Comm comm =
-      isParticle ? vct->getParticleComm() : vct->getFieldComm();
-#ifdef DEBUG
-  MPI_Errhandler_set(comm, MPI_ERRORS_RETURN);
+namespace {
+// At most one receive and one send per face. Edges and corners sharing a
+// neighbour are combined by the derived datatypes. Each wait ends one stage.
+class HaloRequests {
+public:
+  explicit HaloRequests(MPI_Comm comm) : comm_(comm) {
+#ifndef NDEBUG
+    assert(MPIdata::onMainThread());
+    // Diagnostic builds want individual request errors. The Cartesian
+    // communicator is shared with the solver, so restore its handler below.
+    check(MPI_Comm_get_errhandler(comm_, &previous_),
+          "MPI_Comm_get_errhandler");
+    check(MPI_Comm_set_errhandler(comm_, MPI_ERRORS_RETURN),
+          "MPI_Comm_set_errhandler");
 #endif
-  MPI_Status stat[12];
-  MPI_Request reqList[12]; // at most 6 requests x 2 (send recv)
-  int communicationCnt[6] = {0, 0, 0,
-                             0, 0, 0}; // 1 if there communication on that dir
-  int recvcnt = 0, sendcnt = 0;        // request counter
-
-  const int tag_XL = 1, tag_YL = 2, tag_ZL = 3, tag_XR = 4, tag_YR = 5,
-            tag_ZR = 6; // To address same rank as left and right neighbour in
-                        // periodic case
-  const int myrank =
-      isParticle ? vct->getParticleCartesian_rank() : vct->getCartesian_rank();
-  const int right_neighborX =
-      isParticle ? vct->getXright_neighbor_P() : vct->getXright_neighbor();
-  const int left_neighborX =
-      isParticle ? vct->getXleft_neighbor_P() : vct->getXleft_neighbor();
-  const int right_neighborY =
-      isParticle ? vct->getYright_neighbor_P() : vct->getYright_neighbor();
-  const int left_neighborY =
-      isParticle ? vct->getYleft_neighbor_P() : vct->getYleft_neighbor();
-  const int right_neighborZ =
-      isParticle ? vct->getZright_neighbor_P() : vct->getZright_neighbor();
-  const int left_neighborZ =
-      isParticle ? vct->getZleft_neighbor_P() : vct->getZleft_neighbor();
-  bool isCenterDim =
-      (isCenterFlag && !needInterp); // This is to address moment interp use
-                                     // nodes dimension but exchange center face
-  const MPI_Datatype yzFacetype = EMf->getYZFacetype(isCenterDim);
-  const MPI_Datatype xzFacetype = EMf->getXZFacetype(isCenterDim);
-  const MPI_Datatype xyFacetype = EMf->getXYFacetype(isCenterDim);
-  const MPI_Datatype xEdgetype = EMf->getXEdgetype(isCenterDim);
-  const MPI_Datatype yEdgetype = EMf->getYEdgetype(isCenterDim);
-  const MPI_Datatype zEdgetype = EMf->getZEdgetype(isCenterDim);
-  const MPI_Datatype xEdgetype2 = EMf->getXEdgetype2(isCenterDim);
-  const MPI_Datatype yEdgetype2 = EMf->getYEdgetype2(isCenterDim);
-  const MPI_Datatype zEdgetype2 = EMf->getZEdgetype2(isCenterDim);
-  const MPI_Datatype cornertype = EMf->getCornertype(isCenterDim);
-
-  // Face Exchange as long as neighbor exits on that direction
-  // Tag is based on the sender: XL for sender = XR for receiver
-  // Post Recv before Send
-  if (left_neighborX != MPI_PROC_NULL && left_neighborX != myrank) {
-    MPI_Irecv(&vector[0][1][1], 1, yzFacetype, left_neighborX, tag_XR, comm,
-              &reqList[recvcnt++]);
-    communicationCnt[0] = 1;
-  }
-  if (right_neighborX != MPI_PROC_NULL && right_neighborX != myrank) {
-    MPI_Irecv(&vector[nx - 1][1][1], 1, yzFacetype, right_neighborX, tag_XL,
-              comm, &reqList[recvcnt++]);
-    communicationCnt[1] = 1;
-  }
-  if (left_neighborY != MPI_PROC_NULL && left_neighborY != myrank) {
-    MPI_Irecv(&vector[1][0][1], 1, xzFacetype, left_neighborY, tag_YR, comm,
-              &reqList[recvcnt++]);
-    communicationCnt[2] = 1;
-  }
-  if (right_neighborY != MPI_PROC_NULL && right_neighborY != myrank) {
-    MPI_Irecv(&vector[1][ny - 1][1], 1, xzFacetype, right_neighborY, tag_YL,
-              comm, &reqList[recvcnt++]);
-    communicationCnt[3] = 1;
-  }
-  if (left_neighborZ != MPI_PROC_NULL && left_neighborZ != myrank) {
-    MPI_Irecv(&vector[1][1][0], 1, xyFacetype, left_neighborZ, tag_ZR, comm,
-              &reqList[recvcnt++]);
-    communicationCnt[4] = 1;
-  }
-  if (right_neighborZ != MPI_PROC_NULL && right_neighborZ != myrank) {
-    MPI_Irecv(&vector[1][1][nz - 1], 1, xyFacetype, right_neighborZ, tag_ZL,
-              comm, &reqList[recvcnt++]);
-    communicationCnt[5] = 1;
   }
 
-  sendcnt = recvcnt;
+  HaloRequests(const HaloRequests&) = delete;
+  HaloRequests& operator=(const HaloRequests&) = delete;
 
-  // Node copies skip the shared boundary-node plane; center copies do not.
-  const int offset = (isCenterFlag ? 0 : 1);
-  const int xLoSrc = 1 + offset;
-  const int xHiSrc = nx - 2 - offset;
-  const int yLoSrc = 1 + offset;
-  const int yHiSrc = ny - 2 - offset;
-  const int zLoSrc = 1 + offset;
-  const int zHiSrc = nz - 2 - offset;
-
-  if (communicationCnt[0] == 1) {
-    MPI_Isend(&vector[xLoSrc][1][1], 1, yzFacetype, left_neighborX, tag_XL,
-              comm, &reqList[sendcnt++]);
+#ifndef NDEBUG
+  ~HaloRequests() {
+    check(MPI_Comm_set_errhandler(comm_, previous_), "MPI_Comm_set_errhandler");
+    check(MPI_Errhandler_free(&previous_), "MPI_Errhandler_free");
   }
-  if (communicationCnt[1] == 1) {
-    MPI_Isend(&vector[xHiSrc][1][1], 1, yzFacetype, right_neighborX, tag_XR,
-              comm, &reqList[sendcnt++]);
-  }
-  if (communicationCnt[2] == 1) {
-    MPI_Isend(&vector[1][yLoSrc][1], 1, xzFacetype, left_neighborY, tag_YL,
-              comm, &reqList[sendcnt++]);
-  }
-  if (communicationCnt[3] == 1) {
-    MPI_Isend(&vector[1][yHiSrc][1], 1, xzFacetype, right_neighborY, tag_YR,
-              comm, &reqList[sendcnt++]);
-  }
-  if (communicationCnt[4] == 1) {
-    MPI_Isend(&vector[1][1][zLoSrc], 1, xyFacetype, left_neighborZ, tag_ZL,
-              comm, &reqList[sendcnt++]);
-  }
-  if (communicationCnt[5] == 1) {
-    MPI_Isend(&vector[1][1][zHiSrc], 1, xyFacetype, right_neighborZ, tag_ZR,
-              comm, &reqList[sendcnt++]);
-  }
-  assert_eq(recvcnt, sendcnt - recvcnt);
-
-  // Buffer swap if any (done before waiting for receiving msg done to delay
-  // sync)
-  if (right_neighborX == myrank && left_neighborX == myrank) {
-    for (int iy = 1; iy < ny - 1; iy++)
-      for (int iz = 1; iz < nz - 1; iz++) {
-        vector[0][iy][iz] = vector[xHiSrc][iy][iz];
-        vector[nx - 1][iy][iz] = vector[xLoSrc][iy][iz];
-      }
-  }
-  if (right_neighborY == myrank && left_neighborY == myrank) {
-    for (int ix = 1; ix < nx - 1; ix++)
-      for (int iz = 1; iz < nz - 1; iz++) {
-        vector[ix][0][iz] = vector[ix][yHiSrc][iz];
-        vector[ix][ny - 1][iz] = vector[ix][yLoSrc][iz];
-      }
-  }
-  if (right_neighborZ == myrank && left_neighborZ == myrank) {
-    for (int ix = 1; ix < nx - 1; ix++)
-      for (int iy = 1; iy < ny - 1; iy++) {
-        vector[ix][iy][0] = vector[ix][iy][zHiSrc];
-        vector[ix][iy][nz - 1] = vector[ix][iy][zLoSrc];
-      }
-  }
-
-  // Need to finish receiving + sending before edge exchange
-  if (sendcnt > 0) {
-    MPI_Waitall(sendcnt, &reqList[0], &stat[0]);
-    bool stopFlag = false;
-    for (int si = 0; si < sendcnt; si++) {
-      int error_code = stat[si].MPI_ERROR;
-      if (error_code != MPI_SUCCESS) {
-        stopFlag = true;
-#ifdef DEBUG
-        char error_string[100];
-        int length_of_error_string, error_class;
-
-        MPI_Error_class(error_code, &error_class);
-        MPI_Error_string(error_class, error_string, &length_of_error_string);
-        dprintf("MPI_Waitall error at %d  %s\n", si, error_string);
 #endif
-      }
-    }
-    if (stopFlag)
-      exit(EXIT_FAILURE);
+
+  // Describe each transfer once. Post all receives before any sends.
+  // Tags identify the sender's face, including when both peers are the same
+  // rank. Face order pairs each low face with its high face.
+  template <class Transfers>
+  void post(const int (&peer)[kFaces], Transfers transfers) {
+    assert(count_ == 0);
+    transfers([&](Face f, MPI_Datatype type, double* ghost, const double*) {
+      check(MPI_Irecv(ghost, 1, type, peer[f], tag[f ^ 1], comm_, next()),
+            "MPI_Irecv");
+    });
+    transfers([&](Face f, MPI_Datatype type, double*, const double* source) {
+      check(MPI_Isend(source, 1, type, peer[f], tag[f], comm_, next()),
+            "MPI_Isend");
+    });
   }
 
-  if (!isFaceOnlyFlag) {
-
-    // Exchange yEdge only when Z X neighbours exist
-    // if Zleft + Zright, use merged yEdgeType2 to send two edges in one msg
-    // Otherwise, only send one yEdge
-    recvcnt = 0, sendcnt = 0;
-    if (communicationCnt[0] == 1) {
-      if (communicationCnt[4] == 1 && communicationCnt[5] == 1) {
-        MPI_Irecv(&vector[0][1][0], 1, yEdgetype2, left_neighborX, tag_XR, comm,
-                  &reqList[recvcnt++]);
-      } else if (communicationCnt[4] == 1) {
-        MPI_Irecv(&vector[0][1][0], 1, yEdgetype, left_neighborX, tag_XR, comm,
-                  &reqList[recvcnt++]);
-      } else if (communicationCnt[5] == 1) {
-        MPI_Irecv(&vector[0][1][nz - 1], 1, yEdgetype, left_neighborX, tag_XR,
-                  comm, &reqList[recvcnt++]);
-      }
-    }
-    if (communicationCnt[1] == 1) {
-      if (communicationCnt[4] == 1 && communicationCnt[5] == 1) {
-        MPI_Irecv(&vector[nx - 1][1][0], 1, yEdgetype2, right_neighborX, tag_XL,
-                  comm, &reqList[recvcnt++]);
-      } else if (communicationCnt[4] == 1) {
-        MPI_Irecv(&vector[nx - 1][1][0], 1, yEdgetype, right_neighborX, tag_XL,
-                  comm, &reqList[recvcnt++]);
-      } else if (communicationCnt[5] == 1) {
-        MPI_Irecv(&vector[nx - 1][1][nz - 1], 1, yEdgetype, right_neighborX,
-                  tag_XL, comm, &reqList[recvcnt++]);
-      }
-    }
-    // Exchange zEdge only when X Y neighbours exist
-    // if Xleft + Xright, use merged zEdgeType2
-    // Otherwise, only send one zEdge
-    if (communicationCnt[2] == 1) {
-      if (communicationCnt[0] == 1 && communicationCnt[1] == 1) {
-        MPI_Irecv(&vector[0][0][1], 1, zEdgetype2, left_neighborY, tag_YR, comm,
-                  &reqList[recvcnt++]);
-      } else if (communicationCnt[0] == 1) {
-        MPI_Irecv(&vector[0][0][1], 1, zEdgetype, left_neighborY, tag_YR, comm,
-                  &reqList[recvcnt++]);
-      } else if (communicationCnt[1] == 1) {
-        MPI_Irecv(&vector[nx - 1][0][1], 1, zEdgetype, left_neighborY, tag_YR,
-                  comm, &reqList[recvcnt++]);
-      }
-    }
-    if (communicationCnt[3] == 1) {
-      if (communicationCnt[0] == 1 && communicationCnt[1] == 1) {
-        MPI_Irecv(&vector[0][ny - 1][1], 1, zEdgetype2, right_neighborY, tag_YL,
-                  comm, &reqList[recvcnt++]);
-      } else if (communicationCnt[0] == 1) {
-        MPI_Irecv(&vector[0][ny - 1][1], 1, zEdgetype, right_neighborY, tag_YL,
-                  comm, &reqList[recvcnt++]);
-      } else if (communicationCnt[1] == 1) {
-        MPI_Irecv(&vector[nx - 1][ny - 1][1], 1, zEdgetype, right_neighborY,
-                  tag_YL, comm, &reqList[recvcnt++]);
-      }
-    }
-    // Exchange xEdge only when Y Z neighbours exist
-    // if Yleft + Yright exist, use merged xEdgeType2
-    // Otherwise, only send one xEdge
-    if (communicationCnt[4] == 1) {
-      if (communicationCnt[2] == 1 && communicationCnt[3] == 1) {
-        MPI_Irecv(&vector[1][0][0], 1, xEdgetype2, left_neighborZ, tag_ZR, comm,
-                  &reqList[recvcnt++]);
-      } else if (communicationCnt[2] == 1) {
-        MPI_Irecv(&vector[1][0][0], 1, xEdgetype, left_neighborZ, tag_ZR, comm,
-                  &reqList[recvcnt++]);
-      } else if (communicationCnt[3] == 1) {
-        MPI_Irecv(&vector[1][ny - 1][0], 1, xEdgetype, left_neighborZ, tag_ZR,
-                  comm, &reqList[recvcnt++]);
-      }
-    }
-    if (communicationCnt[5] == 1) {
-      if (communicationCnt[2] == 1 && communicationCnt[3] == 1) {
-        MPI_Irecv(&vector[1][0][nz - 1], 1, xEdgetype2, right_neighborZ, tag_ZL,
-                  comm, &reqList[recvcnt++]);
-      } else if (communicationCnt[2] == 1) {
-        MPI_Irecv(&vector[1][0][nz - 1], 1, xEdgetype, right_neighborZ, tag_ZL,
-                  comm, &reqList[recvcnt++]);
-      } else if (communicationCnt[3] == 1) {
-        MPI_Irecv(&vector[1][ny - 1][nz - 1], 1, xEdgetype, right_neighborZ,
-                  tag_ZL, comm, &reqList[recvcnt++]);
-      }
-    }
-
-    sendcnt = recvcnt;
-
-    if (communicationCnt[0] == 1) {
-      if (communicationCnt[4] == 1 && communicationCnt[5] == 1) {
-        MPI_Isend(&vector[xLoSrc][1][0], 1, yEdgetype2, left_neighborX, tag_XL,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[4] == 1) {
-        MPI_Isend(&vector[xLoSrc][1][0], 1, yEdgetype, left_neighborX, tag_XL,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[5] == 1) {
-        MPI_Isend(&vector[xLoSrc][1][nz - 1], 1, yEdgetype, left_neighborX,
-                  tag_XL, comm, &reqList[sendcnt++]);
-      }
-    }
-    if (communicationCnt[1] == 1) {
-      if (communicationCnt[4] == 1 && communicationCnt[5] == 1) {
-        MPI_Isend(&vector[xHiSrc][1][0], 1, yEdgetype2, right_neighborX, tag_XR,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[4] == 1) {
-        MPI_Isend(&vector[xHiSrc][1][0], 1, yEdgetype, right_neighborX, tag_XR,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[5] == 1) {
-        MPI_Isend(&vector[xHiSrc][1][nz - 1], 1, yEdgetype, right_neighborX,
-                  tag_XR, comm, &reqList[sendcnt++]);
-      }
-    }
-    if (communicationCnt[2] == 1) {
-      if (communicationCnt[0] == 1 && communicationCnt[1] == 1) {
-        MPI_Isend(&vector[0][yLoSrc][1], 1, zEdgetype2, left_neighborY, tag_YL,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[0] == 1) {
-        MPI_Isend(&vector[0][yLoSrc][1], 1, zEdgetype, left_neighborY, tag_YL,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[1] == 1) {
-        MPI_Isend(&vector[nx - 1][yLoSrc][1], 1, zEdgetype, left_neighborY,
-                  tag_YL, comm, &reqList[sendcnt++]);
-      }
-    }
-    if (communicationCnt[3] == 1) {
-      if (communicationCnt[0] == 1 && communicationCnt[1] == 1) {
-        MPI_Isend(&vector[0][yHiSrc][1], 1, zEdgetype2, right_neighborY, tag_YR,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[0] == 1) {
-        MPI_Isend(&vector[0][yHiSrc][1], 1, zEdgetype, right_neighborY, tag_YR,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[1] == 1) {
-        MPI_Isend(&vector[nx - 1][yHiSrc][1], 1, zEdgetype, right_neighborY,
-                  tag_YR, comm, &reqList[sendcnt++]);
-      }
-    }
-    if (communicationCnt[4] == 1) {
-      if (communicationCnt[2] == 1 && communicationCnt[3] == 1) {
-        MPI_Isend(&vector[1][0][zLoSrc], 1, xEdgetype2, left_neighborZ, tag_ZL,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[2] == 1) {
-        MPI_Isend(&vector[1][0][zLoSrc], 1, xEdgetype, left_neighborZ, tag_ZL,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[3] == 1) {
-        MPI_Isend(&vector[1][ny - 1][zLoSrc], 1, xEdgetype, left_neighborZ,
-                  tag_ZL, comm, &reqList[sendcnt++]);
-      }
-    }
-    if (communicationCnt[5] == 1) {
-      if (communicationCnt[2] == 1 && communicationCnt[3] == 1) {
-        MPI_Isend(&vector[1][0][zHiSrc], 1, xEdgetype2, right_neighborZ, tag_ZR,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[2] == 1) {
-        MPI_Isend(&vector[1][0][zHiSrc], 1, xEdgetype, right_neighborZ, tag_ZR,
-                  comm, &reqList[sendcnt++]);
-      } else if (communicationCnt[3] == 1) {
-        MPI_Isend(&vector[1][ny - 1][zHiSrc], 1, xEdgetype, right_neighborZ,
-                  tag_ZR, comm, &reqList[sendcnt++]);
-      }
-    }
-
-    assert_eq(recvcnt, sendcnt - recvcnt);
-
-    // Swap Local Edges
-    if (right_neighborX == myrank && left_neighborX == myrank) {
-      if (right_neighborZ != MPI_PROC_NULL) {
-        for (int iy = 1; iy < ny - 1; iy++) {
-          vector[0][iy][nz - 1] = vector[xHiSrc][iy][nz - 1];
-          vector[nx - 1][iy][nz - 1] = vector[xLoSrc][iy][nz - 1];
-        }
-      }
-      if (left_neighborZ != MPI_PROC_NULL) {
-        for (int iy = 1; iy < ny - 1; iy++) {
-          vector[0][iy][0] = vector[xHiSrc][iy][0];
-          vector[nx - 1][iy][0] = vector[xLoSrc][iy][0];
-        }
-      }
-      if (right_neighborY != MPI_PROC_NULL) {
-        for (int iz = 1; iz < nz - 1; iz++) {
-          vector[0][ny - 1][iz] = vector[xHiSrc][ny - 1][iz];
-          vector[nx - 1][ny - 1][iz] = vector[xLoSrc][ny - 1][iz];
-        }
-      }
-      if (left_neighborY != MPI_PROC_NULL) {
-        for (int iz = 1; iz < nz - 1; iz++) {
-          vector[0][0][iz] = vector[xHiSrc][0][iz];
-          vector[nx - 1][0][iz] = vector[xLoSrc][0][iz];
-        }
-      }
-    }
-    if (right_neighborY == myrank && left_neighborY == myrank) {
-      if (right_neighborX != MPI_PROC_NULL) {
-        for (int iz = 1; iz < nz - 1; iz++) {
-          vector[nx - 1][0][iz] = vector[nx - 1][yHiSrc][iz];
-          vector[nx - 1][ny - 1][iz] = vector[nx - 1][yLoSrc][iz];
-        }
-      }
-      if (left_neighborX != MPI_PROC_NULL) {
-        for (int iz = 1; iz < nz - 1; iz++) {
-          vector[0][0][iz] = vector[0][yHiSrc][iz];
-          vector[0][ny - 1][iz] = vector[0][yLoSrc][iz];
-        }
-      }
-      if (right_neighborZ != MPI_PROC_NULL) {
-        for (int ix = 1; ix < nx - 1; ix++) {
-          vector[ix][0][nz - 1] = vector[ix][yHiSrc][nz - 1];
-          vector[ix][ny - 1][nz - 1] = vector[ix][yLoSrc][nz - 1];
-        }
-      }
-      if (left_neighborZ != MPI_PROC_NULL) {
-        for (int ix = 1; ix < nx - 1; ix++) {
-          vector[ix][0][0] = vector[ix][yHiSrc][0];
-          vector[ix][ny - 1][0] = vector[ix][yLoSrc][0];
-        }
-      }
-    }
-
-    if (right_neighborZ == myrank && left_neighborZ == myrank) {
-      if (right_neighborY != MPI_PROC_NULL) {
-        for (int ix = 1; ix < nx - 1; ix++) {
-          vector[ix][ny - 1][0] = vector[ix][ny - 1][zHiSrc];
-          vector[ix][ny - 1][nz - 1] = vector[ix][ny - 1][zLoSrc];
-        }
-      }
-      if (left_neighborY != MPI_PROC_NULL) {
-        for (int ix = 1; ix < nx - 1; ix++) {
-          vector[ix][0][0] = vector[ix][0][zHiSrc];
-          vector[ix][0][nz - 1] = vector[ix][0][zLoSrc];
-        }
-      }
-      if (right_neighborX != MPI_PROC_NULL) {
-        for (int iy = 1; iy < ny - 1; iy++) {
-          vector[nx - 1][iy][0] = vector[nx - 1][iy][zHiSrc];
-          vector[nx - 1][iy][nz - 1] = vector[nx - 1][iy][zLoSrc];
-        }
-      }
-      if (left_neighborX != MPI_PROC_NULL) {
-        for (int iy = 1; iy < ny - 1; iy++) {
-          vector[0][iy][0] = vector[0][iy][zHiSrc];
-          vector[0][iy][nz - 1] = vector[0][iy][zLoSrc];
-        }
-      }
-    }
-    // Need to finish receiving edges for corner exchange
-    if (sendcnt > 0) {
-      MPI_Waitall(sendcnt, &reqList[0], &stat[0]);
-      bool stopFlag = false;
-      for (int si = 0; si < sendcnt; si++) {
-        int error_code = stat[si].MPI_ERROR;
-        if (error_code != MPI_SUCCESS) {
-          stopFlag = true;
-#ifdef DEBUG
-          char error_string[100];
-          int length_of_error_string, error_class;
-
-          MPI_Error_class(error_code, &error_class);
-          MPI_Error_string(error_class, error_string, &length_of_error_string);
-          dprintf("MPI_Waitall error at %d  %s\n", si, error_string);
-#endif
-        }
-      }
-      if (stopFlag)
-        exit(EXIT_FAILURE);
-      ;
-    }
-
-    // Corner Exchange only needed if XYZ neighbours all exist
-    // 4 corners communicated in one message
-    // Assume Non-periodic will be handled in BC
-    // Define corner types for X communication
-    recvcnt = 0, sendcnt = 0;
-    if ((communicationCnt[2] == 1 || communicationCnt[3] == 1) &&
-        (communicationCnt[4] == 1 || communicationCnt[5] == 1)) {
-      // if XLeft exists, send 4 corners to XLeft
-      if (communicationCnt[0] == 1) {
-        MPI_Irecv(&vector[0][0][0], 1, cornertype, left_neighborX, tag_XR, comm,
-                  &reqList[recvcnt++]);
-      }
-      // if XRight exist
-      if (communicationCnt[1] == 1) {
-        MPI_Irecv(&vector[nx - 1][0][0], 1, cornertype, right_neighborX, tag_XL,
-                  comm, &reqList[recvcnt++]);
-      }
-
-      sendcnt = recvcnt;
-
-      if (communicationCnt[0] == 1) {
-        MPI_Isend(&vector[xLoSrc][0][0], 1, cornertype, left_neighborX, tag_XL,
-                  comm, &reqList[sendcnt++]);
-      }
-      if (communicationCnt[1] == 1) {
-        MPI_Isend(&vector[xHiSrc][0][0], 1, cornertype, right_neighborX, tag_XR,
-                  comm, &reqList[sendcnt++]);
-      }
-    }
-
-    assert_eq(recvcnt, sendcnt - recvcnt);
-
-    // Delay local data copy
-    if (left_neighborX == myrank && right_neighborX == myrank) {
-      if ((left_neighborY != MPI_PROC_NULL) &&
-          (left_neighborZ != MPI_PROC_NULL)) {
-        vector[0][0][0] = vector[xHiSrc][0][0];
-        vector[nx - 1][0][0] = vector[xLoSrc][0][0];
-      }
-      if ((left_neighborY != MPI_PROC_NULL) &&
-          (right_neighborZ != MPI_PROC_NULL)) {
-        vector[0][0][nz - 1] = vector[xHiSrc][0][nz - 1];
-        vector[nx - 1][0][nz - 1] = vector[xLoSrc][0][nz - 1];
-      }
-      if ((right_neighborY != MPI_PROC_NULL) &&
-          (left_neighborZ != MPI_PROC_NULL)) {
-        vector[0][ny - 1][0] = vector[xHiSrc][ny - 1][0];
-        vector[nx - 1][ny - 1][0] = vector[xLoSrc][ny - 1][0];
-      }
-      if ((right_neighborY != MPI_PROC_NULL) &&
-          (right_neighborZ != MPI_PROC_NULL)) {
-        vector[0][ny - 1][nz - 1] = vector[xHiSrc][ny - 1][nz - 1];
-        vector[nx - 1][ny - 1][nz - 1] = vector[xLoSrc][ny - 1][nz - 1];
-      }
-    } else if (left_neighborY == myrank && right_neighborY == myrank) {
-      if ((left_neighborX != MPI_PROC_NULL) &&
-          (left_neighborZ != MPI_PROC_NULL)) {
-        vector[0][0][0] = vector[0][yHiSrc][0];
-        vector[0][ny - 1][0] = vector[0][yLoSrc][0];
-      }
-      if ((left_neighborX != MPI_PROC_NULL) &&
-          (right_neighborZ != MPI_PROC_NULL)) {
-        vector[0][0][nz - 1] = vector[0][yHiSrc][nz - 1];
-        vector[0][ny - 1][nz - 1] = vector[0][yLoSrc][nz - 1];
-      }
-      if ((right_neighborX != MPI_PROC_NULL) &&
-          (left_neighborZ != MPI_PROC_NULL)) {
-        vector[nx - 1][0][0] = vector[nx - 1][yHiSrc][0];
-        vector[nx - 1][ny - 1][0] = vector[nx - 1][yLoSrc][0];
-      }
-      if ((right_neighborX != MPI_PROC_NULL) &&
-          (right_neighborZ != MPI_PROC_NULL)) {
-        vector[nx - 1][0][nz - 1] = vector[nx - 1][yHiSrc][nz - 1];
-        vector[nx - 1][ny - 1][nz - 1] = vector[nx - 1][yLoSrc][nz - 1];
-      }
-    } else if (left_neighborZ == myrank && right_neighborZ == myrank) {
-      if ((left_neighborY != MPI_PROC_NULL) &&
-          (left_neighborX != MPI_PROC_NULL)) {
-        vector[0][0][0] = vector[0][0][zHiSrc];
-        vector[0][0][nz - 1] = vector[0][0][zLoSrc];
-      }
-
-      if ((left_neighborY != MPI_PROC_NULL) &&
-          (right_neighborX != MPI_PROC_NULL)) {
-        vector[nx - 1][0][0] = vector[nx - 1][0][zHiSrc];
-        vector[nx - 1][0][nz - 1] = vector[nx - 1][0][zLoSrc];
-      }
-
-      if ((right_neighborY != MPI_PROC_NULL) &&
-          (left_neighborX != MPI_PROC_NULL)) {
-        vector[0][ny - 1][0] = vector[0][ny - 1][zHiSrc];
-        vector[0][ny - 1][nz - 1] = vector[0][ny - 1][zLoSrc];
-      }
-
-      if ((right_neighborY != MPI_PROC_NULL) &&
-          (right_neighborX != MPI_PROC_NULL)) {
-        vector[nx - 1][ny - 1][0] = vector[nx - 1][ny - 1][zHiSrc];
-        vector[nx - 1][ny - 1][nz - 1] = vector[nx - 1][ny - 1][zLoSrc];
-      }
-    }
-
-    if (sendcnt > 0) {
-      MPI_Waitall(sendcnt, &reqList[0], &stat[0]);
-      bool stopFlag = false;
-      for (int si = 0; si < sendcnt; si++) {
-        int error_code = stat[si].MPI_ERROR;
-        if (error_code != MPI_SUCCESS) {
-          stopFlag = true;
-#ifdef DEBUG
-          char error_string[100];
-          int length_of_error_string, error_class;
-
-          MPI_Error_class(error_code, &error_class);
-          MPI_Error_string(error_class, error_string, &length_of_error_string);
-          dprintf("MPI_Waitall error at %d  %s\n", si, error_string);
-#endif
-        }
-      }
-      if (stopFlag)
-        exit(EXIT_FAILURE);
-    }
+  void wait(const char* stage) {
+    MPI_Status statuses[capacity];
+    MPIdata::waitAll(comm_, stage, count_, requests_, statuses);
+    count_ = 0;
   }
 
-  // if this is NodeInterpolation operation
-  if (needInterp) {
-    addFace(nx, ny, nz, vector, vct);
+private:
+  MPI_Request* next() {
+    assert(count_ < capacity);
+    return &requests_[count_++];
+  }
 
-    addEdgeZ(nx, ny, nz, vector, vct);
-    addEdgeY(nx, ny, nz, vector, vct);
-    addEdgeX(nx, ny, nz, vector, vct);
+  void check(int error, const char* operation) {
+    MPIdata::checkMPI(comm_, error, "host halo", operation);
+  }
 
-    addCorner(nx, ny, nz, vector, vct);
+  static constexpr int tag[kFaces] = {1, 4, 2, 5, 3, 6};
+  static constexpr int capacity = 2 * kFaces;
+  MPI_Comm comm_;
+  MPI_Request requests_[capacity];
+  int count_ = 0;
+#ifndef NDEBUG
+  MPI_Errhandler previous_;
+#endif
+};
+
+void checkType(int status, const char* operation) {
+  MPIdata::checkMPI(MPI_COMM_WORLD, status, "host halo types", operation);
+}
+} // namespace
+
+std::array<int, 3> halo::Geometry::extents(const Grid& grid) const {
+  if (cells)
+    return {grid.getNXC(), grid.getNYC(), grid.getNZC()};
+  return {grid.getNXN(), grid.getNYN(), grid.getNZN()};
+}
+
+// All arrays have one ghost plane per side and contiguous Z rows.
+// Use MPI_Aint before multiplying dimensions, even for large byte strides.
+halo::HostExchange::Types::Types(const std::array<int, 3>& extents) {
+  const auto [nx, ny, nz] = extents;
+  constexpr MPI_Aint cell = sizeof(double);
+  const MPI_Aint row = nz * cell;
+  const MPI_Aint plane = ny * row;
+  const auto vector = [&](Type type, int count, int block, MPI_Aint stride,
+                          MPI_Datatype base = MPI_DOUBLE) {
+    checkType(
+        MPI_Type_create_hvector(count, block, stride, base, &handle[type]),
+        "MPI_Type_create_hvector");
+  };
+
+  vector(EdgeX, nx - 2, 1, plane);
+  vector(EdgeY, ny - 2, 1, row);
+  checkType(MPI_Type_contiguous(nz - 2, MPI_DOUBLE, &handle[EdgeZ]),
+            "MPI_Type_contiguous");
+
+  vector(FaceX, ny - 2, nz - 2, row);
+  vector(FaceY, nx - 2, nz - 2, plane);
+  vector(FaceZ, nx - 2, 1, plane, handle[EdgeY]);
+
+  // A pair spans the low and high ghost planes of the transverse axis.
+  vector(PairX, 2, 1, (ny - 1) * row, handle[EdgeX]);
+  vector(PairY, 2, 1, (nz - 1) * cell, handle[EdgeY]);
+  vector(PairZ, 2, nz - 2, (nx - 1) * plane);
+  const MPI_Aint offsets[] = {0, row - cell, plane - row, plane - cell};
+  checkType(MPI_Type_create_hindexed_block(std::size(offsets), 1, offsets,
+                                           MPI_DOUBLE, &handle[Corners]),
+            "MPI_Type_create_hindexed_block");
+  for (auto& type : handle)
+    checkType(MPI_Type_commit(&type), "MPI_Type_commit");
+}
+
+halo::HostExchange::Types::~Types() {
+  for (auto& type : handle)
+    checkType(MPI_Type_free(&type), "MPI_Type_free");
+}
+
+halo::HostExchange::HostExchange(const Grid& grid)
+    : centers_(Centers.extents(grid)), nodes_(Nodes.extents(grid)) {}
+
+// Each stage posts remote transfers, copies periodic ghosts on this rank,
+// then waits before the next stage reads those ghosts.
+void halo::HostExchange::exchange(int nx, int ny, int nz, double*** vector,
+                                  const VirtualTopology3D& topology,
+                                  Geometry geometry, Stencil stencil,
+                                  GridKind kind) const {
+  const auto grid = topology.cartesian(kind == GridKind::Particle);
+  HaloRequests requests(grid.comm);
+  const auto& peer = grid.neighbours;
+  const auto remote = [&](Face f) {
+    return peer[f] != MPI_PROC_NULL && peer[f] != grid.rank;
+  };
+  const bool xLo = remote(FACE_XL), xHi = remote(FACE_XR);
+  const bool yLo = remote(FACE_YL), yHi = remote(FACE_YR);
+  const bool zLo = remote(FACE_ZL), zHi = remote(FACE_ZR);
+  const bool localX = peer[FACE_XL] == grid.rank && peer[FACE_XR] == grid.rank;
+  const bool localY = peer[FACE_YL] == grid.rank && peer[FACE_YR] == grid.rank;
+  const bool localZ = peer[FACE_ZL] == grid.rank && peer[FACE_ZR] == grid.rank;
+
+  const auto& types = (geometry.cells ? centers_ : nodes_).handle;
+  const int loSrc = geometry.lowSource();
+  const int xHiSrc = geometry.highSource(nx);
+  const int yHiSrc = geometry.highSource(ny);
+  const int zHiSrc = geometry.highSource(nz);
+
+  // Copy both periodic ghosts from the opposite interior planes. The same
+  // rule applies to faces, edges and corners.
+  const auto copyX = [&](int y, int z) {
+    vector[0][y][z] = vector[xHiSrc][y][z];
+    vector[nx - 1][y][z] = vector[loSrc][y][z];
+  };
+  const auto copyY = [&](int x, int z) {
+    vector[x][0][z] = vector[x][yHiSrc][z];
+    vector[x][ny - 1][z] = vector[x][loSrc][z];
+  };
+  const auto copyZ = [&](int x, int y) {
+    vector[x][y][0] = vector[x][y][zHiSrc];
+    vector[x][y][nz - 1] = vector[x][y][loSrc];
+  };
+
+  requests.post(peer, [&](auto transfer) {
+    if (xLo)
+      transfer(FACE_XL, types[FaceX], &vector[0][1][1], &vector[loSrc][1][1]);
+    if (xHi)
+      transfer(FACE_XR, types[FaceX], &vector[nx - 1][1][1],
+               &vector[xHiSrc][1][1]);
+    if (yLo)
+      transfer(FACE_YL, types[FaceY], &vector[1][0][1], &vector[1][loSrc][1]);
+    if (yHi)
+      transfer(FACE_YR, types[FaceY], &vector[1][ny - 1][1],
+               &vector[1][yHiSrc][1]);
+    if (zLo)
+      transfer(FACE_ZL, types[FaceZ], &vector[1][1][0], &vector[1][1][loSrc]);
+    if (zHi)
+      transfer(FACE_ZR, types[FaceZ], &vector[1][1][nz - 1],
+               &vector[1][1][zHiSrc]);
+  });
+
+  if (localX)
+    for (int y = 1; y < ny - 1; ++y)
+      for (int z = 1; z < nz - 1; ++z)
+        copyX(y, z);
+  if (localY)
+    for (int x = 1; x < nx - 1; ++x)
+      for (int z = 1; z < nz - 1; ++z)
+        copyY(x, z);
+  if (localZ)
+    for (int x = 1; x < nx - 1; ++x)
+      for (int y = 1; y < ny - 1; ++y)
+        copyZ(x, y);
+
+  requests.wait("host halo faces");
+
+  if (stencil == Stencil::Full) {
+    // Each neighbour carries one or two parallel edges. A pair starts
+    // at the low plane and the derived type spans both transverse planes.
+    const int x = xLo ? 0 : nx - 1;
+    const int y = yLo ? 0 : ny - 1;
+    const int z = zLo ? 0 : nz - 1;
+    const auto alongY = types[zLo && zHi ? PairY : EdgeY];
+    const auto alongZ = types[xLo && xHi ? PairZ : EdgeZ];
+    const auto alongX = types[yLo && yHi ? PairX : EdgeX];
+    requests.post(peer, [&](auto transfer) {
+      if (zLo || zHi) {
+        if (xLo)
+          transfer(FACE_XL, alongY, &vector[0][1][z], &vector[loSrc][1][z]);
+        if (xHi)
+          transfer(FACE_XR, alongY, &vector[nx - 1][1][z],
+                   &vector[xHiSrc][1][z]);
+      }
+      if (xLo || xHi) {
+        if (yLo)
+          transfer(FACE_YL, alongZ, &vector[x][0][1], &vector[x][loSrc][1]);
+        if (yHi)
+          transfer(FACE_YR, alongZ, &vector[x][ny - 1][1],
+                   &vector[x][yHiSrc][1]);
+      }
+      if (yLo || yHi) {
+        if (zLo)
+          transfer(FACE_ZL, alongX, &vector[1][y][0], &vector[1][y][loSrc]);
+        if (zHi)
+          transfer(FACE_ZR, alongX, &vector[1][y][nz - 1],
+                   &vector[1][y][zHiSrc]);
+      }
+    });
+
+    // A transverse plane may belong to a physical boundary. Only copy
+    // planes populated by the preceding exchange.
+    const auto forSides = [&](Face low, int n, auto visit) {
+      if (peer[low] != MPI_PROC_NULL)
+        visit(0);
+      if (peer[low + 1] != MPI_PROC_NULL)
+        visit(n - 1);
+    };
+    const auto copyEdges = [&](Face first, int m, Face second, int n,
+                               auto copy) {
+      forSides(second, n, [&](int j) {
+        for (int i = 1; i < m - 1; ++i)
+          copy(i, j);
+      });
+      forSides(first, m, [&](int i) {
+        for (int j = 1; j < n - 1; ++j)
+          copy(i, j);
+      });
+    };
+    if (localX)
+      copyEdges(FACE_YL, ny, FACE_ZL, nz, copyX);
+    if (localY)
+      copyEdges(FACE_XL, nx, FACE_ZL, nz, copyY);
+    if (localZ)
+      copyEdges(FACE_XL, nx, FACE_YL, ny, copyZ);
+    requests.wait("host halo edges");
+
+    // One X transfer covers all four corners of a plane.
+    if ((yLo || yHi) && (zLo || zHi)) {
+      const auto corners = types[Corners];
+      requests.post(peer, [&](auto transfer) {
+        if (xLo)
+          transfer(FACE_XL, corners, &vector[0][0][0], &vector[loSrc][0][0]);
+        if (xHi)
+          transfer(FACE_XR, corners, &vector[nx - 1][0][0],
+                   &vector[xHiSrc][0][0]);
+      });
+    }
+
+    // One periodic axis suffices. Its source edges already include any
+    // other periodic axes.
+    const auto copyCorners = [&](Face first, int m, Face second, int n,
+                                 auto copy) {
+      forSides(first, m,
+               [&](int i) { forSides(second, n, [&](int j) { copy(i, j); }); });
+    };
+    if (localX)
+      copyCorners(FACE_YL, ny, FACE_ZL, nz, copyX);
+    else if (localY)
+      copyCorners(FACE_XL, nx, FACE_ZL, nz, copyY);
+    else if (localZ)
+      copyCorners(FACE_XL, nx, FACE_YL, ny, copyZ);
+
+    requests.wait("host halo corners");
   }
 }
 
-void communicateNodeBC(int nx, int ny, int nz, arr3_double _vector,
-                       int bcFaceXrght, int bcFaceXleft, int bcFaceYrght,
-                       int bcFaceYleft, int bcFaceZrght, int bcFaceZleft,
-                       const VirtualTopology3D* vct, EMfields3D* EMf) {
-  double*** vector = _vector.fetch_arr3();
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, false, false, false, false);
+namespace {
+using halo::GridKind;
+using halo::Stencil;
 
-  // ////////////////////////////////////////////////////////////////////////
-  // ///////////////// APPLY the boundary conditions ////////////////////////
-  // ////////////////////////////////////////////////////////////////////////
-  BCface(nx, ny, nz, vector, bcFaceXrght, bcFaceXleft, bcFaceYrght, bcFaceYleft,
-         bcFaceZrght, bcFaceZleft, vct);
+void exchangeWithBC(int nx, int ny, int nz, double*** field, int xr, int xl,
+                    int yr, int yl, int zr, int zl,
+                    const VirtualTopology3D* vct, EMfields3D* fields,
+                    halo::Geometry geometry, Stencil stencil, GridKind kind) {
+  fields->hostHalo().exchange(nx, ny, nz, field, *vct, geometry, stencil, kind);
+  if (kind == GridKind::Particle)
+    BCface_P(nx, ny, nz, field, xr, xl, yr, yl, zr, zl, vct);
+  else
+    BCface(nx, ny, nz, field, xr, xl, yr, yl, zr, zl, vct);
+}
+} // namespace
+
+void communicateNodeBC(int nx, int ny, int nz, arr3_double field, int xr,
+                       int xl, int yr, int yl, int zr, int zl,
+                       const VirtualTopology3D* vct, EMfields3D* fields) {
+  exchangeWithBC(nx, ny, nz, field.fetch_arr3(), xr, xl, yr, yl, zr, zl, vct,
+                 fields, halo::Nodes, Stencil::Full, GridKind::Field);
 }
 
-void communicateNodeBoxStencilBC(int nx, int ny, int nz, arr3_double _vector,
-                                 int bcFaceXrght, int bcFaceXleft,
-                                 int bcFaceYrght, int bcFaceYleft,
-                                 int bcFaceZrght, int bcFaceZleft,
+void communicateNodeBC_P(int nx, int ny, int nz, arr3_double field, int xr,
+                         int xl, int yr, int yl, int zr, int zl,
+                         const VirtualTopology3D* vct, EMfields3D* fields) {
+  exchangeWithBC(nx, ny, nz, field.fetch_arr3(), xr, xl, yr, yl, zr, zl, vct,
+                 fields, halo::Nodes, Stencil::Full, GridKind::Particle);
+}
+
+void communicateNodeBoxStencilBC(int nx, int ny, int nz, arr3_double field,
+                                 int xr, int xl, int yr, int yl, int zr, int zl,
                                  const VirtualTopology3D* vct,
-                                 EMfields3D* EMf) {
-
-  double*** vector = _vector.fetch_arr3();
-
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, false, true, false, false);
-
-  // ////////////////////////////////////////////////////////////////////////
-  // ///////////////// APPLY the boundary conditions ////////////////////////
-  // ////////////////////////////////////////////////////////////////////////
-  BCface(nx, ny, nz, vector, bcFaceXrght, bcFaceXleft, bcFaceYrght, bcFaceYleft,
-         bcFaceZrght, bcFaceZleft, vct);
+                                 EMfields3D* fields) {
+  exchangeWithBC(nx, ny, nz, field.fetch_arr3(), xr, xl, yr, yl, zr, zl, vct,
+                 fields, halo::Nodes, Stencil::Faces, GridKind::Field);
 }
 
-void communicateNodeBoxStencilBC_P(int nx, int ny, int nz, arr3_double _vector,
-                                   int bcFaceXrght, int bcFaceXleft,
-                                   int bcFaceYrght, int bcFaceYleft,
-                                   int bcFaceZrght, int bcFaceZleft,
-                                   const VirtualTopology3D* vct,
-                                   EMfields3D* EMf) {
-
-  double*** vector = _vector.fetch_arr3();
-
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, false, true, false, true);
-
-  // ////////////////////////////////////////////////////////////////////////
-  // ///////////////// APPLY the boundary conditions ////////////////////////
-  // ////////////////////////////////////////////////////////////////////////
-  BCface_P(nx, ny, nz, vector, bcFaceXrght, bcFaceXleft, bcFaceYrght,
-           bcFaceYleft, bcFaceZrght, bcFaceZleft, vct);
+void communicateNodeBoxStencilBC_P(int nx, int ny, int nz, arr3_double field,
+                                   int xr, int xl, int yr, int yl, int zr,
+                                   int zl, const VirtualTopology3D* vct,
+                                   EMfields3D* fields) {
+  exchangeWithBC(nx, ny, nz, field.fetch_arr3(), xr, xl, yr, yl, zr, zl, vct,
+                 fields, halo::Nodes, Stencil::Faces, GridKind::Particle);
 }
 
-void communicateNodeBC_P(int nx, int ny, int nz, arr3_double _vector,
-                         int bcFaceXrght, int bcFaceXleft, int bcFaceYrght,
-                         int bcFaceYleft, int bcFaceZrght, int bcFaceZleft,
-                         const VirtualTopology3D* vct, EMfields3D* EMf) {
-  double*** vector = _vector.fetch_arr3();
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, false, false, false, true);
+void communicateCenterBC(int nx, int ny, int nz, arr3_double field, int xr,
+                         int xl, int yr, int yl, int zr, int zl,
+                         const VirtualTopology3D* vct, EMfields3D* fields) {
+  exchangeWithBC(nx, ny, nz, field.fetch_arr3(), xr, xl, yr, yl, zr, zl, vct,
+                 fields, halo::Centers, Stencil::Full, GridKind::Field);
+}
 
-  // ////////////////////////////////////////////////////////////////////////
-  // ///////////////// APPLY the boundary conditions ////////////////////////
-  // ////////////////////////////////////////////////////////////////////////
-  BCface_P(nx, ny, nz, vector, bcFaceXrght, bcFaceXleft, bcFaceYrght,
-           bcFaceYleft, bcFaceZrght, bcFaceZleft, vct);
+void communicateCenterBC_P(int nx, int ny, int nz, arr3_double field, int xr,
+                           int xl, int yr, int yl, int zr, int zl,
+                           const VirtualTopology3D* vct, EMfields3D* fields) {
+  exchangeWithBC(nx, ny, nz, field.fetch_arr3(), xr, xl, yr, yl, zr, zl, vct,
+                 fields, halo::Centers, Stencil::Full, GridKind::Particle);
+}
+
+void communicateCenterBoxStencilBC(int nx, int ny, int nz, arr3_double field,
+                                   int xr, int xl, int yr, int yl, int zr,
+                                   int zl, const VirtualTopology3D* vct,
+                                   EMfields3D* fields) {
+  exchangeWithBC(nx, ny, nz, field.fetch_arr3(), xr, xl, yr, yl, zr, zl, vct,
+                 fields, halo::Centers, Stencil::Faces, GridKind::Field);
+}
+
+void communicateCenterBoxStencilBC_P(int nx, int ny, int nz, arr3_double field,
+                                     int xr, int xl, int yr, int yl, int zr,
+                                     int zl, const VirtualTopology3D* vct,
+                                     EMfields3D* fields) {
+  exchangeWithBC(nx, ny, nz, field.fetch_arr3(), xr, xl, yr, yl, zr, zl, vct,
+                 fields, halo::Centers, Stencil::Faces, GridKind::Particle);
 }
 
 void communicateNode_P(int nx, int ny, int nz, double*** vector,
-                       const VirtualTopology3D* vct, EMfields3D* EMf) {
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, false, false, false, true);
-}
-
-void communicateCenterBC(int nx, int ny, int nz, arr3_double _vector,
-                         int bcFaceXrght, int bcFaceXleft, int bcFaceYrght,
-                         int bcFaceYleft, int bcFaceZrght, int bcFaceZleft,
-                         const VirtualTopology3D* vct, EMfields3D* EMf) {
-  double*** vector = _vector.fetch_arr3();
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, true, false, false, false);
-
-  // ////////////////////////////////////////////////////////////////////////
-  // ///////////////// APPLY the boundary conditions ////////////////////////
-  // ////////////////////////////////////////////////////////////////////////
-  BCface(nx, ny, nz, vector, bcFaceXrght, bcFaceXleft, bcFaceYrght, bcFaceYleft,
-         bcFaceZrght, bcFaceZleft, vct);
-}
-
-void communicateCenterBC_P(int nx, int ny, int nz, arr3_double _vector,
-                           int bcFaceXrght, int bcFaceXleft, int bcFaceYrght,
-                           int bcFaceYleft, int bcFaceZrght, int bcFaceZleft,
-                           const VirtualTopology3D* vct, EMfields3D* EMf) {
-
-  double*** vector = _vector.fetch_arr3();
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, true, false, false, true);
-
-  // ////////////////////////////////////////////////////////////////////////
-  // ///////////////// APPLY the boundary conditions ////////////////////////
-  // ////////////////////////////////////////////////////////////////////////
-  BCface_P(nx, ny, nz, vector, bcFaceXrght, bcFaceXleft, bcFaceYrght,
-           bcFaceYleft, bcFaceZrght, bcFaceZleft, vct);
-}
-
-void communicateCenterBoxStencilBC(int nx, int ny, int nz, arr3_double _vector,
-                                   int bcFaceXrght, int bcFaceXleft,
-                                   int bcFaceYrght, int bcFaceYleft,
-                                   int bcFaceZrght, int bcFaceZleft,
-                                   const VirtualTopology3D* vct,
-                                   EMfields3D* EMf) {
-  double*** vector = _vector.fetch_arr3();
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, true, true, false, false);
-
-  // ////////////////////////////////////////////////////////////////////////
-  // ///////////////// APPLY the boundary conditions ////////////////////////
-  // ////////////////////////////////////////////////////////////////////////
-  BCface(nx, ny, nz, vector, bcFaceXrght, bcFaceXleft, bcFaceYrght, bcFaceYleft,
-         bcFaceZrght, bcFaceZleft, vct);
-}
-
-void communicateCenterBoxStencilBC_P(
-    int nx, int ny, int nz, arr3_double _vector, int bcFaceXrght,
-    int bcFaceXleft, int bcFaceYrght, int bcFaceYleft, int bcFaceZrght,
-    int bcFaceZleft, const VirtualTopology3D* vct, EMfields3D* EMf) {
-
-  double*** vector = _vector.fetch_arr3();
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, true, true, false, true);
-
-  // ////////////////////////////////////////////////////////////////////////
-  // ///////////////// APPLY the boundary conditions ////////////////////////
-  // ////////////////////////////////////////////////////////////////////////
-  BCface_P(nx, ny, nz, vector, bcFaceXrght, bcFaceXleft, bcFaceYrght,
-           bcFaceYleft, bcFaceZrght, bcFaceZleft, vct);
+                       const VirtualTopology3D* vct, EMfields3D* fields) {
+  fields->hostHalo().exchange(nx, ny, nz, vector, *vct, halo::Nodes,
+                              Stencil::Full, GridKind::Particle);
 }
 
 /** add the values of ghost cells faces to the 3D physical vector */
@@ -850,5 +533,11 @@ void addCorner(int nx, int ny, int nz, double*** vector,
 /** communicate and sum shared ghost cells */
 void communicateInterp(int nx, int ny, int nz, double*** vector,
                        const VirtualTopology3D* vct, EMfields3D* EMf) {
-  NBDerivedHaloComm(nx, ny, nz, vector, vct, EMf, true, false, true, true);
+  EMf->hostHalo().exchange(nx, ny, nz, vector, *vct, halo::SharedNodes,
+                           Stencil::Full, GridKind::Particle);
+  addFace(nx, ny, nz, vector, vct);
+  addEdgeZ(nx, ny, nz, vector, vct);
+  addEdgeY(nx, ny, nz, vector, vct);
+  addEdgeX(nx, ny, nz, vector, vct);
+  addCorner(nx, ny, nz, vector, vct);
 }

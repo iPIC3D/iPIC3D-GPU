@@ -15,7 +15,7 @@ iPIC3D-GPU is an implicit particle-in-cell code. The field solver, particle move
 | `src/ipic3d/particles/` | `ParticleSoAHost` (species metadata, host snapshots, compatibility loader), `ParticleCommInjection` (MPI exchange, injection), `ExosphereIonization` |
 | `src/ipic3d/dataAnalysis/` | Velocity histograms, GMM pipeline, macrocell spectra |
 | `src/ipic3d/inputoutput/` | `IOManager`, writers, `AsyncOutput` (deferred output), restart reader and slots, [`Probes`](#probes) |
-| `src/ipic3d/communication/`, `grids/` | Cartesian MPI topology and grid |
+| `src/ipic3d/communication/`, `grids/` | Cartesian MPI topology, host halo exchange, shared halo geometry and grid |
 | `src/ipic3d/solvers/`, `mathlib/`, `bc/` | Host solvers, math library and field boundary routines, mostly unused by the GPU time loop |
 | `src/ipic3d/utility/`, `performances/`, `ConfigFile/`, `PSKOutput3D/` | MPI wrapper and helpers, timing and [profiler](profiling.md), input parser, HDF5 adaptor |
 | `src/include/` | Headers; `CUDA/` for device code, `dataAnalysis/` for the analyses, `hip/` for the CUDA-to-HIP mapping |
@@ -34,9 +34,23 @@ Each rank holds a box of the grid with one ghost layer per side. `RankSplit` def
 | ∇·B potential | Nodes |
 | Particles | Structure of arrays on the GPU, with a host mirror for I/O |
 
+## MPI and host diagnostics
+
+The main thread requests `MPI_THREAD_FUNNELED` and caches the communicator, rank and process count in [MPIdata](../src/include/MPIdata.h) before workers start. Field and particle grids can have different periodic axes. [VCtopology3D](../src/include/VCtopology3D.h) supplies the communicator, rank and face neighbours together for each grid.
+
+The host and GPU exchanges use the same [geometry rules](../src/include/Com3DNonblk.h#L40-L54). Cell centres send the adjacent interior plane. Ordinary node exchange skips the shared plane. Moment sums use that plane.
+
+Each field object has two communication objects. [HostExchange](../src/ipic3d/communication/Com3DNonblk.cpp#L106-L153) builds and frees the MPI datatypes for centres and nodes. Both node modes share one set. [GPUHalo](../src/include/CUDA/GPUHaloComm.cuh#L77) owns the plans, device buffers, stream, events and any exchange awaiting completion. It [sizes the buffers](../src/ipic3d/cudaKernel/GPUBatchedHaloComm.cu#L438-L477) from the largest plan at setup and reuses them across cycles. [Teardown](../src/ipic3d/cudaKernel/GPUBatchedHaloComm.cu#L492-L519) attempts every release and returns the first device error.
+
+The [host exchange](../src/ipic3d/communication/Com3DNonblk.cpp) completes faces before edges and edges before corners. A face-only exchange stops after the first stage. Each stage posts receives before sends, then copies local periodic ghosts while messages are in flight. GPU halos use [one round](field-solver.md#overlapped-halo-exchange). Both paths and the probe exchange use `MPIdata::waitAll`. Empty batches skip MPI. Per-request errors are valid only for the `MPI_ERR_IN_STATUS` error class with status storage.
+
+With assertions enabled (`NDEBUG` unset), the host halo temporarily selects `MPI_ERRORS_RETURN` and restores the communicator’s previous handler on exit. Otherwise the communicator’s handler applies. A fatal MPI handler can end a run before the call returns an error to the solver.
+
+[Diagnostic output](../src/ipic3d/utility/errors.cpp) reads the cached rank, formats each record in a buffer on the caller’s stack and writes it in one stream operation. Pool tasks propagate exceptions to the main thread through [awaitTask](../src/include/threadPool.hpp#L86-L106). The waiting thread formats a species, cycle or output job name only if the task fails. An exception escaping a secondary thread directly invokes the emergency termination handler. Its attempt to call `MPI_Abort` from that thread exceeds the portable guarantees of `MPI_THREAD_FUNNELED`.
+
 ## Time loop
 
-Before the loop, `Init` reads the input, builds the topology, selects the GPU and initialises fields. [Particle startup](device-particle-loading.md#ownership-and-startup-order) then proceeds in three steps.
+Before the loop, `Init` reads the input, builds the topology, selects the GPU and initialises fields. [Particle startup](particles.md#loading) then proceeds in three steps.
 
 1. `prepareParticleLoads` restores checkpoint populations or plans fresh loads, reserves IDs and sizes communication buffers. The optional host loader also fills its arrays here.
 2. `initCUDA` allocates device storage, uploads any host populations and transfers nodal moments. `loadDeviceParticles` uses those moments for fresh device loads and completes each species stream.

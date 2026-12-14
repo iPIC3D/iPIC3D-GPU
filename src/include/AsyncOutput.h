@@ -98,6 +98,7 @@ private:
     HostBuffers reads;
     std::unique_ptr<OutputJob> job;
     std::shared_future<void> written;
+    void checkWriter() const;
   };
 
   /** Waits until the job of entry has written, timed; its error is thrown

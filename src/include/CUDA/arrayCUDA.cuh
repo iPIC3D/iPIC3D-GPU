@@ -57,6 +57,11 @@ public:
     size_ = count;
     return std::exchange(ptr_, replacement);
   }
+
+  // Owners of several resources can finish cleanup before reporting an error.
+  [[nodiscard]] cudaError_t clear() noexcept {
+    return ptr_ ? cudaFree(exchangeAllocation()) : cudaSuccess;
+  }
   void free() { cudaErrChk(clear()); }
 
   /** Scratch growth discards previous contents and releases them before
@@ -108,10 +113,6 @@ public:
   }
 
 private:
-  cudaError_t clear() noexcept {
-    return ptr_ ? cudaFree(exchangeAllocation()) : cudaSuccess;
-  }
-
   T* ptr_ = nullptr;
   size_t size_ = 0;
 };

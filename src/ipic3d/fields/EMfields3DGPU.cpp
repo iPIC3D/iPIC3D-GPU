@@ -336,20 +336,12 @@ void EMfields3D::gpuSolverAllocate() {
 }
 
 void EMfields3D::gpuSolverFree() {
-  if (!gpuSolverAllocated_) {
-    // Halo communication can be used without allocating the full GPU solver.
-    gpuFreeHaloBuffers();
-    return;
-  }
-
-  // No device allocation may be released while solver work can reference it.
-  // gpuFreeHaloBuffers() owns the active split-exchange guard.
-  if (solverStream_)
+  // Standalone exchanges may own buffers without a full solver allocation.
+  if (gpuSolverAllocated_ && solverStream_)
     cudaErrChk(cudaStreamSynchronize(solverStream_));
-
-  // Free the shared communication storage while haloBuffersReady_ is still
-  // available to fence any asynchronous final unpack.
   gpuFreeHaloBuffers();
+  if (!gpuSolverAllocated_)
+    return;
 
   // Electric field
   d_Ex.free();
@@ -550,108 +542,6 @@ void EMfields3D::gpuSolverFree() {
   }
 
   gpuSolverAllocated_ = false;
-}
-
-// =========================================================================
-//  Persistent batched halo-exchange buffer management
-// =========================================================================
-
-void EMfields3D::gpuAllocateHaloBuffers() {
-  if (haloBufsAllocated_)
-    return;
-
-  // Topology, layouts, counts, and launch geometry are immutable for this
-  // EMfields3D instance.  Build them once before allocating their storage.
-  gpuInitializeHaloPlans();
-  haloBufsAllocated_ = true;
-
-  try {
-    // the longest exchange of all plans, for iPic3D::kHaloMaxBatch fields; none
-    // without a remote neighbour
-    size_t points = 0;
-    for (const auto& topology : haloPlans_)
-      for (const auto& geometry : topology)
-        for (const HaloPlan& plan : geometry)
-          points = std::max(points, (size_t)plan.bufferPoints);
-    points *= iPic3D::kHaloMaxBatch;
-    if (points > INT_MAX) {
-      cerr << "ERROR: GPU halo messages exceed INT_MAX elements" << endl;
-      MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
-    }
-    if (points > 0) {
-      const size_t bytes = points * sizeof(cudaSolverType);
-      cudaErrChk(cudaMalloc(&d_haloSend_, bytes));
-      cudaErrChk(cudaMalloc(&d_haloRecv_[0], 2 * bytes));
-      d_haloRecv_[1] = d_haloRecv_[0] + points;
-    }
-    cudaErrChk(cudaMalloc(&d_ptrArray_,
-                          iPic3D::kHaloMaxBatch * sizeof(cudaSolverType*)));
-
-    // Split exchange resources (HaloOverlap) belong to the halo subsystem, so
-    // tests and communication-only users do not need the full field solver.
-    if (solver_.haloOverlap) {
-      haloStream_ = createPriorityStream(StreamPriority::Halo);
-      cudaErrChk(
-          cudaEventCreateWithFlags(&haloInputReady_, cudaEventDisableTiming));
-      cudaErrChk(
-          cudaEventCreateWithFlags(&haloPacked_, cudaEventDisableTiming));
-      cudaErrChk(
-          cudaEventCreateWithFlags(&haloBuffersReady_, cudaEventDisableTiming));
-    }
-  } catch (...) {
-    gpuFreeHaloBuffers();
-    throw;
-  }
-}
-
-void EMfields3D::gpuFreeHaloBuffers() {
-  if (!haloBufsAllocated_)
-    return;
-
-  if (haloExchange_.active) {
-    cerr << "ERROR: freeing shared GPU halo buffers during an active exchange"
-         << endl;
-    MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
-    std::abort();
-  }
-  // A blocking or split exchange may have returned after queueing its final
-  // unpack.  The shared buffers and device pointer table remain live until the
-  // unified availability event completes.
-  if (haloBuffersReady_)
-    cudaErrChk(cudaEventSynchronize(haloBuffersReady_));
-
-  if (d_haloSend_) {
-    cudaFree(d_haloSend_);
-    d_haloSend_ = nullptr;
-  }
-  if (d_haloRecv_[0]) {
-    cudaFree(d_haloRecv_[0]); // both receive buffers
-    d_haloRecv_[0] = d_haloRecv_[1] = nullptr;
-  }
-  haloRecvSlot_ = 0;
-  if (d_ptrArray_) {
-    cudaFree(d_ptrArray_);
-    d_ptrArray_ = nullptr;
-  }
-
-  if (haloInputReady_) {
-    cudaErrChk(cudaEventDestroy(haloInputReady_));
-    haloInputReady_ = nullptr;
-  }
-  if (haloPacked_) {
-    cudaErrChk(cudaEventDestroy(haloPacked_));
-    haloPacked_ = nullptr;
-  }
-  if (haloBuffersReady_) {
-    cudaErrChk(cudaEventDestroy(haloBuffersReady_));
-    haloBuffersReady_ = nullptr;
-  }
-  if (haloStream_) {
-    cudaErrChk(cudaStreamDestroy(haloStream_));
-    haloStream_ = 0;
-  }
-
-  haloBufsAllocated_ = false;
 }
 
 void EMfields3D::gpuSolverSyncH2D(cudaStream_t stream) {
@@ -2679,12 +2569,14 @@ void EMfields3D::gpuCommunicateGhostP2G_AllSpecies(int cycle) {
       ptrs[off + 9] = d_pZZsn.speciesPtr(src);
     }
 
-    // Phase 1: Batched additive (interpolating) halo exchange — ghost → shared
-    // nodes
-    gpuBatchedHaloExchange(ptrs, nFields, nxn, nyn, nzn,
-                           /*offsetZero=*/true, /*isFaceOnly=*/false,
-                           /*needInterp=*/true, /*isParticle=*/true,
-                           solverStream_);
+    // Sum shared nodes, fold physical faces, then copy the updated nodes.
+    const auto exchangeMoments = [&](bool additive) {
+      const auto geometry = additive ? halo::SharedNodes : halo::Nodes;
+      gpuHalo_.exchange({ptrs, nFields, nxn, nyn, nzn, geometry.offsetZero(),
+                         /*facesOnly=*/false, /*particle=*/true},
+                        additive, solverStream_);
+    };
+    exchangeMoments(true);
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
     if (gpuCycleDiagnosticsStateCycle(cycle)) {
@@ -2696,15 +2588,8 @@ void EMfields3D::gpuCommunicateGhostP2G_AllSpecies(int cycle) {
     }
 #endif
 
-    // Phase 2: the image of the deposit on the non-periodic faces (the
-    // device pointers d_ptrArray_ of the exchange)
-    bc_.foldMoments(d_ptrArray_, nFields, solverStream_);
-
-    // Phase 3: Batched copy-style node halo exchange — shared → ghost nodes
-    gpuBatchedHaloExchange(ptrs, nFields, nxn, nyn, nzn,
-                           /*offsetZero=*/false, /*isFaceOnly=*/false,
-                           /*needInterp=*/false, /*isParticle=*/true,
-                           solverStream_);
+    bc_.foldMoments(gpuHalo_.deviceFields(), nFields, solverStream_);
+    exchangeMoments(false);
   }
 }
 

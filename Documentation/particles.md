@@ -10,7 +10,7 @@ Fresh runs default to `ParticleInitialization = device`. The GPU places particle
 
 Set `ParticleInitialization = host` to reproduce the previous per-cell MT19937-64 sequence. The device sampler uses Philox keyed by species and global particle slot. Thermal velocities and test-particle gyrophases therefore change when switching modes. The run report records the selected sampler. Physical particles read from a checkpoint keep their saved state in either mode.
 
-[Open-face refill](boundary-conditions.md#open-inflow-faces) still runs on the GPU. Thermal re-entry during MPI exchange and [exosphere ionisation](#exosphere-ionisation) still run on the host. See [device particle loading](device-particle-loading.md) for the sampling, ID and memory rules.
+[Open-face refill](boundary-conditions.md#open-inflow-faces) still runs on the GPU. Thermal re-entry during MPI exchange and [exosphere ionisation](#exosphere-ionisation) still run on the host. The [startup sequence](architecture.md#time-loop) shows when the solver reserves IDs, allocates memory and loads particles.
 
 ## Mover
 

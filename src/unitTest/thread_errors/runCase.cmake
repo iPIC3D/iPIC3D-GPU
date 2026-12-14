@@ -1,11 +1,5 @@
-# Run the cases of threadErrorsTest on 2 ranks through the launcher of the unit
-# tests (cmake -P, with -DLAUNCH=<launch.sh> -DEXE=<test>) and require of each
-#   - the error of rank 1, as the std::terminate handler prints it,
-#   - the end by MPI_Abort: its report by the MPI library (Open MPI: "MPI_ABORT
-#     was invoked", MPICH and its derivatives: "called MPI_Abort") or, under
-#     srun, the exit code it gave rank 1: a launcher that kills the job when a
-#     rank dies on a signal would hide a rank that only called abort(),
-#   - the end of the run within the timeout.
+# A launcher can kill the remaining ranks after a process signal. Check
+# for MPI_Abort explicitly as well as the expected diagnostic from rank 1.
 
 function(run_case name expect)
   execute_process(
@@ -15,13 +9,16 @@ function(run_case name expect)
     RESULT_VARIABLE result
     TIMEOUT 40)
   message("${output}")
+  if(name STREQUAL "status" AND output MATCHES "halo test request 0:")
+    message(FATAL_ERROR "status: a successful request was reported as failed")
+  endif()
   if(result MATCHES "timeout")
     message(FATAL_ERROR "${name}: the run did not end: a rank waits for the failed one")
   endif()
-  if(output MATCHES "no error ended the run")
+  if(result STREQUAL "0" OR output MATCHES "no error ended the run")
     message(FATAL_ERROR "${name}: rank 1 raised no error")
   endif()
-  if(NOT output MATCHES "Fatal error on rank 1[^\n]*${expect}")
+  if(NOT output MATCHES "${expect}")
     message(FATAL_ERROR "${name}: no fatal-error message of rank 1 with '${expect}'")
   endif()
   if(NOT output MATCHES
@@ -30,5 +27,7 @@ function(run_case name expect)
   endif()
 endfunction()
 
-run_case(task "test task: injected failure")
-run_case(thread "injected failure")
+run_case(task "Fatal error on rank 1[^\n]*test task: injected failure")
+run_case(thread "Fatal error on rank 1 [(]on a secondary thread[)]: injected failure")
+run_case(status "halo test MPI failure in MPI_Waitall.*halo test request 1: .*halo test request 2: pending")
+run_case(truncate "short receive MPI failure in MPI_Waitall")

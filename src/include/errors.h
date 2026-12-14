@@ -22,39 +22,69 @@
 #ifndef ERRORS_H
 #define ERRORS_H
 #include <cstdio>
+#include <type_traits>
 
-// void errmsg_printf_fileLine(const char *func, const char *file, int
-// line_number, const char *format, ...); void eprintf_fileLine(const char
-// *func, const char *file, int line_number, const char *format, ...); void
-// Wprintf_fileLine(const char *func, const char *file, int line_number, const
-// char *format, ...);
-void eprintf_fileLine(FILE* fptr, const char* type, const char* func,
-                      const char* file, int line_number, const char* format,
-                      ...);
-void fprintf_fileLine(FILE* fptr, const char* type, const char* func,
-                      const char* file, int line_number, const char* format,
-                      ...);
+// Debug messages and warnings return. Fatal messages flush and terminate.
+[[noreturn, gnu::format(printf, 6, 7)]] void
+eprintf_fileLine(FILE* fptr, const char* type, const char* func,
+                 const char* file, int line_number, const char* format, ...);
+[[gnu::format(printf, 6, 7)]] void
+fprintf_fileLine(FILE* fptr, const char* type, const char* func,
+                 const char* file, int line_number, const char* format, ...);
 
-#define eprintf(args...)                                                       \
-  eprintf_fileLine(stdout, "ERROR", __func__, __FILE__, __LINE__, ##args);
-#define error_printf(args...)                                                  \
-  eprintf_fileLine(stdout, "ERROR", __func__, __FILE__, __LINE__, ##args);
-// #define eprintf(args...) \
-//   eprintf_fileLine("ERROR",__func__, __FILE__, __LINE__, ## args);
-#define warning_printf(args...)                                                \
-  fprintf_fileLine(stdout, "WARNING", __func__, __FILE__, __LINE__, ##args);
-#define declare_invalid_value_error(t1)                                        \
-  void invalid_value_error_fileLine(const char* file, int line,                \
-                                    const char* func, const char* type,        \
-                                    const char* expr, t1 val);
-declare_invalid_value_error(double);
-declare_invalid_value_error(int);
-declare_invalid_value_error(const char*);
+#define eprintf(...)                                                           \
+  eprintf_fileLine(stdout, "ERROR", __func__, __FILE__, __LINE__, __VA_ARGS__)
+#define error_printf eprintf
+#define warning_printf(...)                                                    \
+  fprintf_fileLine(stdout, "WARNING", __func__, __FILE__, __LINE__, __VA_ARGS__)
+
+namespace diagnostics {
+// Maximum bytes in a record, including the final newline.
+inline constexpr std::size_t kRecordBytes = 1024;
+
+// Convert typed values before crossing the printf varargs boundary. Strings
+// pass through to the bounded record formatter. Each operand has its own
+// scratch space, so formatting two operands never overwrites the first.
+using Buffer = char[64];
+
+template <class T>
+const char* valueText(Buffer& buffer, T value, const char* realFormat) {
+  if constexpr (std::is_convertible_v<T, const char*>) {
+    return value ? value : "(null)";
+  } else if constexpr (std::is_enum_v<T>) {
+    return valueText(buffer, static_cast<std::underlying_type_t<T>>(value),
+                     realFormat);
+  } else if constexpr (std::is_pointer_v<T>) {
+    std::snprintf(buffer, sizeof(buffer), "%p",
+                  static_cast<const void*>(value));
+  } else if constexpr (std::is_floating_point_v<T>) {
+    std::snprintf(buffer, sizeof(buffer), realFormat,
+                  static_cast<double>(value));
+  } else if constexpr (std::is_signed_v<T>) {
+    std::snprintf(buffer, sizeof(buffer), "%lld",
+                  static_cast<long long>(value));
+  } else {
+    std::snprintf(buffer, sizeof(buffer), "%llu",
+                  static_cast<unsigned long long>(value));
+  }
+  return buffer;
+}
+} // namespace diagnostics
+
+template <class T>
+[[noreturn]] void
+invalid_value_error_fileLine(const char* file, int line, const char* func,
+                             const char* type, const char* expr, T value) {
+  diagnostics::Buffer buffer;
+  eprintf_fileLine(stdout, "ERROR", func, file, line, "%s value: %s = %s", type,
+                   expr, diagnostics::valueText(buffer, value, "%g"));
+}
+
 #define unsupported_value_error(val)                                           \
   invalid_value_error_fileLine(__FILE__, __LINE__, __func__, "unsupported",    \
-                               #val, val);
+                               #val, val)
 #define invalid_value_error(val)                                               \
   invalid_value_error_fileLine(__FILE__, __LINE__, __func__, "invalid", #val,  \
-                               val);
+                               val)
 
 #endif // ERRORS_H

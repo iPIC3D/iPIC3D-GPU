@@ -22,205 +22,146 @@
 #ifndef ASSERTS_H
 #define ASSERTS_H
 
-#include <cstdio>
+#include "errors.h"
+#include <cfloat>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
-// asserts higher than MAX_ASSERT_LEVEL are compiled out
-// (to avoid slowing execution)
-
-// uncomment next line to make this variable global
-// #undef MAX_ASSERT_LEVEL
 #ifndef MAX_ASSERT_LEVEL
 #define MAX_ASSERT_LEVEL 2
 #endif
 
-#ifdef NDEBUG // completely turns off assert statements
+extern "C" int fcmp(double x1, double x2, double epsilon);
 
-// if debug is turned off create vacuous versions
-// of everything that user might use
-// (a list of what we currently actually support;
-// other stuff below is experimental)
-
+#if !defined(NDEBUG) && MAX_ASSERT_LEVEL >= 1
+#define assert1(e)                                                             \
+  (__builtin_expect(!(e), 0) ? eprintf("failed assertion: (%s)", #e) : (void)0)
+#define assert_printf1(e, ...)                                                 \
+  (__builtin_expect(!(e), 0) ? eprintf(__VA_ARGS__) : (void)0)
+#else
 #define assert1(e) ((void)0)
+#define assert_printf1(...) ((void)0)
+#endif
+#if !defined(NDEBUG) && MAX_ASSERT_LEVEL >= 2
+#define assert2 assert1
+#define assert_printf2 assert_printf1
+#else
 #define assert2(e) ((void)0)
+#define assert_printf2(...) ((void)0)
+#endif
+#define assert_printf assert_printf2
+#if !defined(NDEBUG) && MAX_ASSERT_LEVEL >= 3
+#define assert3 assert1
+#define assert_printf3 assert_printf1
+#else
 #define assert3(e) ((void)0)
-#define assert_printf(args...) ((void)0)
-#define assert_printf1(args...) ((void)0)
-#define assert_printf2(args...) ((void)0)
-#define assert_printf3(args...) ((void)0)
-#define assert_almost_eq(a) ((void)0)
-#define assert_eq(a, b) ((void)0)
-#define assert_ne(a, b) ((void)0)
-#define assert_gt(a, b) ((void)0)
-#define assert_lt(a, b) ((void)0)
-#define assert_ge(a, b) ((void)0)
-#define assert_le(a, b) ((void)0)
+#define assert_printf3(...) ((void)0)
+#endif
+
+#ifdef NDEBUG
+#define assert_op(op, lhs, rhs) ((void)0)
+#define assert_almost_eq(lhs, rhs, tol) ((void)0)
+#define assert_not_almost_eq(lhs, rhs, tol) ((void)0)
+#define assert_divides(lhs, rhs) ((void)0)
+#define assert_streq(lhs, rhs) ((void)0)
+#define assert_isfinite(a) ((void)0)
 #define assert_isnum(a) ((void)0)
-
-#define builtin_expect(a, b) __builtin_expect(a, b)
-
-#else // ifndef NDEBUG
-
-void eprintf_fileLine(FILE* fptr, const char* type, const char* func,
-                      const char* file, int line_number, const char* format,
-                      ...);
-
-#define dassert_fileLine(e, file, line, func)                                  \
-  (void)(eprintf_fileLine(stdout, "ERROR", func, file, line,                   \
-                          "\n\tfailed assertion: (%s)", e),                    \
-         abort())
-// #define dassert_printf_fileLine(e, file, line, func, args...) \
-//   (void)(printf("ERROR: file %s, line %d, function %s:\n\tfailed assertion:
-//   (%s)\n\t", file, line, func,e), printf(args), printf("\n"), abort())
-
-// comment out the next line if __builtin_expect causes problems
-#define USE_GCC_OPTIMIZATION
-#ifndef USE_GCC_OPTIMIZATION
-
-// override system assert.h
-// #define assert(e) \
-// ((void) ((e) ? (void)0 : assert_fileLine (#e, __FILE__, __LINE__)))
-
-#define dassert_(e)                                                            \
-  ((void)((e) ? (void)0 : dassert_fileLine(#e, __FILE__, __LINE__, __func__)))
-// #define dassert_printf_(e, args...)  \
-//   ((void) ((e) ? (void)0 : dassert_printf_fileLine(#e, __FILE__, __LINE__,
-//   __func__,##args)))
-#else // ifdef USE_GCC_OPTIMIZATION
-// optimized version of preceding
-// #define assert(e) \
-// (__builtin_expect(!(e), 0) ? assert_fileLine (#e, __FILE__, __LINE__) :
-// (void)0)
-#define dassert_(e)                                                            \
-  (__builtin_expect(!(e), 0)                                                   \
-       ? dassert_fileLine(#e, __FILE__, __LINE__, __func__)                    \
-       : (void)0)
-// #define dassert_printf(e, args...)  \
-//   (__builtin_expect(!(e), 0) ? dassert_printf_fileLine (#e, __FILE__,
-//   __LINE__, __func__,##args) : (void)0)
-#endif // USE_GCC_OPTIMIZATION
-
-#if (MAX_ASSERT_LEVEL >= 1)
-#define assert1 dassert_
-#define assert_printf1 dassert_printf
+#define report_nan(a) 0
 #else
-#define assert1(e)
-#define assert_printf1(args...)
-#endif
-#if (MAX_ASSERT_LEVEL >= 2)
-#define assert2 dassert_
-// #define assert dassert_
-#define assert_printf2 dassert_printf
-#define assert_printf dassert_printf
-#else
-#define assert2(e)
-// #define assert(e)
-#define assert_printf2(args...)
-#define assert_printf(args...)
-#endif
-#if (MAX_ASSERT_LEVEL >= 3)
-#define assert3 dassert_
-#define assert_printf3 dassert_printf
-#else
-#define assert3(e)
-#define assert_printf3(args...)
-#endif
 
-// asserting specific relationships
-
-// void assert_error_double(const char* file, int line, const char* func,
-// const char* op, const char* lhs_str, const char* rhs_str,
-// double lhs, double rhs);
-
-#define declare_assert_errmsg(t1, t2)                                          \
-  void assert_error(const char* file, int line, const char* func,              \
-                    const char* op, const char* lhs_str, const char* rhs_str,  \
-                    t1 lhs, t2 rhs);
-declare_assert_errmsg(double, double);
-declare_assert_errmsg(size_t, size_t);
-declare_assert_errmsg(int, size_t);
-declare_assert_errmsg(size_t, int);
-declare_assert_errmsg(int, int);
-declare_assert_errmsg(long long, long long);
-declare_assert_errmsg(const char*, const char*);
-// put in assert_string.h:
-// #include "assert.h"
-// #include<string>
-
-extern "C" {
-int fcmp(double x1, double x2, double epsilon);
+namespace diagnostics {
+// Keep formatting independent of the call site's predicate. All comparisons
+// of the same two operand types share one failure path, even without inlining.
+template <class L, class R>
+[[noreturn]] void failedComparison(const char* file, int line, const char* func,
+                                   const char* op, const char* lhsName,
+                                   const char* rhsName, L lhs, R rhs) {
+  Buffer left, right;
+  constexpr bool real =
+      std::is_floating_point_v<L> || std::is_floating_point_v<R>;
+  eprintf_fileLine(real ? stdout : stderr, "ERROR", func, file, line,
+                   "assertion failed: %s %s %s, i.e., %s %s %s", lhsName, op,
+                   rhsName, valueText(left, lhs, "%24.16e"), op,
+                   valueText(right, rhs, "%24.16e"));
 }
-#ifndef USE_GCC_OPTIMIZATION
-#define builtin_expect(a, b) (a)
-#else
-#define builtin_expect(a, b) __builtin_expect(a, b)
-#endif
-// check whether two numbers are equal within machine precision
-#define assert_not_almost_eq(lhs, rhs, tol)                                    \
-  (fcmp(lhs, rhs, tol) ? (void)0                                               \
-                       : assert_error(__FILE__, __LINE__, __func__,            \
-                                      " !=~= ", #lhs, #rhs, lhs, rhs))
-#define assert_almost_eq(lhs, rhs, tol)                                        \
-  (builtin_expect(fcmp(lhs, rhs, tol), 0)                                      \
-       ? assert_error(__FILE__, __LINE__, __func__, " =~= ", #lhs, #rhs, lhs,  \
-                      rhs)                                                     \
-       : (void)0)
-// #define assert_almost_eq(lhs,rhs) \
-//   (builtin_expect(fcmp((lhs-rhs)/(fabs(lhs)+fabs(rhs)),1e-14),0) \
-//    ? assert_error(__FILE__, __LINE__, __func__, " =~= ", #lhs, #rhs, lhs,
-//    rhs) \ : (void)0)
-#define assert_divides(lhs, rhs)                                               \
-  (builtin_expect(rhs % lhs, 0)                                                \
-       ? assert_error(__FILE__, __LINE__, __func__, "(divides)", #lhs, #rhs,   \
-                      lhs, rhs)                                                \
-       : (void)0)
-#define assert_streq(lhs, rhs)                                                 \
-  (builtin_expect(strcmp(lhs, rhs), 0)                                         \
-       ? assert_error(__FILE__, __LINE__, __func__, "==", #lhs, #rhs, lhs,     \
-                      rhs)                                                     \
-       : (void)0)
+
+template <class L, class R, class Predicate>
+void checkComparison(const char* file, int line, const char* func,
+                     const char* op, const char* lhsName, const char* rhsName,
+                     L lhs, R rhs, Predicate matches) {
+  if (__builtin_expect(!matches(lhs, rhs), 0))
+    failedComparison(file, line, func, op, lhsName, rhsName, lhs, rhs);
+}
+
+// Unsigned magnitudes avoid both signed-minimum overflow and implicit
+// conversion of a negative operand to the other operand's unsigned type.
+inline constexpr auto divides = [](auto divisor, auto value) {
+  const auto magnitude = [](auto x) {
+    const auto u = static_cast<std::uintmax_t>(x);
+    return x < 0 ? -u : u;
+  };
+  return divisor != 0 && magnitude(value) % magnitude(divisor) == 0;
+};
+
+enum class NumberCheck { Finite, NotNaN, WarnNaN };
+
+inline int checkNumber(const char* file, int line, const char* func,
+                       const char* name, double value, NumberCheck check) {
+  const bool finite = check == NumberCheck::Finite;
+  if (finite ? (value >= -DBL_MAX && value <= DBL_MAX) : value == value)
+    return 0;
+  if (check == NumberCheck::WarnNaN) {
+    fprintf_fileLine(stdout, "WARNING", func, file, line, "%s = %24.16e is nan",
+                     name, value);
+    return 1;
+  }
+  eprintf_fileLine(stdout, "ERROR", func, file, line, "%s = %24.16e is %s",
+                   name, value, finite ? "not finite" : "nan");
+}
+} // namespace diagnostics
+
 #define assert_op(op, lhs, rhs)                                                \
-  (builtin_expect(!(lhs op rhs), 0)                                            \
-       ? assert_error(__FILE__, __LINE__, __func__, #op, #lhs, #rhs, lhs, rhs) \
-       : (void)0)
-// these implementations are much faster than if using // std::isnan(a) and
-// std::isinf(a)// #include <float.h> // need for DBL_MAX if invoking
-// assert_isfinite// check that the number is between -inf and inf// (so that
-// this will work even in case -ffast-math is set)
+  diagnostics::checkComparison(__FILE__, __LINE__, __func__, #op, #lhs, #rhs,  \
+                               lhs, rhs,                                       \
+                               [](auto a, auto b) { return a op b; })
+#define assert_almost_eq(lhs, rhs, tol)                                        \
+  diagnostics::checkComparison(__FILE__, __LINE__, __func__, "=~=", #lhs,      \
+                               #rhs, lhs, rhs,                                 \
+                               [epsilon = (tol)](double a, double b) {         \
+                                 return fcmp(a, b, epsilon) == 0;              \
+                               })
+#define assert_not_almost_eq(lhs, rhs, tol)                                    \
+  diagnostics::checkComparison(__FILE__, __LINE__, __func__, "!=~=", #lhs,     \
+                               #rhs, lhs, rhs,                                 \
+                               [epsilon = (tol)](double a, double b) {         \
+                                 return fcmp(a, b, epsilon) != 0;              \
+                               })
+#define assert_divides(lhs, rhs)                                               \
+  diagnostics::checkComparison(__FILE__, __LINE__, __func__, "(divides)",      \
+                               #lhs, #rhs, lhs, rhs, diagnostics::divides)
+#define assert_streq(lhs, rhs)                                                 \
+  diagnostics::checkComparison(__FILE__, __LINE__, __func__, "==", #lhs, #rhs, \
+                               lhs, rhs, [](const char* a, const char* b) {    \
+                                 return a == b ||                              \
+                                        (a && b && std::strcmp(a, b) == 0);    \
+                               })
 #define assert_isfinite(a)                                                     \
-  (builtin_expect(!(a >= -DBL_MAX && a <= DBL_MAX), 0)                         \
-       ? (void)(printf(                                                        \
-                    "ERROR: file %s, line %d, function %s:\n\t: %s = %24.16e " \
-                    "is not finite\n",                                         \
-                    __FILE__, __LINE__, __func__, #a, a),                      \
-                abort())                                                       \
-       : (void)0)
-// // if -funsafe-math-optimizations is set this will fail to detect// nan for
-// old gcc compilers. We could work around this by// implementing assert_isnum
-// in an object module compiled without// -funsafe-math-optimizations, but this
-// would incur unacceptable// function call overhead. So the user will only get
-// checks// against nan for modules not compiled with this option.//
+  (void)diagnostics::checkNumber(__FILE__, __LINE__, __func__, #a, a,          \
+                                 diagnostics::NumberCheck::Finite)
 #define report_nan(a)                                                          \
-  (builtin_expect(!(a == a), 0)                                                \
-       ? (printf("error: file %s, line %d, function %s:\n\t: %s = %24.16e "    \
-                 "is nan\n",                                                   \
-                 __FILE__, __LINE__, __func__, #a, a),                         \
-          1)                                                                   \
-       : 0)
+  diagnostics::checkNumber(__FILE__, __LINE__, __func__, #a, a,                \
+                           diagnostics::NumberCheck::WarnNaN)
 #define assert_isnum(a)                                                        \
-  (builtin_expect(!(a == a), 0)                                                \
-       ? (void)(printf(                                                        \
-                    "ERROR: file %s, line %d, function %s:\n\t: %s = %24.16e " \
-                    "is nan\n",                                                \
-                    __FILE__, __LINE__, __func__, #a, a),                      \
-                abort())                                                       \
-       : (void)0)
-#define assert_eq(a, b) assert_op(==, a, b);
-#define assert_ne(a, b) assert_op(!=, a, b);
-#define assert_gt(a, b) assert_op(>, a, b);
-#define assert_lt(a, b) assert_op(<, a, b);
-#define assert_ge(a, b) assert_op(>=, a, b);
-#define assert_le(a, b) assert_op(<=, a, b);
+  (void)diagnostics::checkNumber(__FILE__, __LINE__, __func__, #a, a,          \
+                                 diagnostics::NumberCheck::NotNaN)
 #endif // NDEBUG
+
+#define assert_eq(a, b) assert_op(==, a, b)
+#define assert_ne(a, b) assert_op(!=, a, b)
+#define assert_gt(a, b) assert_op(>, a, b)
+#define assert_lt(a, b) assert_op(<, a, b)
+#define assert_ge(a, b) assert_op(>=, a, b)
+#define assert_le(a, b) assert_op(<=, a, b)
 
 #endif // ASSERTS_H

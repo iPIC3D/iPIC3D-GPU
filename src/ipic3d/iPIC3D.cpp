@@ -192,9 +192,6 @@ int main(int argc, char** argv) {
   profiling::initRecording();
   MPIdata::init(&argc, &argv);
   const int status = runSimulation(argc, argv);
-
-  // close MPI
-  MPIdata::instance().finalize_mpi();
-
+  MPIdata::finalize_mpi();
   return status;
 }

@@ -73,13 +73,17 @@ void AsyncOutput::submit(OutputLane lane, std::unique_ptr<OutputJob> job,
   pending_.push_back({lane, reads, std::move(job), std::move(written)});
 }
 
+void AsyncOutput::Pending::checkWriter() const {
+  awaitTask(written, [this] { return job->name(); });
+}
+
 void AsyncOutput::poll() {
   while (!pending_.empty()) {
     Pending& front = pending_.front();
     if (front.written.wait_for(std::chrono::seconds(0)) !=
         std::future_status::ready)
       return;
-    awaitTask(front.written, front.job->name()); // its error, if any
+    front.checkWriter();
     if (!front.job->finish(false))
       return;
     pending_.pop_front();
@@ -122,6 +126,6 @@ void AsyncOutput::drain() {
 void AsyncOutput::await(const Pending& entry) {
   profiling::Range range(profiling::Region::OutputWait);
   const auto start = std::chrono::steady_clock::now();
-  awaitTask(entry.written, entry.job->name());
+  entry.checkWriter();
   waited_ += secondsSince(start);
 }

@@ -342,7 +342,6 @@ private:
   copySampledParticlesAsync(const std::vector<ParticleOutputArrays>& sampled);
 
 private:
-  // static MPIdata * mpi;
   Collective* col;   // the input parameters
   VCtopology3D* vct; // mpi topology
   Grid3DCU* grid;    // 3d cartesion grid, local grid

@@ -21,11 +21,6 @@
 
 /***************************************************************************
   VCtopology3D.h  -  a 3D Virtual cartesian topology
-  A virtual topology is a mechanism for naming the processes
-  in a communicator in a way that fits the communication
-  pattern better. Since our processes will communicate mainly
-  with the nearest neighbours after the fashion of a two-dimensional
-  grid, we create a virtual topology to reflect this fact
   -------------------
 begin                : May 2008
 copyright            : (C) 2008 KUL Luveun
@@ -38,21 +33,11 @@ developers           : Stefano Markidis, Giovanni Lapenta
 #include "BoundaryFaces.h"
 #include "mpi.h"
 
-/**
- *
- * Virtual cartesian topology
- * A virtual topology is a mechanism for naming the processes
- * in a communicator in a way that fits the communication
- * pattern better. Since our processes will communicate mainly
- * with the nearest neighbours after the fashion of a two-dimensional
- * grid, we create a virtual topology to reflect this fact
- * @version 2.0
- */
-
 class Collective;
 
-class VCtopology3D //: public VirtualTopology3D
-{
+/** The field and particle grids use the same Cartesian rank order but can
+ *  have different periodic axes. */
+class VCtopology3D {
 public:
   /** constructor: Define topology parameters: dimension, domain
    * decomposition,... */
@@ -83,6 +68,18 @@ public:
 
   int getCartesian_rank() const { return cartesian_rank; }
   int getParticleCartesian_rank() const { return particle_cartesian_rank; }
+  // Keep the rank and face neighbours tied to their communicator.
+  struct Cartesian {
+    MPI_Comm comm;
+    int rank;
+    const int (&neighbours)[kFaces];
+  };
+  Cartesian cartesian(bool particle) const {
+    return particle ? Cartesian{CART_COMM_P, particle_cartesian_rank,
+                                particleNeighbours}
+                    : Cartesian{CART_COMM, cartesian_rank, fieldNeighbours};
+  }
+
   int neighbour(int f) const { return fieldNeighbours[f]; }
   int neighbourP(int f) const { return particleNeighbours[f]; }
   bool particlePeriodic(int axis) const { return periods_P[axis]; }

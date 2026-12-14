@@ -20,115 +20,95 @@
  */
 
 #include "errors.h"
-#include "MPIdata.h" // for get_rank
-#include "ompdefs.h" // for omp_get_thread_num
-#include <cstdarg>
-#include <cstdio>
-#include <cstdlib>
-#include <sstream>
-
-/** implementation of declarations in errors.h **/
-
-void fprintf_fileLine(FILE* fptr, const char* type, const char* func,
-                      const char* file, int line_number, const char* format,
-                      ...);
-
-// This is not thread-safe.
-// void errmsg_printf_fileLine(const char *func, const char *file, int
-// line_number,
-//  const char *format, ...)
-//{
-//  FILE* fptr = stdout;
-//  fflush(fptr);
-//  va_list args;
-//  va_start(args, format);
-//  fprintf(fptr, "ERROR in function %s, file %s, line %d: \n\t",
-//    func, file, line_number);
-//  /* print out remainder of message */
-//  vfprintf(fptr, format, args);
-//  va_end(args);
-//  // append terminating newline so user does not have to do it
-//  fprintf(fptr, "\n");
-//  fflush(fptr);
-//
-//  abort();
-//}
-
-// lazy implementation using streams class
-//
-using namespace std;
-#define implement_invalid_value_error(t1)                                      \
-  void invalid_value_error_fileLine(const char* file, int line,                \
-                                    const char* func, const char* type,        \
-                                    const char* expr, t1 val) {                \
-    /* To be thread-safe, write the message to a string and                    \
-     * then print it out as an atomic operation. */                            \
-    std::stringstream ss;                                                      \
-    ss << "(" << MPIdata::get_rank() << "." << omp_get_thread_num() << ") "    \
-       << "ERROR in file " << file << ", line " << line << ", function "       \
-       << func << "\n\t" << type << " value: " << expr << " = " << val         \
-       << endl;                                                                \
-    fflush(stdout);                                                            \
-    {                                                                          \
-      fprintf(stdout, "%s", ss.str().c_str());                                 \
-    }                                                                          \
-    fflush(stdout);                                                            \
-    abort();                                                                   \
-  }
-
-implement_invalid_value_error(double);
-implement_invalid_value_error(int);
-implement_invalid_value_error(const char*);
-
-/*! a more verbose version of fprintf_fileLine for use in
- * warnings and error messages */
-void eprintf_fileLine(FILE* fptr, const char* type, const char* func,
-                      const char* file, int line_number, const char* format,
-                      ...) {
-  // writing directly to fptr would avoid limiting the length
-  // of the output string, but by first writing to a string
-  // we achieve thread safety.
-  //
-  // write the message to a string.
-  //
-  const int maxchars = 1024;
-  char error_msg[maxchars + 2];
-  // identify the process and thread
-  char process_thread_str[50];
 #ifndef NO_MPI
+#include "MPIdata.h"
+#endif
 #ifdef _OPENMP
-  snprintf(process_thread_str, 50, ", process %d, thread %d",
-           MPIdata::get_rank(), omp_get_thread_num());
-#else
-  snprintf(process_thread_str, 50, ", process %d", MPIdata::get_rank());
+#include <omp.h>
 #endif
-#else
-#ifdef _OPENMP
-  snprintf(process_thread_str, 50, ", thread %d", omp_get_thread_num());
-#else
-  sprintf(process_thread_str, "");
-#endif
-#endif
-  char* sptr = error_msg;
-  int chars_so_far = 0;
-  va_list args;
-  va_start(args, format);
-  chars_so_far = snprintf(
-      sptr, maxchars, "%s in method %s(), file %s, line %d%s:\n\t", type, func,
-      file, // my_basename(file),
-      line_number, process_thread_str);
-  /* print out remainder of message */
-  chars_so_far +=
-      vsnprintf(sptr + chars_so_far, maxchars - chars_so_far, format, args);
-  va_end(args);
-  sprintf(sptr + chars_so_far, "\n");
+#include <cstdarg>
+#include <cstdlib>
+#include <cstring>
 
-  // print the message
-  fflush(fptr);
-  // #pragma omp critical // need this?
-  {
-    fprintf(fptr, "%s", error_msg);
+namespace {
+enum class Style { Compact, Detailed };
+
+// All state belongs to this call. Workers use the cached rank, never MPI.
+// Assemble the entire record before taking the stream lock in fwrite.
+void writeDiagnostic(FILE* stream, Style style, const char* type,
+                     const char* function, const char* file, int line,
+                     const char* format, std::va_list args) {
+  const bool compact = style == Style::Compact;
+  char context[64] = {};
+#ifndef NO_MPI
+  const int rank = MPIdata::get_rank();
+#ifdef _OPENMP
+  std::snprintf(context, sizeof(context),
+                compact ? "(%d.%d) " : ", process %d, thread %d", rank,
+                omp_get_thread_num());
+#else
+  std::snprintf(context, sizeof(context), compact ? "(%d)" : ", process %d",
+                rank);
+#endif
+#elif defined(_OPENMP)
+  std::snprintf(context, sizeof(context), compact ? "(.%d) " : ", thread %d",
+                omp_get_thread_num());
+#endif
+
+  // snprintf returns the requested length. Only advance by bytes stored.
+  // The final newline replaces the terminator, since fwrite takes a length.
+  char message[diagnostics::kRecordBytes];
+  int prefix;
+  if (compact) {
+    const char* slash = std::strrchr(file, '/');
+    prefix =
+        std::snprintf(message, sizeof(message), "%s%s %s(), %s:%d: ", context,
+                      type, function, slash ? slash + 1 : file, line);
+  } else {
+    prefix = std::snprintf(message, sizeof(message),
+                           "%s in method %s(), file %s, line %d%s:\n\t", type,
+                           function, file, line, context);
   }
-  fflush(fptr);
-  abort();
+
+  int body = 0;
+  if (prefix >= 0 && static_cast<std::size_t>(prefix) < sizeof(message))
+    body = std::vsnprintf(message + prefix, sizeof(message) - prefix, format,
+                          args);
+
+  std::size_t used;
+  if (prefix < 0 || body < 0) {
+    constexpr char fallback[] = "[diagnostic formatting failed]";
+    used = sizeof(fallback) - 1;
+    std::memcpy(message, fallback, used);
+  } else {
+    used = static_cast<std::size_t>(prefix) + body;
+    if (used >= sizeof(message)) {
+      used = sizeof(message) - 1;
+      std::memcpy(message + used - 3, "...", 3);
+    }
+  }
+  message[used++] = '\n';
+  std::fwrite(message, 1, used, stream);
+  std::fflush(stream);
+}
+} // namespace
+
+void fprintf_fileLine(FILE* stream, const char* type, const char* function,
+                      const char* file, int line, const char* format, ...) {
+  std::va_list args;
+  va_start(args, format);
+  writeDiagnostic(stream, Style::Compact, type, function, file, line, format,
+                  args);
+  va_end(args);
+}
+
+[[noreturn]] void eprintf_fileLine(FILE* stream, const char* type,
+                                   const char* function, const char* file,
+                                   int line, const char* format, ...) {
+  std::va_list args;
+  va_start(args, format);
+  writeDiagnostic(stream, Style::Detailed, type, function, file, line, format,
+                  args);
+  va_end(args);
+  std::abort();
 }

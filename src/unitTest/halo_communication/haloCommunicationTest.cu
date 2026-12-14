@@ -6,7 +6,8 @@
  *   mpirun -n 27 ./haloCommunicationTest --case all --suite distributed27
  *   mpirun -n 1 ./haloCommunicationTest --case all --suite self
  *
- * The conventional test checks every semantically defined array entry,
+ * The eight host copy variants and twelve GPU plans share one oracle
+ * checking every semantically defined array entry,
  * including faces, edges, corners, and MPI_PROC_NULL face/edge ghosts.  On
  * the CPU the exchange alone leaves physical corners undefined. A separate
  * check of all four host boundary functions covers the full array including
@@ -432,78 +433,6 @@ bool ghostHasNeighbor(int index, int extent, int processCoordinate,
   return true;
 }
 
-void initializeConventional(HostFields& fields, const Scenario& scenario,
-                            const VCtopology3D& vct, int nx, int ny, int nz) {
-  for (int field = 0; field < kFieldCount; ++field) {
-    for (int i = 0; i < nx; ++i) {
-      for (int j = 0; j < ny; ++j) {
-        for (int k = 0; k < nz; ++k) {
-          if (!isPhysical(i, nx) || !isPhysical(j, ny) || !isPhysical(k, nz)) {
-            fields[field].fetch(i, j, k) = ghostSentinel(field, i, j, k);
-            continue;
-          }
-          const std::array<int, 3> index = {i, j, k};
-          std::array<int, 3> global{};
-          for (int axis = 0; axis < 3; ++axis) {
-            const int raw =
-                rawGlobalCoordinate(vct.getCoordinates(axis),
-                                    scenario.localCells[axis], index[axis]);
-            global[axis] =
-                canonicalCoordinate(raw, domainCells(scenario, axis),
-                                    scenario.particlePeriodic[axis] != 0);
-          }
-          fields[field].fetch(i, j, k) =
-              conventionalValue(field, global[0], global[1], global[2]);
-        }
-      }
-    }
-  }
-}
-
-bool conventionalOutputIsDefined(const Scenario& scenario,
-                                 const VCtopology3D& vct, int i, int j, int k,
-                                 int nx, int ny, int nz) {
-  const std::array<int, 3> index = {i, j, k};
-  const std::array<int, 3> extent = {nx, ny, nz};
-  int ghostAxes = 0;
-  bool hasMissingNeighbor = false;
-  for (int axis = 0; axis < 3; ++axis) {
-    if (isPhysical(index[axis], extent[axis]))
-      continue;
-    ++ghostAxes;
-    hasMissingNeighbor =
-        hasMissingNeighbor ||
-        !ghostHasNeighbor(index[axis], extent[axis], vct.getCoordinates(axis),
-                          scenario.dims[axis],
-                          scenario.particlePeriodic[axis] != 0);
-  }
-  return ghostAxes != 3 || !hasMissingNeighbor;
-}
-
-double expectedConventional(const Scenario& scenario, const VCtopology3D& vct,
-                            int field, int i, int j, int k, int nx, int ny,
-                            int nz) {
-  const std::array<int, 3> index = {i, j, k};
-  const std::array<int, 3> extent = {nx, ny, nz};
-
-  for (int axis = 0; axis < 3; ++axis) {
-    if (!ghostHasNeighbor(index[axis], extent[axis], vct.getCoordinates(axis),
-                          scenario.dims[axis],
-                          scenario.particlePeriodic[axis] != 0)) {
-      return ghostSentinel(field, i, j, k);
-    }
-  }
-
-  std::array<int, 3> global{};
-  for (int axis = 0; axis < 3; ++axis) {
-    const int raw = rawGlobalCoordinate(vct.getCoordinates(axis),
-                                        scenario.localCells[axis], index[axis]);
-    global[axis] = canonicalCoordinate(raw, domainCells(scenario, axis),
-                                       scenario.particlePeriodic[axis] != 0);
-  }
-  return conventionalValue(field, global[0], global[1], global[2]);
-}
-
 void initializeAdditive(HostFields& fields, int rank, int nx, int ny, int nz) {
   for (int field = 0; field < kFieldCount; ++field) {
     for (int i = 0; i < nx; ++i) {
@@ -519,111 +448,52 @@ void initializeAdditive(HostFields& fields, int rank, int nx, int ny, int nz) {
   }
 }
 
-size_t globalNodeIndex(const std::array<int, 3>& node,
-                       const std::array<int, 3>& nodeCounts) {
-  return (static_cast<size_t>(node[0]) * nodeCounts[1] + node[1]) *
-             nodeCounts[2] +
-         node[2];
-}
-
-std::array<std::vector<double>, kFieldCount>
-buildAdditiveOracle(const Scenario& scenario, const VCtopology3D& vct, int rank,
-                    int nx, int ny, int nz) {
-  std::array<int, 3> globalCells{};
-  std::array<int, 3> nodeCounts{};
-  for (int axis = 0; axis < 3; ++axis) {
-    globalCells[axis] = domainCells(scenario, axis);
-    nodeCounts[axis] =
-        globalCells[axis] + (scenario.particlePeriodic[axis] ? 0 : 1);
-  }
-  const size_t totalNodes =
-      static_cast<size_t>(nodeCounts[0]) * nodeCounts[1] * nodeCounts[2];
-  std::array<std::vector<double>, kFieldCount> sums;
-  for (auto& sum : sums)
-    sum.assign(totalNodes, 0.0);
-
-  for (int i = 1; i <= nx - 2; ++i) {
-    for (int j = 1; j <= ny - 2; ++j) {
-      for (int k = 1; k <= nz - 2; ++k) {
-        const std::array<int, 3> index = {i, j, k};
-        std::array<int, 3> node{};
-        for (int axis = 0; axis < 3; ++axis) {
-          const int raw = rawGlobalCoordinate(
-              vct.getCoordinates(axis), scenario.localCells[axis], index[axis]);
-          node[axis] = canonicalCoordinate(
-              raw, globalCells[axis], scenario.particlePeriodic[axis] != 0);
-        }
-        const size_t flat = globalNodeIndex(node, nodeCounts);
-        for (int field = 0; field < kFieldCount; ++field) {
-          sums[field][flat] += localContribution(field, rank, i, j, k);
-        }
-      }
-    }
-  }
-
-  for (auto& sum : sums) {
-    MPI_Allreduce(MPI_IN_PLACE, sum.data(), static_cast<int>(sum.size()),
-                  MPI_DOUBLE, MPI_SUM, vct.getParticleComm());
-  }
-  return sums;
-}
-
-int checkConventional(HostFields& fields, const Scenario& scenario,
-                      const VCtopology3D& vct, int rank, const char* backend,
-                      int nx, int ny, int nz) {
-  Checker check{rank, scenario.name, "conventional", backend};
-  for (int field = 0; field < kFieldCount; ++field) {
-    for (int i = 0; i < nx; ++i) {
-      for (int j = 0; j < ny; ++j) {
-        for (int k = 0; k < nz; ++k) {
-          if (!conventionalOutputIsDefined(scenario, vct, i, j, k, nx, ny,
-                                           nz)) {
-            continue;
-          }
-          check.exact(
-              fields[field].get(i, j, k),
-              expectedConventional(scenario, vct, field, i, j, k, nx, ny, nz),
-              field, i, j, k);
-        }
-      }
-    }
-  }
-  return check.failures;
-}
-
+// Accumulate and check the same global node indices. The reference sum uses
+// only the process grid and MPI_Allreduce, independently of the halo code.
 int checkAdditive(HostFields& fields, const Scenario& scenario,
                   const VCtopology3D& vct, int rank, const char* backend,
                   int nx, int ny, int nz) {
-  Checker check{rank, scenario.name, "additive", backend};
-  const auto sums = buildAdditiveOracle(scenario, vct, rank, nx, ny, nz);
-
-  std::array<int, 3> globalCells{};
-  std::array<int, 3> nodeCounts{};
+  std::array<int, 3> globalCells{}, nodeCounts{};
+  size_t totalNodes = 1;
   for (int axis = 0; axis < 3; ++axis) {
     globalCells[axis] = domainCells(scenario, axis);
     nodeCounts[axis] =
         globalCells[axis] + (scenario.particlePeriodic[axis] ? 0 : 1);
+    totalNodes *= nodeCounts[axis];
   }
+  const auto forEachNode = [&](auto visit) {
+    for (int i = 1; i < nx - 1; ++i)
+      for (int j = 1; j < ny - 1; ++j)
+        for (int k = 1; k < nz - 1; ++k) {
+          const int index[] = {i, j, k};
+          size_t flat = 0;
+          for (int axis = 0; axis < 3; ++axis) {
+            const int raw =
+                rawGlobalCoordinate(vct.getCoordinates(axis),
+                                    scenario.localCells[axis], index[axis]);
+            flat = flat * nodeCounts[axis] +
+                   canonicalCoordinate(raw, globalCells[axis],
+                                       scenario.particlePeriodic[axis] != 0);
+          }
+          for (int field = 0; field < kFieldCount; ++field)
+            visit(field, i, j, k, flat);
+        }
+  };
 
-  for (int i = 1; i <= nx - 2; ++i) {
-    for (int j = 1; j <= ny - 2; ++j) {
-      for (int k = 1; k <= nz - 2; ++k) {
-        const std::array<int, 3> index = {i, j, k};
-        std::array<int, 3> node{};
-        for (int axis = 0; axis < 3; ++axis) {
-          const int raw = rawGlobalCoordinate(
-              vct.getCoordinates(axis), scenario.localCells[axis], index[axis]);
-          node[axis] = canonicalCoordinate(
-              raw, globalCells[axis], scenario.particlePeriodic[axis] != 0);
-        }
-        const size_t flat = globalNodeIndex(node, nodeCounts);
-        for (int field = 0; field < kFieldCount; ++field) {
-          check.exact(fields[field].get(i, j, k), sums[field][flat], field, i,
-                      j, k);
-        }
-      }
-    }
-  }
+  std::array<std::vector<double>, kFieldCount> sums;
+  for (auto& sum : sums)
+    sum.assign(totalNodes, 0.0);
+  forEachNode([&](int field, int i, int j, int k, size_t flat) {
+    sums[field][flat] += localContribution(field, rank, i, j, k);
+  });
+  for (auto& sum : sums)
+    MPI_Allreduce(MPI_IN_PLACE, sum.data(), static_cast<int>(sum.size()),
+                  MPI_DOUBLE, MPI_SUM, vct.getParticleComm());
+
+  Checker check{rank, scenario.name, "additive", backend};
+  forEachNode([&](int field, int i, int j, int k, size_t flat) {
+    check.exact(fields[field].get(i, j, k), sums[field][flat], field, i, j, k);
+  });
   return check.failures;
 }
 
@@ -697,34 +567,13 @@ int checkHostFaces(const Scenario& scenario, const VCtopology3D& vct, int rank,
   return failures;
 }
 
-int runCpu(ExchangeCase exchangeCase, const Scenario& scenario,
-           const VCtopology3D& vct, EMfields3D& emFields, int rank, int nx,
-           int ny, int nz) {
-  HostFields fields(nx, ny, nz);
-  if (exchangeCase == ExchangeCase::Conventional) {
-    initializeConventional(fields, scenario, vct, nx, ny, nz);
-    for (int field = 0; field < kFieldCount; ++field) {
-      communicateNode_P(nx, ny, nz, fields[field].fetch_arr3(), &vct,
-                        &emFields);
-    }
-    return checkConventional(fields, scenario, vct, rank, "cpu", nx, ny, nz) +
-           checkHostFaces(scenario, vct, rank, nx, ny, nz);
-  }
-
-  initializeAdditive(fields, rank, nx, ny, nz);
-  for (int field = 0; field < kFieldCount; ++field) {
-    communicateInterp(nx, ny, nz, fields[field].fetch_arr3(), &vct, &emFields);
-  }
-  return checkAdditive(fields, scenario, vct, rank, "cpu", nx, ny, nz);
-}
-
-// ---- GPU: every exchange plan, checked on every entry ----
-
+// Host and device copy exchanges use the same independent value oracle.
 struct PlanVariant {
   const char* name;
   int geometry; // 0 centres, 1 nodes with send offset 1, 2 nodes with offset 0
   bool particle;
   bool faceOnly;
+  HaloBoundaryExchange* hostExchange = nullptr;
 };
 
 struct ArrayShape {
@@ -753,20 +602,18 @@ int copySource(const Scenario& scenario, const VCtopology3D& vct, int axis,
   const int processes = scenario.dims[axis];
   const int coordinate = vct.getCoordinates(axis);
   int source = coordinate, index = i;
-  exists = true;
+  exists = ghostHasNeighbor(i, shape.n[axis], coordinate, processes, periodic);
   if (i == 0) {
-    exists = periodic || coordinate > 0;
     source = positiveModulo(coordinate - 1, processes);
     index = localCellsAt(scenario, axis, source) + kGhosts[geometry] - 2 -
             shape.offset;
   } else if (i == shape.n[axis] - 1) {
-    exists = periodic || coordinate + 1 < processes;
     source = positiveModulo(coordinate + 1, processes);
     index = 1 + shape.offset;
   }
-  const int global = source * scenario.localCells[axis] + index - 1;
-  return periodic ? positiveModulo(global, domainCells(scenario, axis))
-                  : global;
+  const int global =
+      rawGlobalCoordinate(source, scenario.localCells[axis], index);
+  return canonicalCoordinate(global, domainCells(scenario, axis), periodic);
 }
 
 double taggedValue(int field, const std::array<int, 3>& g, int tag) {
@@ -777,12 +624,12 @@ double taggedSentinel(int field, int i, int j, int k, int tag) {
   return ghostSentinel(field, i, j, k) - tag * 100000000000.0;
 }
 
-/** Visit every entry: (field, index, expected value after the exchange of
- *  variant, value before it). */
-template <typename Visit>
-void forEachEntry(const Scenario& scenario, const VCtopology3D& vct,
-                  const PlanVariant& variant, const ArrayShape& shape, int tag,
-                  Visit visit) {
+// Without a checker, seed all entries, including the ghosts. For a check,
+// derive the expected source directly from the process coordinates.
+void planEntries(const Scenario& scenario, const VCtopology3D& vct,
+                 const PlanVariant& variant, const ArrayShape& shape, int tag,
+                 HostFields& host, Checker* check = nullptr,
+                 Backend backend = Backend::Gpu) {
   const auto& periodic =
       variant.particle ? scenario.particlePeriodic : scenario.periodic;
   for (int field = 0; field < kFieldCount; ++field)
@@ -804,10 +651,19 @@ void forEachEntry(const Scenario& scenario, const VCtopology3D& vct,
           const double before = ghostAxes == 0
                                     ? taggedValue(field, global, tag)
                                     : taggedSentinel(field, i, j, k, tag);
+          if (!check) {
+            host[field].fetch(i, j, k) = before;
+            continue;
+          }
+          // A full host transfer can carry undefined physical corners.
+          if (backend == Backend::Cpu && !variant.faceOnly && !exists &&
+              ghostAxes == 3)
+            continue;
           const bool copied = exists && (ghostAxes == 1 ||
                                          (ghostAxes > 1 && !variant.faceOnly));
-          visit(field, i, j, k,
-                copied ? taggedValue(field, global, tag) : before, before);
+          check->exact(host[field].get(i, j, k),
+                       copied ? taggedValue(field, global, tag) : before, field,
+                       i, j, k);
         }
 }
 
@@ -824,10 +680,7 @@ struct PlanCase {
       : variant(v), shape(shapeOf(scenario, vct, v.geometry)), tag(t),
         host(shape.n[0], shape.n[1], shape.n[2]),
         device(shape.n[0], shape.n[1], shape.n[2]) {
-    forEachEntry(scenario, vct, variant, shape, tag,
-                 [&](int field, int i, int j, int k, double, double before) {
-                   host[field].fetch(i, j, k) = before;
-                 });
+    planEntries(scenario, vct, variant, shape, tag, host);
     // GPUFieldArray3 initializes with cudaMemset on the legacy default
     // stream, which a cudaStreamNonBlocking stream does not wait for
     cudaErrChk(cudaDeviceSynchronize());
@@ -858,29 +711,61 @@ struct PlanCase {
     for (int field = 0; field < kFieldCount; ++field)
       device[field].copyToHost(host[field].fetch_arr());
     Checker checker{rank, scenario.name, variant.name, label};
-    forEachEntry(scenario, vct, variant, shape, tag,
-                 [&](int field, int i, int j, int k, double expected, double) {
-                   checker.exact(host[field].get(i, j, k), expected, field, i,
-                                 j, k);
-                 });
+    planEntries(scenario, vct, variant, shape, tag, host, &checker);
     return checker.failures;
   }
 };
 
 constexpr std::array<PlanVariant, 12> kPlanVariants = {{
-    {"centre field", 0, false, false},
-    {"centre field faces", 0, false, true},
-    {"centre particle", 0, true, false},
-    {"centre particle faces", 0, true, true},
-    {"node1 field", 1, false, false},
-    {"node1 field faces", 1, false, true},
-    {"node1 particle", 1, true, false},
-    {"node1 particle faces", 1, true, true},
+    {"centre field", 0, false, false, communicateCenterBC},
+    {"centre field faces", 0, false, true, communicateCenterBoxStencilBC},
+    {"centre particle", 0, true, false, communicateCenterBC_P},
+    {"centre particle faces", 0, true, true, communicateCenterBoxStencilBC_P},
+    {"node1 field", 1, false, false, communicateNodeBC},
+    {"node1 field faces", 1, false, true, communicateNodeBoxStencilBC},
+    {"node1 particle", 1, true, false, communicateNodeBC_P},
+    {"node1 particle faces", 1, true, true, communicateNodeBoxStencilBC_P},
     {"node0 field", 2, false, false},
     {"node0 field faces", 2, false, true},
     {"node0 particle", 2, true, false},
     {"node0 particle faces", 2, true, true},
 }};
+
+int runCpu(ExchangeCase exchangeCase, const Scenario& scenario,
+           const VCtopology3D& vct, EMfields3D& emFields, int rank, int nx,
+           int ny, int nz) {
+  if (exchangeCase == ExchangeCase::Additive) {
+    HostFields fields(nx, ny, nz);
+    initializeAdditive(fields, rank, nx, ny, nz);
+    for (int field = 0; field < kFieldCount; ++field)
+      communicateInterp(nx, ny, nz, fields[field].fetch_arr3(), &vct,
+                        &emFields);
+    return checkAdditive(fields, scenario, vct, rank, "cpu", nx, ny, nz);
+  }
+
+  int failures = checkHostFaces(scenario, vct, rank, nx, ny, nz);
+  for (const auto& variant : kPlanVariants) {
+    if (!variant.hostExchange)
+      continue;
+    const auto shape = shapeOf(scenario, vct, variant.geometry);
+    const auto& [x, y, z] = shape.n;
+    HostFields fields(x, y, z);
+    planEntries(scenario, vct, variant, shape, 0, fields);
+    for (int field = 0; field < kFieldCount; ++field) {
+      // Exercise the solver's raw particle exchange as well as its BC variant.
+      // -1 leaves physical faces unchanged for the exchange check.
+      if (variant.hostExchange == communicateNodeBC_P && field == 0)
+        communicateNode_P(x, y, z, fields[field].fetch_arr3(), &vct, &emFields);
+      else
+        variant.hostExchange(x, y, z, fields[field], -1, -1, -1, -1, -1, -1,
+                             &vct, &emFields);
+    }
+    Checker check{rank, scenario.name, variant.name, "cpu"};
+    planEntries(scenario, vct, variant, shape, 0, fields, &check, Backend::Cpu);
+    failures += check.failures;
+  }
+  return failures;
+}
 
 /** Every plan, blocking and, with the split exchange resources (overlap),
  *  split; then a pipeline of exchanges. */
@@ -902,6 +787,10 @@ int runGpuPlans(const Scenario& scenario, const VCtopology3D& vct,
                                       : "gpu, HaloOverlap 0");
     }
   }
+
+  // Rebuild on the same field object before exercising the pipeline.
+  emFields.gpuFreeHaloBuffers();
+  emFields.gpuAllocateHaloBuffers();
 
   // Exchanges with different plans back to back, split and blocking (only
   // blocking without the split resources), with no host synchronization
@@ -985,8 +874,15 @@ int runScenario(ExchangeCase exchangeCase, Backend backend,
       localFailures += check.failures;
     } else {
       if (runsCpu(backend) && overlap) {
+        MPI_Errhandler before, after;
+        MPI_Comm_get_errhandler(vct.getParticleComm(), &before);
         localFailures +=
             runCpu(exchangeCase, scenario, vct, emFields, rank, nx, ny, nz);
+        MPI_Comm_get_errhandler(vct.getParticleComm(), &after);
+        if (before != after)
+          throw std::runtime_error("host halo changed the MPI error handler");
+        MPI_Errhandler_free(&before);
+        MPI_Errhandler_free(&after);
       }
       if (runsGpu(backend)) {
         localFailures += runGpu(exchangeCase, scenario, vct, emFields, rank, nx,

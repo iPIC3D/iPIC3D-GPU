@@ -64,12 +64,18 @@
 #ifndef SRC_INCLUDE_CONFIG_FILE_H
 #define SRC_INCLUDE_CONFIG_FILE_H
 
-#include "errors.h"
+#include "parseNumber.h"
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <locale>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
 
 using std::string;
 
@@ -80,9 +86,6 @@ protected:
   string myComment;                    // separator between value and comments
   string mySentry;                     // optional string to signal end of file
   std::map<string, string> myContents; // extracted keys and values
-
-  typedef std::map<string, string>::iterator mapi;
-  typedef std::map<string, string>::const_iterator mapci;
 
   // Methods
 public:
@@ -96,6 +99,21 @@ public:
   template <class T> bool readInto(T& var, const string& key) const;
   template <class T>
   bool readInto(T& var, const string& key, const T& value) const;
+
+  struct InputError : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+  };
+
+  enum class BoolFormat { Flag, Binary, YesNo };
+  static bool parseBool(const string& key, const string& text,
+                        BoolFormat format);
+  // An absent switch keeps the caller's typed default.
+  void readSwitch(const string& key, bool& value,
+                  BoolFormat format = BoolFormat::Binary) const;
+
+  // Includes lists from probe trajectory files. Callers check cardinality.
+  template <class T>
+  static bool readList(std::string_view text, std::vector<T>& values);
 
   // Modify keys and values
   template <class T> void add(string key, const T& value);
@@ -124,8 +142,14 @@ public:
   friend std::istream& operator>>(std::istream& is, ConfigFile& cf);
 
 protected:
+  static constexpr char whitespace[] = " \n\t\v\r\f";
+  const string* findValue(const string& key) const {
+    const auto p = myContents.find(key);
+    return p == myContents.end() ? nullptr : &p->second;
+  }
   template <class T> static string T_as_string(const T& t);
-  template <class T> static T string_as_T(const string& s);
+  template <class T> static T convert(const string& key, const string& text);
+  template <class T> static bool readNumber(std::string_view token, T& value);
   static void trim(string& s);
 
   // Exception types
@@ -134,7 +158,7 @@ public:
     string filename;
     file_not_found(const string& filename_ = string()) : filename(filename_) {}
   };
-  struct key_not_found { // thrown only by T read(key) variant of read()
+  struct key_not_found {
     string key;
     key_not_found(const string& key_ = string()) : key(key_) {}
   };
@@ -142,90 +166,81 @@ public:
 
 /* static */
 template <class T> string ConfigFile::T_as_string(const T& t) {
-  // Convert from a T to a string
-  // Type T must support << operator
+  // Match the deck syntax and preserve the value on a numeric round trip.
   std::ostringstream ost;
+  ost.imbue(std::locale::classic());
+  if constexpr (std::is_floating_point_v<T>)
+    ost.precision(std::numeric_limits<T>::max_digits10);
   ost << t;
   return ost.str();
 }
 
-/* static */
-template <class T> T ConfigFile::string_as_T(const string& s) {
-  // Convert from a string to a T
-  // Type T must support >> operator
-  T t;
-  std::istringstream ist(s);
-  ist >> t;
-  return t;
+// Decks allow a leading plus. from_chars accepts only a leading minus.
+template <class T>
+bool ConfigFile::readNumber(std::string_view token, T& value) {
+  if (token.size() > 1 && token.front() == '+' && token[1] != '-')
+    token.remove_prefix(1);
+  return iPic3D::parseNumber(token, value);
 }
 
-/* static */
-template <> inline string ConfigFile::string_as_T<string>(const string& s) {
-  // Convert from a string to a string
-  // In other words, do nothing
-  return s;
-}
-
-/* static */
-template <> inline bool ConfigFile::string_as_T<bool>(const string& s) {
-  using std::cout;
-  using std::endl;
-
-  // Convert from a string to a bool
-  // Interpret "false", "F", "no", "n", "0" as false
-  // Interpret "true", "T", "yes", "y", "1", "-1", or anything else as true
-  bool b = true;
-  string sup = s;
-  for (string::iterator p = sup.begin(); p != sup.end(); ++p)
-    *p = toupper(*p); // make string all caps
-  if (sup == string("FALSE") || sup == string("F") || sup == string("NO") ||
-      sup == string("N") || sup == string("0") || sup == string("NONE")) {
-    b = false;
+template <class T>
+bool ConfigFile::readList(std::string_view text, std::vector<T>& values) {
+  values.clear();
+  auto first = text.find_first_not_of(whitespace);
+  while (first != text.npos) {
+    const auto end = text.find_first_of(whitespace, first);
+    T value;
+    if (!readNumber(text.substr(first, end - first), value))
+      return false;
+    values.push_back(value);
+    first = text.find_first_not_of(whitespace, end);
   }
-  return b;
+  return true;
+}
+
+template <class T>
+T ConfigFile::convert(const string& key, const string& text) {
+  if constexpr (std::is_same_v<T, string>) {
+    return text;
+  } else if constexpr (std::is_same_v<T, bool>) {
+    return parseBool(key, text, BoolFormat::Flag);
+  } else {
+    T value{};
+    if (!readNumber(text, value)) {
+      const char* expected =
+          std::is_integral_v<T> ? "one integer" : "one finite number";
+      throw InputError(key + " needs " + expected + ", got '" + text + "'");
+    }
+    return value;
+  }
 }
 
 template <class T> T ConfigFile::read(const string& key) const {
-  // Read the value corresponding to key
-  mapci p = myContents.find(key);
-  if (p == myContents.end())
-    eprintf("key not found: %s", key.c_str());
-  // throw key_not_found(key);
-  return string_as_T<T>(p->second);
+  const auto* text = findValue(key);
+  if (!text)
+    throw InputError("key not found: " + key);
+  return convert<T>(key, *text);
 }
 
 template <class T> T ConfigFile::read(const string& key, const T& value) const {
-  // Return the value corresponding to key or given default value
-  // if key is not found
-  mapci p = myContents.find(key);
-  if (p == myContents.end())
-    return value;
-  return string_as_T<T>(p->second);
+  const auto* text = findValue(key);
+  return text ? convert<T>(key, *text) : value;
 }
 
 template <class T> bool ConfigFile::readInto(T& var, const string& key) const {
-  // Get the value corresponding to key and store in var
-  // Return true if key is found
-  // Otherwise leave var untouched
-  mapci p = myContents.find(key);
-  bool found = (p != myContents.end());
-  if (found)
-    var = string_as_T<T>(p->second);
-  return found;
+  const auto* text = findValue(key);
+  if (!text)
+    return false;
+  var = convert<T>(key, *text);
+  return true;
 }
 
 template <class T>
 bool ConfigFile::readInto(T& var, const string& key, const T& value) const {
-  // Get the value corresponding to key and store in var
-  // Return true if key is found
-  // Otherwise set var to given default
-  mapci p = myContents.find(key);
-  bool found = (p != myContents.end());
-  if (found)
-    var = string_as_T<T>(p->second);
-  else
-    var = value;
-  return found;
+  if (readInto(var, key))
+    return true;
+  var = value;
+  return false;
 }
 
 template <class T> void ConfigFile::add(string key, const T& value) {

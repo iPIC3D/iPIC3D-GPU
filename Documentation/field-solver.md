@@ -29,7 +29,7 @@ Boundary rows of the solve are described in [Boundary conditions](boundary-condi
 | `BlockJacobiSweeps`, `BlockJacobiOmega` | `1`, `1.0` | Richardson sweeps and relaxation of the block-Jacobi preconditioner |
 | `ChebyshevMaxIter` | `20` | Iterations of `SolverType = Chebyshev` |
 | `ChebyshevEigMin`, `ChebyshevEigMax` | `0.0` | Its eigenvalue bounds. At 0 or below, the lower bound is 1 and the upper bound is estimated |
-| `Smooth`, `SmoothNiter` | `1.0`, `6` | [Smoothing](#smoothing) coefficient and passes. `Smooth = 1` or `SmoothNiter = 0` disables it |
+| `Smooth`, `SmoothNiter` | `1.0`, `6` | [Smoothing](#smoothing) coefficient in [0, 1] and nonnegative integer pass count. `Smooth = 1` or `SmoothNiter = 0` disables it |
 | `HaloOverlap` | `0` | `1`: [overlap the halo exchanges](#overlapped-halo-exchange) with computation |
 | `PoissonCorrection`, `PoissonCorrectionCycle` | `no`, `10` | ∇·E correction (`yes`) and its interval, at least 1 when on |
 | `PoissonCorrectionPlanetCells` | `-1` | For p ≥ 0 in a planet case, zero the div(E) correction source in cells centred within R + p Δx of the planet centre (x-z distance in `Dipole2D`). This excludes their local Gauss error before the solver projects out its null space. The potential and electric-field correction still extend into the masked region. A negative value disables the mask. |
@@ -85,6 +85,8 @@ On domain faces, the E smoothing keeps the values the solve imposes (E_t = 0 on 
 Either guard prints the reason on rank 0 and calls `MPI_Abort` before the failed result is used. No further output or checkpoint is written, including the final one, so the restart slots keep the checkpoints written before the failure. A non-finite residual stops any Krylov solve at once, whatever these keys.
 
 ## ∇·B cleaning
+
+The ∇·E and ∇·B schedules are independent. Each requires lowercase `yes` to enable it and a positive integer interval when enabled. An enabled correction runs on multiples of its interval, including cycle zero. Restarting preserves the absolute cycle number. For example, with intervals 3 and 2, both run at cycle 6 and only ∇·B runs at cycle 8.
 
 `divBCorrection = yes` cleans the cell B every `divBCorrectionCycle` cycles, in the B update after Faraday's law and the face treatments, before B is interpolated to the nodes. Faraday's law does not change divC2N(B) (divC2N∘curlN2C = 0), so the cleaning removes the divergence of the initial or restarted field and what the face treatments create.
 

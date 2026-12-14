@@ -34,14 +34,12 @@
 #include "limits.h"   // for INT_MAX
 #include "string.h"
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <fstream>
 #include <math.h>
 #include <mpi.h>
 #include <numeric>
-#include <optional>
 #include <sstream>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,78 +91,38 @@ CaseType parseCaseType(const std::string& s) {
   return CaseType::Default;
 }
 
-bool parseTrackParticleIDToken(const std::string& token) {
-  std::string lower;
-  lower.reserve(token.size());
-  for (char ch : token)
-    lower.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-
-  if (lower == "0" || lower == "false" || lower == "f" || lower == "no" ||
-      lower == "n" || lower == "none")
-    return false;
-  return true;
-}
-
 std::vector<unsigned char> parseTrackParticleIDMask(const ConfigFile& config,
                                                     int count) {
-  std::vector<unsigned char> mask(static_cast<size_t>(count), 0);
-  const std::string raw =
-      config.read<std::string>("TrackParticleID", std::string());
-  std::istringstream iss(raw);
-  std::vector<unsigned char> values;
-  std::string token;
-  while (iss >> token)
-    values.push_back(parseTrackParticleIDToken(token) ? 1 : 0);
-
-  if (values.empty())
-    return mask;
-  if (values.size() == 1) {
-    std::fill(mask.begin(), mask.end(), values[0]);
-    return mask;
-  }
-
-  const size_t ncopy = std::min(mask.size(), values.size());
-  std::copy(values.begin(), values.begin() + ncopy, mask.begin());
+  std::vector<unsigned char> mask(count, 0);
+  const string key = "TrackParticleID";
+  std::istringstream in(config.read<string>(key, ""));
+  int n = 0;
+  string token;
+  while (n < count && in >> token)
+    mask[n++] = ConfigFile::parseBool(key, token, ConfigFile::BoolFormat::Flag);
+  // One flag broadcasts. A partial list leaves the other species off.
+  if (n == 1)
+    std::fill(mask.begin() + 1, mask.end(), mask.front());
   return mask;
 }
 
-/** The values of the input list text, "a b c ..." (none if empty), into
- *  read. @return false for a value that is not a number of the type (out of
- *  its range too), or not followed by a space or the end ("1.0.5" and "3+4"
- *  are no lists of two). */
-template <typename T>
-bool readList(const std::string& text, std::vector<T>& read) {
-  std::istringstream iss(text);
-  read.clear();
-  while (!(iss >> std::ws).eof()) {
-    T value;
-    if (!(iss >> value) || !(iss.eof() || std::isspace(iss.peek())))
-      return false;
-    // some C++ libraries read "inf" and "nan" as numbers
-    if constexpr (std::is_floating_point_v<T>)
-      if (!std::isfinite(value))
-        return false;
-    read.push_back(value);
-  }
-  return true;
-}
-
-/** The values of an optional input list "a b c ..." for the items of
- *  `values` (the species, the orbits of the probes): absent, it keeps them;
- *  one value goes to every item, otherwise one value per item. @return false
- *  for another number of values or a value that is not a number of the type
- *  (out of its range too). */
-template <typename T>
-bool readListPerItem(const ConfigFile& config, const char* key,
-                     std::vector<T>& values) {
-  std::vector<T> read;
-  if (!readList(config.read<std::string>(key, std::string()), read))
+// Keep typed defaults when absent. A supplied list has one value for all
+// items or one per species, probe orbit or axis.
+template <typename Container>
+bool readListPerItem(const ConfigFile& config, const string& key,
+                     Container& values) {
+  string text;
+  if (!config.readInto(text, key))
+    return true;
+  std::vector<typename Container::value_type> read;
+  if (!ConfigFile::readList(text, read) || read.empty())
     return false;
-  if (read.size() > 1 && read.size() != values.size())
+  if (read.size() == 1)
+    std::fill(values.begin(), values.end(), read.front());
+  else if (read.size() == values.size())
+    std::copy(read.begin(), read.end(), values.begin());
+  else
     return false;
-  for (size_t s = 0; s < values.size() && !read.empty(); s++)
-    values[s] = read[read.size() == 1 ? 0 : s];
   return true;
 }
 
@@ -218,23 +176,14 @@ void Collective::requireInput(bool ok, const char* fmt, ...) const {
   MPIdata::exit(1);
 }
 
-void Collective::readSwitch(const ConfigFile& config, const char* key,
-                            bool& value) const {
-  const string text = config.read<string>(key, value ? "1" : "0");
-  requireInput(text == "0" || text == "1", "%s must be 0 or 1, not \"%s\"", key,
-               text.c_str());
-  value = text == "1";
-}
-
 /*! Read the input before deriving grid spacing and selecting a checkpoint. */
 void Collective::ReadInput(string inputfile) {
   ConfigFile config(inputfile);
   ReadInput(config);
 }
 
-void Collective::ReadInput(const ConfigFile& config) {
+void Collective::ReadInput(const ConfigFile& config) try {
   using namespace std;
-  int test_verbose;
   // A list of a required key of exactly count values, one per species in
   // order (of `whose`: species, test-particle species, ...), into values; a
   // missing key, another number of values, or a value that is not a number
@@ -245,30 +194,11 @@ void Collective::ReadInput(const ConfigFile& config) {
     // a missing key reads as an empty list (count is at least 1)
     const string text = config.read<string>(key, "");
     std::vector<T> read;
-    requireInput(readList(text, read) && (int)read.size() == count,
+    requireInput(ConfigFile::readList(text, read) && (int)read.size() == count,
                  "%s needs %d value%s, one per %s, not \"%s\"", key, count,
                  count == 1 ? "" : "s", whose, text.c_str());
     values = std::make_unique<T[]>(count);
     std::copy(read.begin(), read.end(), values.get());
-  };
-  const auto readInt = [&](const string& key,
-                           std::optional<int> fallback = {}) {
-    const string text =
-        fallback ? config.read<string>(key, std::to_string(*fallback))
-                 : config.read<string>(key);
-    std::vector<int> values;
-    requireInput(readList(text, values) && values.size() == 1,
-                 "%s needs one integer, got '%s'", key.c_str(), text.c_str());
-    return values.front();
-  };
-  const auto readFiniteReal = [&](const char* key, double fallback) {
-    if (!config.keyExists(key))
-      return fallback;
-    std::vector<double> values;
-    const auto text = config.read<string>(key);
-    requireInput(readList(text, values) && values.size() == 1,
-                 "%s needs one finite number, got '%s'", key, text.c_str());
-    return values.front();
   };
   // the following variables are ALWAYS taken from inputfile, even if restarting
   {
@@ -282,19 +212,26 @@ void Collective::ReadInput(const ConfigFile& config) {
 #endif
 
     dt = config.read<double>("dt");
+    requireInput(dt > 0.0, "dt must be positive, got %g", dt);
     ncycles = config.read<int>("ncycles");
+    requireInput(ncycles >= 0, "ncycles must be nonnegative, got %d", ncycles);
     th = config.read<double>("th", 1.0);
     // the theta scheme is unconditionally stable only for th >= 1/2
     requireInput(th >= 0.5, "th must be at least 0.5, not %g", th);
 
-    Smooth = config.read<double>("Smooth", 1.0);
-    SmoothNiter = config.read<int>("SmoothNiter", 6);
     solver_ = iPic3D::kDefaultSolverConfig;
-    readSwitch(config, "HaloOverlap", solver_.haloOverlap);
-    solver_.sourceGrowthLimit =
-        readFiniteReal("SolverSourceGrowthLimit", solver_.sourceGrowthLimit);
-    readSwitch(config, "SolverStopOnNonConvergence",
-               solver_.stopOnNonConvergence);
+    auto& smoothing = solver_.smoothing;
+    config.readInto(smoothing.alpha, "Smooth");
+    config.readInto(smoothing.passes, "SmoothNiter");
+    // Outside [0, 1] the filter amplifies some modes.
+    requireInput(smoothing.alpha >= 0.0 && smoothing.alpha <= 1.0,
+                 "Smooth must be in [0, 1], not %g", smoothing.alpha);
+    requireInput(smoothing.passes >= 0,
+                 "SmoothNiter must be nonnegative, got %d", smoothing.passes);
+    config.readSwitch("HaloOverlap", solver_.haloOverlap);
+    config.readInto(solver_.sourceGrowthLimit, "SolverSourceGrowthLimit");
+    config.readSwitch("SolverStopOnNonConvergence",
+                      solver_.stopOnNonConvergence);
 
     SaveDirName = config.read<string>("SaveDirName", "data");
     RestartDirName = config.read<string>("RestartDirName", "data");
@@ -395,22 +332,22 @@ void Collective::ReadInput(const ConfigFile& config) {
                  "(USE_PHDF5=ON); shdf5 writes the fields with serial HDF5, "
                  "one file per rank");
     SimName = config.read<string>("SimulationName");
-    PoissonCorrection = config.read<string>("PoissonCorrection", "no");
-    PoissonCorrectionCycle = config.read<int>("PoissonCorrectionCycle", 10);
+    const auto readCleaning = [&](const string& key,
+                                  iPic3D::CleaningSchedule& schedule) {
+      config.readSwitch(key, schedule.enabled, ConfigFile::BoolFormat::YesNo);
+      const string cycleKey = key + "Cycle";
+      config.readInto(schedule.interval, cycleKey);
+      requireInput(!schedule.enabled || schedule.interval >= 1,
+                   "%s must be at least 1, not %d", cycleKey.c_str(),
+                   schedule.interval);
+    };
+    readCleaning("PoissonCorrection", solver_.divE);
+    readCleaning("divBCorrection", solver_.divB);
     PoissonCorrectionPlanetCells =
-        readFiniteReal("PoissonCorrectionPlanetCells", -1);
+        config.read<double>("PoissonCorrectionPlanetCells", -1);
     poissonCorrectionExcludeOpenLayers = false;
-    readSwitch(config, "PoissonCorrectionExcludeOpenLayers",
-               poissonCorrectionExcludeOpenLayers);
-    divBCorrection = config.read<string>("divBCorrection", "no");
-    divBCorrectionCycle = config.read<int>("divBCorrectionCycle", 10);
-    // the field solver takes cycle % <name>Cycle
-    requireInput(PoissonCorrection != "yes" || PoissonCorrectionCycle >= 1,
-                 "PoissonCorrectionCycle must be at least 1, not %d",
-                 PoissonCorrectionCycle);
-    requireInput(divBCorrection != "yes" || divBCorrectionCycle >= 1,
-                 "divBCorrectionCycle must be at least 1, not %d",
-                 divBCorrectionCycle);
+    config.readSwitch("PoissonCorrectionExcludeOpenLayers",
+                      poissonCorrectionExcludeOpenLayers);
 
     readExactList("rhoINIT", ns, "species", rhoINIT);
     readExactList("rhoINJECT", ns, "species", rhoINJECT);
@@ -429,9 +366,9 @@ void Collective::ReadInput(const ConfigFile& config) {
     const auto readKrylov = [&](iPic3D::KrylovOptions& opts, const char* length,
                                 const char* restarts, const char* tolerance,
                                 bool active) {
-      opts.restartLength = readInt(length, opts.restartLength);
-      opts.maxRestarts = readInt(restarts, opts.maxRestarts);
-      opts.tolerance = readFiniteReal(tolerance, opts.tolerance);
+      config.readInto(opts.restartLength, length);
+      config.readInto(opts.maxRestarts, restarts);
+      config.readInto(opts.tolerance, tolerance);
       requireInput(opts.restartLength >= 1 &&
                        opts.restartLength <= iPic3D::kMaxRestartLength,
                    "%s must be in [1, %d], not %d", length,
@@ -448,26 +385,22 @@ void Collective::ReadInput(const ConfigFile& config) {
                "GMREStol", solver_.method != MaxwellSolver::Chebyshev);
     readKrylov(solver_.cleaning, "DivCleaningRestartLength",
                "DivCleaningMaxRestarts", "DivCleaningTol",
-               PoissonCorrection == "yes" || divBCorrection == "yes");
+               solver_.cleaningEnabled());
     NiterMover = config.read<int>("NiterMover", 3);
     // the movers take the average velocity from the first iteration
     requireInput(NiterMover >= 1, "NiterMover must be at least 1, not %d",
                  NiterMover);
-    solver_.chebMaxIter = readInt("ChebyshevMaxIter", solver_.chebMaxIter);
-    solver_.chebEigMin = readFiniteReal("ChebyshevEigMin", solver_.chebEigMin);
-    solver_.chebEigMax = readFiniteReal("ChebyshevEigMax", solver_.chebEigMax);
-    solver_.blockJacobiSweeps =
-        readInt("BlockJacobiSweeps", solver_.blockJacobiSweeps);
-    solver_.blockJacobiOmega =
-        readFiniteReal("BlockJacobiOmega", solver_.blockJacobiOmega);
-    solver_.poissonChebMaxIter =
-        readInt("PoissonChebMaxIter", solver_.poissonChebMaxIter);
-    solver_.poissonChebRescaleEigMin = readFiniteReal(
-        "PoissonChebRescaleEigMin", solver_.poissonChebRescaleEigMin);
-    solver_.poissonChebRescaleEigMax = readFiniteReal(
-        "PoissonChebRescaleEigMax", solver_.poissonChebRescaleEigMax);
-    solver_.poissonChebEigRatio =
-        readFiniteReal("PoissonChebEigRatio", solver_.poissonChebEigRatio);
+    config.readInto(solver_.chebMaxIter, "ChebyshevMaxIter");
+    config.readInto(solver_.chebEigMin, "ChebyshevEigMin");
+    config.readInto(solver_.chebEigMax, "ChebyshevEigMax");
+    config.readInto(solver_.blockJacobiSweeps, "BlockJacobiSweeps");
+    config.readInto(solver_.blockJacobiOmega, "BlockJacobiOmega");
+    config.readInto(solver_.poissonChebMaxIter, "PoissonChebMaxIter");
+    config.readInto(solver_.poissonChebRescaleEigMin,
+                    "PoissonChebRescaleEigMin");
+    config.readInto(solver_.poissonChebRescaleEigMax,
+                    "PoissonChebRescaleEigMax");
+    config.readInto(solver_.poissonChebEigRatio, "PoissonChebEigRatio");
     // take the injection of the particless
     Vinj = config.read<double>("Vinj", 0.0);
 
@@ -506,7 +439,7 @@ void Collective::ReadInput(const ConfigFile& config) {
     restartMethod_ = readFileBackend("RestartWriteMethod");
     // outputs written on writer threads while the run goes on
     // (AsyncOutput.h), or at their cycle on the main thread
-    readSwitch(config, "AsyncOutput", asyncOutput);
+    config.readSwitch("AsyncOutput", asyncOutput);
     // the species whose particles are written, nonzero = on, every species
     // by default
     std::vector<int> particleSpecies(ns, 1);
@@ -568,7 +501,7 @@ void Collective::ReadInput(const ConfigFile& config) {
     CallFinalize = config.read<bool>("CallFinalize", true);
   }
 
-  c = readFiniteReal("c", 1.0);
+  c = config.read<double>("c", 1.0);
   // the Gaussian equations divide by c
   requireInput(c > 0.0, "the speed of light c must be positive, not %g", c);
   requireInput(c * c > 0. && std::isfinite(c * c),
@@ -620,16 +553,11 @@ void Collective::ReadInput(const ConfigFile& config) {
     periodicP[a] = config.read<bool>(key + "_P", periodicAxis[a]);
   }
 
-  // The Smooth filter damps every mode but k = 0 only for Smooth in [0, 1]:
-  // above 1 every other mode grows, below 0 the shortest ones do.  Below
-  // smoothFlipBound() it flips the shortest modes (a warning in Print).
-  requireInput(Smooth >= 0.0 && Smooth <= 1.0,
-               "Smooth must be in [0, 1], not %g", Smooth);
   // the div(B) face rules take the next inner node: a non-periodic direction
   // needs 2 cells
-  requireInput(divBCorrection != "yes" || ((nxc > 1 || periodicAxis[0]) &&
-                                           (nyc > 1 || periodicAxis[1]) &&
-                                           (nzc > 1 || periodicAxis[2])),
+  requireInput(!solver_.divB.enabled || ((nxc > 1 || periodicAxis[0]) &&
+                                         (nyc > 1 || periodicAxis[1]) &&
+                                         (nzc > 1 || periodicAxis[2])),
                "divBCorrection needs at least 2 cells along every non-periodic "
                "direction (a single-cell direction must be periodic)");
 
@@ -660,7 +588,7 @@ void Collective::ReadInput(const ConfigFile& config) {
                "planetReflectionType must be 0 (specular) or 1 (diffuse), "
                "not %d",
                planetReflectionType);
-  PlanetReflectMinRadius = readFiniteReal("PlanetReflectMinRadius", 1.05);
+  PlanetReflectMinRadius = config.read<double>("PlanetReflectMinRadius", 1.05);
   requireInput(PlanetReflectMinRadius >= 1.0,
                "PlanetReflectMinRadius must be at least 1, not %g",
                PlanetReflectMinRadius);
@@ -796,9 +724,11 @@ void Collective::ReadInput(const ConfigFile& config) {
   bool hasInflow = false;
   for (int f = 0; f < kFaces; ++f) {
     const string suffix = kFaceNames[f];
-    bcPHIface[f] = readInt("bcPHIface" + suffix, BoundaryDefaults::bcPHIface);
-    bcEMface[f] = readInt("bcEMface" + suffix);
-    bcPface[f] = readInt("bcPface" + suffix, BoundaryDefaults::bcPface);
+    bcPHIface[f] =
+        config.read<int>("bcPHIface" + suffix, BoundaryDefaults::bcPHIface);
+    bcEMface[f] = config.read<int>("bcEMface" + suffix);
+    bcPface[f] =
+        config.read<int>("bcPface" + suffix, BoundaryDefaults::bcPface);
     validateCode("bcEMface" + suffix, bcEMface[f], kFieldCodeNames);
     validateCode("bcPface" + suffix, bcPface[f], kParticleCodeNames);
     hasInflow |= isOpenInflowFace(f);
@@ -819,31 +749,32 @@ void Collective::ReadInput(const ConfigFile& config) {
     }
   }
   readOpenFaceControls(config);
-  openFaceZeroCurrentCycles = readFiniteReal(
+  openFaceZeroCurrentCycles = config.read<double>(
       "OpenFaceZeroCurrentCycles", BoundaryDefaults::OpenFaceZeroCurrentCycles);
   requireInput(openFaceZeroCurrentCycles >= 1.0,
                "OpenFaceZeroCurrentCycles must be at least 1, not %g",
                openFaceZeroCurrentCycles);
-  openFaceReportCycle =
-      readInt("OpenFaceReportCycle", BoundaryDefaults::OpenFaceReportCycle);
+  openFaceReportCycle = config.read<int>("OpenFaceReportCycle",
+                                         BoundaryDefaults::OpenFaceReportCycle);
 
   // EM field absorbing boundary condition parameters (SAL on by default; it
   // acts only on open faces, bcEMface = 2)
-  yes_sal = readInt("yes_sal", BoundaryDefaults::yes_sal);
-  n_layers_sal = readInt("n_layers_sal", BoundaryDefaults::n_layers_sal);
+  yes_sal = config.read<int>("yes_sal", BoundaryDefaults::yes_sal);
+  n_layers_sal =
+      config.read<int>("n_layers_sal", BoundaryDefaults::n_layers_sal);
   // B SAL on the components tangential to the face only: the global div(B)
   // correction is consistent only with this choice (see
   // Documentation/boundary-conditions.md)
   sal_tangential_B =
-      readInt("sal_tangential_B", BoundaryDefaults::sal_tangential_B);
+      config.read<int>("sal_tangential_B", BoundaryDefaults::sal_tangential_B);
 
   // E field inflow BC: master switch for the inflow rows of the Maxwell image
-  applyInflowBcsEImage =
-      readInt("ApplyInflowBcsEImage", BoundaryDefaults::ApplyInflowBcsEImage);
+  applyInflowBcsEImage = config.read<int>(
+      "ApplyInflowBcsEImage", BoundaryDefaults::ApplyInflowBcsEImage);
 
   // The equilibrium B forced on the y-wall layers of the GEM and ForceFree
   // cases every cycle: off by default (only the conductor walls' BCs)
-  forceWallB = readInt("ForceWallB", BoundaryDefaults::ForceWallB);
+  forceWallB = config.read<int>("ForceWallB", BoundaryDefaults::ForceWallB);
 
   // Fields on the outflow layers: kept as solved (default), or copied from
   // the reference plane
@@ -881,6 +812,8 @@ void Collective::ReadInput(const ConfigFile& config) {
     if (nzc % ZLEN)
       warning_printf("ZLEN=%d does not divide nzc=%d\n", ZLEN, nzc);
   }
+} catch (const ConfigFile::InputError& error) {
+  requireInput(false, "%s", error.what());
 }
 
 int Collective::localOpenLayerCells(int f, const Grid& grid) const {
@@ -903,7 +836,7 @@ unsigned Collective::readFaceMask(const ConfigFile& config,
   const string text = config.read<string>(key);
   std::vector<int> values;
   requireInput(
-      readList(text, values) && values.size() == kFaces,
+      ConfigFile::readList(text, values) && values.size() == kFaces,
       "%s needs 6 values (Xleft Xright Yleft Yright Zleft Zright), got '%s'",
       key, text.c_str());
   unsigned mask = 0;
@@ -1004,10 +937,10 @@ void Collective::readOpenFaceControls(const ConfigFile& config) {
 
 void Collective::readDataAnalysisInput(const ConfigFile& config) {
   DataAnalysisInput& in = dataAnalysis_;
-  in.cycle = config.read<int>("DataAnalysisCycle", in.cycle);
+  config.readInto(in.cycle, "DataAnalysisCycle");
   requireInput(in.cycle >= 0, "DataAnalysisCycle must be >= 0, not %d",
                in.cycle);
-  in.outputDir = config.read<string>("DataAnalysisOutputDir", in.outputDir);
+  config.readInto(in.outputDir, "DataAnalysisOutputDir");
   if (in.outputDir.empty())
     in.outputDir = "./";
   else if (in.outputDir.back() != '/')
@@ -1026,13 +959,13 @@ void Collective::readDataAnalysisInput(const ConfigFile& config) {
                  "%s = 1 needs a species in %s", switchKey, key);
   };
 
-  readSwitch(config, "VelocityHistogram", in.velocityHistogram);
+  config.readSwitch("VelocityHistogram", in.velocityHistogram);
   readSpeciesMask("VelocityHistGMMSpecies", 1, "VelocityHistogram",
                   in.velocityHistogram, in.histogramSpecies);
-  readSwitch(config, "VelocityHistogramMacrocells", in.histogramMacrocells);
+  config.readSwitch("VelocityHistogramMacrocells", in.histogramMacrocells);
   requireInput(!in.histogramMacrocells || in.velocityHistogram,
                "VelocityHistogramMacrocells = 1 needs VelocityHistogram = 1");
-  readSwitch(config, "VelocityHistogramFixedRange", in.histogramFixedRange);
+  config.readSwitch("VelocityHistogramFixedRange", in.histogramFixedRange);
   // the default range depends on the sign of the charge; Min defaults to -Max
   in.histogramMax.resize(ns);
   for (int s = 0; s < ns; s++)
@@ -1055,23 +988,19 @@ void Collective::readDataAnalysisInput(const ConfigFile& config) {
                  "and above its VelocityHistogramMin (%g), by a finite width",
                  s, in.histogramMax[s], in.histogramMin[s]);
 
-  readSwitch(config, "VelocityGMM", in.gmm);
+  config.readSwitch("VelocityGMM", in.gmm);
   requireInput(!in.gmm || in.velocityHistogram,
                "VelocityGMM = 1 needs VelocityHistogram = 1");
-  in.gmmComponents = config.read<int>("GMMComponents", in.gmmComponents);
-  in.gmmMaxIterations =
-      config.read<int>("GMMMaxIterations", in.gmmMaxIterations);
-  in.gmmConvergenceThreshold = config.read<double>("GMMConvergenceThreshold",
-                                                   in.gmmConvergenceThreshold);
-  readSwitch(config, "GMMWarmStart", in.gmmWarmStart);
-  readSwitch(config, "GMMNormalize", in.gmmNormalize);
-  readSwitch(config, "GMMCheckCovariance", in.gmmCheckCovariance);
-  in.gmmCovarianceTolerance =
-      config.read<double>("GMMCovarianceTolerance", in.gmmCovarianceTolerance);
-  in.gmmMinVariance = config.read<double>("GMMMinVariance", in.gmmMinVariance);
-  readSwitch(config, "GMMPruneComponents", in.gmmPruneComponents);
-  in.gmmPruneThreshold =
-      config.read<double>("GMMPruneThreshold", in.gmmPruneThreshold);
+  config.readInto(in.gmmComponents, "GMMComponents");
+  config.readInto(in.gmmMaxIterations, "GMMMaxIterations");
+  config.readInto(in.gmmConvergenceThreshold, "GMMConvergenceThreshold");
+  config.readSwitch("GMMWarmStart", in.gmmWarmStart);
+  config.readSwitch("GMMNormalize", in.gmmNormalize);
+  config.readSwitch("GMMCheckCovariance", in.gmmCheckCovariance);
+  config.readInto(in.gmmCovarianceTolerance, "GMMCovarianceTolerance");
+  config.readInto(in.gmmMinVariance, "GMMMinVariance");
+  config.readSwitch("GMMPruneComponents", in.gmmPruneComponents);
+  config.readInto(in.gmmPruneThreshold, "GMMPruneThreshold");
   requireInput(in.gmmComponents >= 1 && in.gmmComponents <= kGMMMaxComponents,
                "GMMComponents must be in [1, %d], not %d", kGMMMaxComponents,
                in.gmmComponents);
@@ -1097,7 +1026,7 @@ void Collective::readDataAnalysisInput(const ConfigFile& config) {
   // rank (the regular ones; along an axis where a truncated last rank has
   // fewer cells, its one macrocell has all of them); the spectra need a
   // species too
-  readSwitch(config, "VelocitySpectra", in.velocitySpectra);
+  config.readSwitch("VelocitySpectra", in.velocitySpectra);
   const char* axes[3] = {"Nx", "Ny", "Nz"};
   const auto cells = largestRankCells();
   for (int a = 0; a < 3; a++) {
@@ -1144,15 +1073,6 @@ void Collective::readDataAnalysisInput(const ConfigFile& config) {
 }
 
 void Collective::readProbesInput(const ConfigFile& config) {
-  // the numbers of an optional list
-  const auto readNumbers = [&](const string& key, const char* absent,
-                               auto& values) {
-    using T = typename std::decay_t<decltype(values)>::value_type;
-    const string text = config.read<string>(key, absent);
-    requireInput(readList(text, values),
-                 "%s needs %s separated by spaces, not \"%s\"", key.c_str(),
-                 std::is_integral_v<T> ? "integers" : "numbers", text.c_str());
-  };
   for (const bool moving : {false, true}) {
     ProbesInput& in = probes_[moving];
     in = ProbesInput();
@@ -1160,28 +1080,20 @@ void Collective::readProbesInput(const ConfigFile& config) {
     const string keys = moving ? "MovingProbe" : "StationaryProbe";
     const string cycleKey = keys + "OutputCycle",
                  widthKey = keys + "AverageCells", numberKey = keys + "Number";
-    std::vector<int> cycle, number, halfWidth;
-    readNumbers(cycleKey, "0", cycle);
-    requireInput(cycle.size() == 1,
-                 "%s needs one number, the interval in cycles (0: off)",
-                 cycleKey.c_str());
-    in.cycle = cycle[0];
+    config.readInto(in.cycle, cycleKey);
     if (!in.on())
       continue;
 
-    readNumbers(widthKey, "0", halfWidth);
-    requireInput((halfWidth.size() == 1 || halfWidth.size() == 3) &&
-                     std::all_of(halfWidth.begin(), halfWidth.end(),
+    requireInput(readListPerItem(config, widthKey, in.halfWidth) &&
+                     std::all_of(in.halfWidth.begin(), in.halfWidth.end(),
                                  [](int c) { return c >= 0; }),
                  "%s needs one number, or three (cx cy cz), at least 0",
                  widthKey.c_str());
-    for (int a = 0; a < 3; a++)
-      in.halfWidth[a] = halfWidth[halfWidth.size() == 1 ? 0 : a];
 
     // The number of probes is required: a blank line ends a list
     // (ConfigFile), and would otherwise drop the others unnoticed
-    readNumbers(numberKey, "0", number);
-    requireInput(number.size() == 1 && number[0] >= 1,
+    const int number = config.read<int>(numberKey);
+    requireInput(number >= 1,
                  "%s = %d needs %s, the number of probes, at least 1",
                  cycleKey.c_str(), in.cycle, numberKey.c_str());
     if (moving) {
@@ -1190,11 +1102,11 @@ void Collective::readProbesInput(const ConfigFile& config) {
       std::vector<string> files;
       for (string file; names >> file;)
         files.push_back(file);
-      requireInput(files.size() == (size_t)number[0],
+      requireInput(files.size() == (size_t)number,
                    "MovingProbeTrajectories needs the file of each of the "
                    "MovingProbeNumber = %d probes, or the word %s for a probe "
                    "on an orbit, not %zu of them (a blank line ends the list)",
-                   number[0], kProbeOrbitName, files.size());
+                   number, kProbeOrbitName, files.size());
       // the orbits, in the order of their probes
       const std::vector<ProbeOrbit> orbits = readProbeOrbits(
           config, std::count(files.begin(), files.end(), kProbeOrbitName));
@@ -1210,16 +1122,19 @@ void Collective::readProbesInput(const ConfigFile& config) {
       continue;
     }
     std::vector<double> positions;
-    readNumbers("StationaryProbePositions", "", positions);
-    requireInput(positions.size() == 3 * (size_t)number[0],
+    requireInput(
+        ConfigFile::readList(config.read<string>("StationaryProbePositions"),
+                             positions),
+        "StationaryProbePositions needs numbers separated by spaces");
+    requireInput(positions.size() == 3 * (size_t)number,
                  "StationaryProbePositions needs x y z of each of the "
                  "StationaryProbeNumber = %d probes, %zu numbers, not %zu (a "
                  "blank line ends the list)",
-                 number[0], 3 * (size_t)number[0], positions.size());
+                 number, 3 * (size_t)number, positions.size());
     const char* axes = "xyz";
     const ProbeGrid grid = getProbeGrid({0, 0, 0});
-    in.positions.resize(number[0]);
-    for (int p = 0; p < number[0]; p++)
+    in.positions.resize(number);
+    for (int p = 0; p < number; p++)
       for (int a = 0; a < 3; a++) {
         const double x = positions[3 * (size_t)p + a];
         requireInput(grid.holds(a, x),
@@ -1245,7 +1160,8 @@ ProbeTrajectory Collective::readProbeTrajectory(const string& file) const {
   string line;
   for (int number = 1; std::getline(in, line); number++) {
     std::vector<double> point;
-    const bool numbers = readList(line.substr(0, line.find('#')), point);
+    const bool numbers =
+        ConfigFile::readList(line.substr(0, line.find('#')), point);
     if (numbers && point.empty())
       continue;
     requireInput(numbers && point.size() == 4,
@@ -1273,15 +1189,15 @@ std::vector<ProbeOrbit> Collective::readProbeOrbits(const ConfigFile& config,
   if (count == 0)
     return orbits;
   // of the body, for every orbit
-  std::vector<double> mu, centre;
-  requireInput(readList(config.read<string>("MovingProbeOrbitMu", ""), mu) &&
-                   mu.size() == 1 && mu[0] > 0.0,
+  const double mu = config.read<double>("MovingProbeOrbitMu");
+  requireInput(mu > 0.0,
                "MovingProbeOrbitMu needs one number above 0: G M of the body "
                "that the probes orbit, in the units of the code");
-  requireInput(
-      readList(config.read<string>("MovingProbeOrbitCenter", ""), centre) &&
-          (centre.empty() || centre.size() == 3),
-      "MovingProbeOrbitCenter needs x y z, three numbers");
+  std::vector<double> centre;
+  requireInput(ConfigFile::readList(
+                   config.read<string>("MovingProbeOrbitCenter", ""), centre) &&
+                   (centre.empty() || centre.size() == 3),
+               "MovingProbeOrbitCenter needs x y z, three numbers");
   if (centre.empty())
     centre = {x_center_planet, y_center_planet, z_center_planet};
 
@@ -1308,7 +1224,7 @@ std::vector<ProbeOrbit> Collective::readProbeOrbits(const ConfigFile& config,
   }
   for (size_t k = 0; k < count; k++) {
     ProbeOrbit& orbit = orbits[k];
-    orbit.mu = mu[0];
+    orbit.mu = mu;
     orbit.centre = {centre[0], centre[1], centre[2]};
     // an ellipse, which a probe goes round in some time: not so thin, small
     // or large that the doubles cannot tell
@@ -1513,16 +1429,20 @@ void Collective::Print() {
   };
   if (solver_.method != MaxwellSolver::Chebyshev)
     printKrylov("Maxwell Krylov    : ", solver_.maxwell);
-  if (PoissonCorrection == "yes" || divBCorrection == "yes")
+  if (solver_.cleaningEnabled())
     printKrylov("Cleaning FGMRES   : ", solver_.cleaning);
-  cout << "Smoothing         : " << (Smooth == 1.0 ? "off" : "on")
-       << " (alpha=" << Smooth << ", Niter=" << SmoothNiter << ")" << endl;
-  if (Smooth != 1.0 && SmoothNiter % 2 == 1 && Smooth < smoothFlipBound())
-    cout << "WARNING: Smooth = " << Smooth << " is below " << smoothFlipBound()
+  const auto& smoothing = solver_.smoothing;
+  cout << "Smoothing         : " << (smoothing.enabled() ? "on" : "off")
+       << " (alpha=" << smoothing.alpha << ", Niter=" << smoothing.passes << ")"
+       << endl;
+  if (smoothing.enabled() && smoothing.passes % 2 == 1 &&
+      smoothing.alpha < smoothFlipBound())
+    cout << "WARNING: Smooth = " << smoothing.alpha << " is below "
+         << smoothFlipBound()
          << " on this grid: the filter's response to the shortest grid modes "
             "is negative, so every pass flips their sign, and the odd "
             "SmoothNiter = "
-         << SmoothNiter
+         << smoothing.passes
          << " leaves them inverted in the smoothed E and Jhat; use an even "
             "SmoothNiter"
          << endl;
@@ -1728,30 +1648,31 @@ void Collective::Print() {
   cout << "---------------------" << endl;
   cout << "Field Corrections" << endl;
   cout << "---------------------" << endl;
-  cout << "Poisson div(E) correction  : " << PoissonCorrection;
-  if (PoissonCorrection == "yes")
-    cout << ", every " << PoissonCorrectionCycle
-         << " cycles (in gpuCalculateE)";
-  cout << endl;
-  if (PoissonCorrection == "yes" && PoissonCorrectionPlanetCells >= 0.0 &&
+  const auto printCleaning = [](const char* label,
+                                const iPic3D::CleaningSchedule& schedule,
+                                const char* stage) {
+    cout << label << (schedule.enabled ? "yes" : "no");
+    if (schedule.enabled)
+      cout << ", every " << schedule.interval << " cycles (in " << stage << ")";
+    cout << endl;
+  };
+  printCleaning("Poisson div(E) correction  : ", solver_.divE, "gpuCalculateE");
+  if (solver_.divE.enabled && PoissonCorrectionPlanetCells >= 0.0 &&
       hasPlanet())
     cout << "  source left out          : the planet and "
          << PoissonCorrectionPlanetCells << " cells beyond its surface" << endl;
-  if (PoissonCorrection == "yes" && poissonCorrectionExcludeOpenLayers &&
+  if (solver_.divE.enabled && poissonCorrectionExcludeOpenLayers &&
       hasOpenParticleFace)
     cout << "  source left out          : the outer "
          << BCparticles::kOpenFaceLayers
          << " cells on each open particle inflow or outflow" << endl;
-  cout << "div(B) cleaning            : " << divBCorrection;
-  if (divBCorrection == "yes")
-    cout << ", every " << divBCorrectionCycle << " cycles (in gpuCalculateB)";
-  cout << endl;
-  if (divBCorrection == "yes" && yes_sal && !sal_tangential_B)
+  printCleaning("div(B) cleaning            : ", solver_.divB, "gpuCalculateB");
+  if (solver_.divB.enabled && yes_sal && !sal_tangential_B)
     cout << "WARNING: full B SAL with the global div(B) cleaning: the cleaning "
             "carries the SAL's B_n = B0_n at the faces into the whole box; use "
             "sal_tangential_B = 1"
          << endl;
-  if (divBCorrection == "yes" && !yes_sal) {
+  if (solver_.divB.enabled && !yes_sal) {
     // Without the SAL the inflow faces set the whole B to B0
     string faces;
     int count = 0;
@@ -2039,19 +1960,17 @@ void Collective::Print() {
   // FGMRES basis Z and Chebyshev-solver / block-Jacobi vectors, the two
   // Chebyshev iterates of the cleaning preconditioner, and the halo send and
   // receive buffers (an estimate from the rank faces, before plan creation).
-  const bool smoothE = Smooth != 1.0 && SmoothNiter > 0; // smoothingOn()
+  const bool smoothE = solver_.smoothing.enabled();
   const double intN = (double)(nxn_loc - 2) * (nyn_loc - 2) * (nzn_loc - 2);
   const double nMaxwell = 3.0 * intN;
-  const bool divE = PoissonCorrection == "yes", divB = divBCorrection == "yes";
-  const bool cleaning = divE || divB;
+  const bool divE = solver_.divE.enabled, divB = solver_.divB.enabled;
   // the div(B) rows: the interior nodes, one row plane along a flat axis
   // (EMfields3D::divBExtent)
   const double intB =
       (double)(nxc == 1 && periodicAxis[0] ? nxc_r : nxn_loc - 2) *
       (nyc == 1 && periodicAxis[1] ? nyc_r : nyn_loc - 2) *
       (nzc == 1 && periodicAxis[2] ? nzc_r : nzn_loc - 2);
-  const auto krylov =
-      solver_.workspace(nMaxwell, divE ? intC : 0, divB ? intB : 0, ns);
+  const auto krylov = solver_.workspace(nMaxwell, intC, intB, ns);
   double devSolver =
       (35.0 + (divB ? 1.0 : 0.0) + (smoothE ? 3.0 : 0.0) + 10.0 * ns) * gridN +
       16.0 * gridC + 2.0 * nMaxwell + (divE ? 2.0 * intC : 0.0) +
@@ -2059,7 +1978,7 @@ void Collective::Print() {
       krylov.reductionSlots;
   if (solver_.method == MaxwellSolver::Chebyshev)
     devSolver += 4.0 * nMaxwell;
-  if (cleaning)
+  if (solver_.cleaningEnabled())
     devSolver += 2.0 * std::max(divE ? intC : 0.0, divB ? intB : 0.0);
   if (solver_.method == MaxwellSolver::FGMRESBlockJacobi) {
     devSolver += 9.0 * gridN;
@@ -2134,8 +2053,8 @@ void Collective::save(const std::string& header) {
   my_file << "BOy                      = " << B0y << endl;
   my_file << "B0z                      = " << B0z << endl;
   my_file << "---------------------------" << endl;
-  my_file << "Smooth                   = " << Smooth << endl;
-  my_file << "SmoothNiter              = " << SmoothNiter << endl;
+  my_file << "Smooth                   = " << solver_.smoothing.alpha << endl;
+  my_file << "SmoothNiter              = " << solver_.smoothing.passes << endl;
   my_file << "HaloOverlap              = " << solver_.haloOverlap << endl;
   my_file << "SolverSourceGrowthLimit  = " << solver_.sourceGrowthLimit << endl;
   my_file << "SolverStopOnNonConvergence = " << solver_.stopOnNonConvergence

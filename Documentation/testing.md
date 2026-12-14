@@ -12,7 +12,9 @@ ctest --output-on-failure
 
 Tests that use the GPU run one at a time, also with `ctest -j`, and need about 3 GB of GPU memory. To run a subset, use `ctest -R <regex>`.
 
-The default suite with `BENCHMARK_MODE=0` has 23 tests, or 24 when the 27-rank halo test is enabled. Run all five end-to-end groups with `ctest -R '^solver_runs_' --output-on-failure` or one group with a command such as `ctest -R '^solver_runs_sheath$' --output-on-failure`. Failed runs keep their decks and logs in `src/unitTest/solver_runs/solver_runs_work/<group>/` under the build directory until that group runs again.
+The default suite with `BENCHMARK_MODE=0` has 24 tests, or 25 when the 27-rank halo test is enabled. Run all five end-to-end groups with `ctest -R '^solver_runs_' --output-on-failure` or one group with a command such as `ctest -R '^solver_runs_sheath$' --output-on-failure`. Failed runs keep their decks and logs in `src/unitTest/solver_runs/solver_runs_work/<group>/` under the build directory until that group runs again.
+
+Run `ctest -R '^solver_(config|input)$' --output-on-failure` for the two host configuration tests. Build both `solverConfigTest` and `iPIC3D` first. The second test launches the production executable with `--check` in separate MPI jobs so a failed parse can terminate every rank.
 
 ### Building GPU tests
 
@@ -89,7 +91,8 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `output_host` | 1 | Output tags, backend names, checkpoint paths, deduplication, combined host transfers, deferred writes, error handling, analysis records and, when HDF5 is enabled, restart files and topology |
 | `probes_host` | 1 | The split of the cells among the ranks; cells, weights, boxes and messages of the probes on every rank of several decompositions, stationary and moving along trajectories; an orbit against what the two-body problem keeps and against Kepler's equation; their writer (CPU only) |
 | `probes` | 8 | Stationary and moving probes on the GPU with arrays of the test, their messages (none for stationary ones without averaging) and their check, their files on a restart, and their weights against those of the mover |
-| `solver_config` | 1 | Maxwell and cleaning settings, Krylov workspaces, loading profiles, lattice indexing, IDs, interpolation, pitch and velocity rejection, checkpoint selection with malformed manifests, unsupported layouts or missing and empty rank files, and uneven restart remapping (CPU only, `BENCHMARK_MODE=0`) |
+| `solver_config` | 1 | Numeric conversion, flag and mask policies, independent cleaning schedules, smoothing, Maxwell settings, Krylov workspaces, loading profiles, lattice indexing, IDs, interpolation, pitch and velocity rejection, checkpoint selection with malformed manifests, unsupported layouts or missing and empty rank files, and uneven restart remapping (CPU only, `BENCHMARK_MODE=0`) |
+| `solver_input` | 2 | Invalid scalars, lists, switches and intervals, one diagnostic per failure, legacy warnings and the effective zero-pass setting (CPU only, `BENCHMARK_MODE=0`) |
 | `solver_runs_reconnection` | 1, 4 | GEM energy, cleaning, analysis, serial HDF5 tensor totals, particle control, restart continuity, deposits, conservation and rank-layout comparisons |
 | `solver_runs_sheath` | 2, 4 | Open-face sheaths, rejection of corrupt particle counts and checkpoint remapping across rank layouts |
 | `solver_runs_outflow` | 1, 2, 4 | Zero-current control, invalid outflow settings, planet charge balance, injection and diagnostics across restarts |

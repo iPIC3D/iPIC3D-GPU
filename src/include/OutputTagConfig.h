@@ -3,9 +3,9 @@
 
 #include "HeatFluxComponents.h"
 #include "OutputBackend.h"
+#include "parseNumber.h"
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstdio>
 #include <set>
 #include <sstream>
@@ -166,9 +166,8 @@ inline bool parseMomentToken(const std::string& tok, int ns,
     while (end && name[end - 1] >= '0' && name[end - 1] <= '9')
       --end;
     if (end < name.size()) {
-      const auto result = std::from_chars(name.data() + end,
-                                          name.data() + name.size(), species);
-      invalid = result.ec != std::errc{} || species >= ns;
+      invalid =
+          !iPic3D::parseNumber(name.substr(end), species) || species >= ns;
       name = name.substr(0, end);
     }
   }

@@ -16,16 +16,18 @@ npcelx = 4 4 4 4       # a list: values separated by spaces
 - A repeated key keeps its last value. A value may continue on the following lines, until a blank line or a line with a key.
 - A line containing `EndConfigFile` ends the file.
 - A missing **required** key stops the run. An **unknown or misspelt key is ignored without a message**.
+- Each numeric scalar takes one complete token. In a numeric list, separate tokens with whitespace. Integers must fit in the requested type. Real values must be finite and in range. Decimal exponents such as `1.5e-3` are valid. A nonzero value too small to represent, such as `1e-9999`, is an error. So are `ncycles = 7.5`, `dt = 1s` and `SmoothNiter = 6garbage`. A malformed scalar cannot select the default.
+- For optional lists that take one value for all items or one per item, omit the key to keep the defaults. An empty assignment such as `ParticlesOutputSpecies =` is an error. The `TrackParticleID` mask has its own [species rules](#species).
 
-Value types:
+Run `iPIC3D --check <deck>` to check the input and inspect the effective settings before allocating GPU memory.
 
 | Type | Accepted values |
 |---|---|
-| Flag | `PERIODICX`/`Y`/`Z`, `PERIODICX_P`/`Y_P`/`Z_P`, `ParticleSplitting`, `ParticleMerging`, `CallFinalize` and the values of `TrackParticleID`. False: `false`, `f`, `no`, `n`, `0`, `none` in any case. **Anything else is true** |
-| Switch | Exactly `0` or `1`, otherwise an input error. Used by `AsyncOutput` and the on/off keys of the data analysis |
+| Flag | `PERIODICX`/`Y`/`Z`, `PERIODICX_P`/`Y_P`/`Z_P`, `ParticleSplitting`, `ParticleMerging`, `CallFinalize` and each value of `TrackParticleID` accept `false`, `f`, `no`, `n`, `0`, `none` for off and `true`, `t`, `yes`, `y`, `1` for on, in any case. Other spellings **warn and stay on** for compatibility |
+| Switch | Exactly `0` or `1` for `HaloOverlap`, `SolverStopOnNonConvergence`, `PoissonCorrectionExcludeOpenLayers`, `AsyncOutput` and the data-analysis switches. Even `01` and `true` are errors |
 | Boundary integer | The [boundary keys](boundary-conditions.md#boundary-keys) `bcEMface*`, `bcPface*`, `bcPHIface*`, `yes_sal`, `n_layers_sal`, `sal_tangential_B`, `ApplyInflowBcsEImage`, `ForceWallB`: exactly one integer, otherwise an input error. The on/off ones among them are on when nonzero |
-| Integer on/off | Other on/off keys, such as `HaloOverlap`, `currentFromAmpere`: nonzero is on. **Text such as `yes` or `true` reads as 0** |
-| `yes`/`no` | `PoissonCorrection` and `divBCorrection` are on only for exactly `yes` |
+| Integer on/off | For keys such as `currentFromAmpere` and `spatiallyVaryingThermal`, a nonzero integer means on. Text such as `yes` or `true` is an error |
+| `yes`/`no` | `PoissonCorrection` and `divBCorrection` accept lowercase `yes` and `no`. Other spellings, including `YES`, `true` and `1`, **warn and stay off** for compatibility |
 | Species list | One value per species, see [below](#species). The output and data-analysis lists also take one value for all species |
 
 ## Run and time
@@ -35,8 +37,8 @@ Value types:
 | `Case` | required | Initial condition, see [Simulation cases](cases.md) |
 | `SimulationName` | required | Prefix of the VTK and parallel-HDF5 file names |
 | `FieldWriteMethod` | required | Field output backend, see [Output](output.md#backends) |
-| `dt` | required | Time step, in ω_pi⁻¹ |
-| `ncycles` | required | Cycles of this run, also after a restart |
+| `dt` | required | Positive time step, in ω_pi⁻¹ |
+| `ncycles` | required | Nonnegative integer number of cycles for this run, also after a restart. Zero requests no time steps |
 | `th` | `1.0` | Time-centring θ of the implicit scheme, at least `0.5` |
 | `c` | `1.0` | Speed of light in code units, positive, see [Units](units.md#speed-of-light-input-c) |
 

@@ -4,6 +4,7 @@
 #include "MPIdata.h"
 #include "RestartRemapPlan.h"
 #include "SolverConfig.h"
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -123,12 +124,138 @@ void testCheckpointFallback() {
   fs::remove_all(dir);
 }
 
+void testConversions() {
+  ConfigFile config;
+  config.add("k", " +42 ");
+  check(config.read<int>("k") == 42 && config.read<int>("absent", 7) == 7,
+        "integer and absent default");
+  int value = 0;
+  check(config.readInto(value, "k") && value == 42 &&
+            !config.readInto(value, "absent") && value == 42 &&
+            !config.readInto(value, "absent", 7) && value == 7,
+        "readInto preserves or replaces a missing value as requested");
+  const auto rejects = [](const char* key, auto read) {
+    try {
+      read();
+      return false;
+    } catch (const ConfigFile::InputError& e) {
+      return std::string(e.what()).find(key) != std::string::npos;
+    }
+  };
+  check(rejects("absent", [&] { config.read<int>("absent"); }),
+        "missing required input names its key");
+  config.add("k", "-1.25e+2");
+  check(config.read<double>("k") == -125., "scientific notation");
+  for (const char* text : {"", "x", "7.5", "3+4", "1 2", "+-3", "6garbage",
+                           "2147483648", "-2147483649"}) {
+    config.add("k", text);
+    check(rejects("k needs", [&] { config.read("k", 0); }),
+          "invalid integer must not select a default");
+  }
+  for (const char* text : {"", "nan", "-inf", "1e999", "1e-9999", "+-.5", "2e",
+                           ".5s", "1.0.5", "1\n2"}) {
+    config.add("k", text);
+    check(rejects("k needs", [&] { config.read("k", 0.); }),
+          "invalid real must not select a default");
+  }
+  std::vector<int> counts;
+  check(ConfigFile::readList("1 +2\n-3", counts) &&
+            counts == std::vector<int>{1, 2, -3} &&
+            !ConfigFile::readList("1 2.5", counts) &&
+            !ConfigFile::readList("3+4", counts),
+        "integer tokens in lists");
+  std::vector<double> numbers;
+  check(ConfigFile::readList(" 1\t+.5\n-3e2 0e-9999 ", numbers) &&
+            numbers == std::vector<double>{1., .5, -300., 0.} &&
+            !ConfigFile::readList("1.0.5", numbers) &&
+            !ConfigFile::readList("1 -2e-9999", numbers) &&
+            !ConfigFile::readList("1 2e999", numbers),
+        "scalar boundaries and finite values in lists");
+
+  for (const char* text : {"0", "FaLsE", "F", "no", "N", "None"}) {
+    config.add("k", text);
+    check(!config.read<bool>("k"), "legacy false flag");
+  }
+  for (const char* text : {"1", "TRUE", "t", "Yes", "y"}) {
+    config.add("k", text);
+    check(config.read<bool>("k"), "legacy true flag");
+  }
+  bool enabled = true;
+  config.readSwitch("absent", enabled);
+  check(enabled, "missing binary flag keeps its default");
+  for (const char* text : {"01", "+1", "true", "yes", "1 0", ""}) {
+    config.add("k", text);
+    check(rejects("k must", [&] { config.readSwitch("k", enabled); }),
+          "binary switches require exactly 0 or 1");
+  }
+}
+
+void testFieldOptions(ConfigFile input) {
+  for (const auto* key :
+       {"Smooth", "SmoothNiter", "PoissonCorrection", "divBCorrection",
+        "PoissonCorrectionCycle", "divBCorrectionCycle", "TrackParticleID"})
+    input.remove(key);
+  const Collective defaults(input);
+  const auto& base = defaults.getSolverConfig();
+  check(!base.cleaningEnabled() && base.divE.interval == 10 &&
+            base.divB.interval == 10 && !base.smoothing.enabled() &&
+            base.smoothing.alpha == 1. && base.smoothing.passes == 6 &&
+            !defaults.getTrackParticleID(0),
+        "field and ID defaults");
+
+  input.add("PoissonCorrection", "yes");
+  input.add("PoissonCorrectionCycle", 3);
+  input.add("divBCorrectionCycle", 0);
+  input.add("Smooth", 0.5);
+  input.add("SmoothNiter", 0);
+  input.add("TrackParticleID", "y");
+  input.add("ParticleMerging", "NoNe");
+  const Collective electric(input);
+  const auto& e = electric.getSolverConfig();
+  check(e.cleaningEnabled() && e.divE.due(0) && e.divE.due(6) &&
+            !e.divE.due(5) && !e.divB.due(0) && !e.smoothing.enabled() &&
+            electric.getSmooth() == .5,
+        "electric correction and zero passes");
+  check(!electric.getParticleMerging() && electric.getTrackParticleID(3),
+        "case-insensitive flag and broadcast mask");
+  check(e.workspace(300, 72, 100, 4).z == 60 * 72, "inactive magnetic grid");
+
+  input.add("divBCorrection", "yes");
+  input.add("divBCorrectionCycle", 2);
+  const double alpha = std::nextafter(1., 0.);
+  input.add("Smooth", alpha);
+  input.add("SmoothNiter", 3);
+  input.add("TrackParticleID", "f TrUE");
+  const Collective both(input);
+  const auto& b = both.getSolverConfig();
+  check(b.divE.due(0) && b.divB.due(0) && !b.divE.due(2) && b.divB.due(2) &&
+            b.divE.due(3) && !b.divB.due(3) && b.divE.due(6) && b.divB.due(6),
+        "independent cleaning schedules");
+  check(b.smoothing.alpha == alpha && b.smoothing.enabled(),
+        "adding a coefficient just below one must not disable smoothing");
+  check(!both.getTrackParticleID(0) && both.getTrackParticleID(1) &&
+            !both.getTrackParticleID(2),
+        "short mask leaves missing species off");
+
+  input.add("PoissonCorrection", "no");
+  input.add("Smooth", 1.);
+  input.add("TrackParticleID", "1 n No 1 0");
+  const Collective magnetic(input);
+  const auto& m = magnetic.getSolverConfig();
+  check(!m.divE.enabled && m.divB.enabled && !m.smoothing.enabled() &&
+            m.workspace(300, 120, 100, 4).z == 60 * 100,
+        "magnetic correction only and identity filter");
+  check(magnetic.getTrackParticleID(0) && !magnetic.getTrackParticleID(1) &&
+            !magnetic.getTrackParticleID(2) && magnetic.getTrackParticleID(3) &&
+            !magnetic.getTrackParticleID(4),
+        "extra mask entries ignored");
+}
+
 void testConfig(ConfigFile input) {
   for (const char* key :
        {"SolverType", "GMRESRestartLength", "GMRESMaxRestarts",
         "DivCleaningRestartLength", "DivCleaningMaxRestarts"})
-    if (input.keyExists(key))
-      input.remove(key);
+    input.remove(key);
 
   const Collective original(input);
   const auto& defaults = original.getSolverConfig();
@@ -138,7 +265,7 @@ void testConfig(ConfigFile input) {
             defaults.cleaning.restartLength == 60 &&
             defaults.cleaning.maxRestarts == 66,
         "backwards-compatible defaults");
-  auto work = defaults.workspace(300, 0, 0, 4);
+  auto work = defaults.workspace(300, 72, 100, 4);
   check(work.v == 21 * 300 && work.z == 0 && work.maxLength == 20,
         "unpreconditioned Maxwell without cleaning");
 
@@ -195,6 +322,8 @@ int main(int argc, char** argv) {
   ConfigFile input(argv[1]);
   for (const char* key : {"XLEN", "YLEN", "ZLEN"})
     input.add(key, 1);
+  testConversions();
+  testFieldOptions(input);
   testConfig(input);
   testRestartPlan();
   testCheckpointFallback();

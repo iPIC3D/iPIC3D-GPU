@@ -1,8 +1,11 @@
 // ConfigFile.cpp
 
 #include "ConfigFile.h"
-#include "debug.h"
+#ifndef NO_MPI
+#include "MPIdata.h"
+#endif
 #include "errors.h"
+#include <cctype>
 
 using std::string;
 
@@ -15,7 +18,6 @@ ConfigFile::ConfigFile(string filename, string delimiter, string comment,
 
   if (!in)
     eprintf("file not found: %s", filename.c_str());
-  // throw file_not_found(filename);
 
   in >> (*this);
 }
@@ -25,33 +27,63 @@ ConfigFile::ConfigFile()
   // Construct a ConfigFile without a file; empty
 }
 
-void ConfigFile::remove(const string& key) {
-  // Remove key and its value
-  myContents.erase(myContents.find(key));
-  return;
+bool ConfigFile::parseBool(const string& key, const string& text,
+                           BoolFormat format) {
+  if (format == BoolFormat::Binary) {
+    if (text != "0" && text != "1")
+      throw InputError(key + " must be 0 or 1, got '" + text + "'");
+    return text == "1";
+  }
+  if (format == BoolFormat::YesNo) {
+    if (text == "yes" || text == "no")
+      return text == "yes";
+  } else {
+    string word = text;
+    for (char& ch : word)
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (word == "0" || word == "false" || word == "f" || word == "no" ||
+        word == "n" || word == "none")
+      return false;
+    if (word == "1" || word == "true" || word == "t" || word == "yes" ||
+        word == "y")
+      return true;
+  }
+
+  // Keep old decks reproducible while making misspellings visible.
+  const bool legacy = format == BoolFormat::Flag;
+#ifndef NO_MPI
+  if (MPIdata::get_rank() > 0)
+    return legacy;
+#endif
+  warning_printf("Unrecognised %s = '%s'. Keeping legacy value %s. Use %s.\n",
+                 key.c_str(), text.c_str(), legacy ? "on" : "off",
+                 legacy ? "0 or 1" : "yes or no");
+  return legacy;
 }
 
+void ConfigFile::readSwitch(const string& key, bool& value,
+                            BoolFormat format) const {
+  if (const auto* text = findValue(key))
+    value = parseBool(key, *text, format);
+}
+
+void ConfigFile::remove(const string& key) { myContents.erase(key); }
+
 bool ConfigFile::keyExists(const string& key) const {
-  // Indicate whether key is found
-  mapci p = myContents.find(key);
-  return (p != myContents.end());
+  return findValue(key) != nullptr;
 }
 
 /* static */
 void ConfigFile::trim(string& s) {
   // Remove leading and trailing whitespace
-  static const char whitespace[] = " \n\t\v\r\f";
   s.erase(0, s.find_first_not_of(whitespace));
   s.erase(s.find_last_not_of(whitespace) + 1U);
 }
 
 std::ostream& operator<<(std::ostream& os, const ConfigFile& cf) {
   // Save a ConfigFile to os
-  for (ConfigFile::mapci p = cf.myContents.begin(); p != cf.myContents.end();
-       ++p) {
-    os << p->first << " " << cf.myDelimiter << " ";
-    os << p->second << std::endl;
-  }
+  for (const auto& [key, value] : cf.myContents)
+    os << key << " " << cf.myDelimiter << " " << value << std::endl;
   return os;
 }
 

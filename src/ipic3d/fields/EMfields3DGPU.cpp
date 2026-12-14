@@ -157,7 +157,7 @@ void EMfields3D::gpuSolverAllocate() {
   // ---- Potentials of the cleanings: PHI on the centres (copied to the host
   // for output), PSI on the nodes (div(B) cleaning only) ----
   d_PHI = GPUFieldArray3(nxc, nyc, nzc);
-  if (divBCorrection)
+  if (solver_.divB.enabled)
     d_PSI = GPUFieldArray3(nxn, nyn, nzn);
 
   // ---- External B (node-based) ----
@@ -209,8 +209,7 @@ void EMfields3D::gpuSolverAllocate() {
   // The longest basis in elements can differ from the largest restart
   // length: Maxwell has three components and each cleaning has one.
   krylov_ =
-      solver_.workspace(nMaxwellKrylov, PoissonCorrection ? divEKrylovSize_ : 0,
-                        divBCorrection ? divBKrylovSize_ : 0, ns);
+      solver_.workspace(nMaxwellKrylov, divEKrylovSize_, divBKrylovSize_, ns);
   const size_t m = krylov_.maxLength, mp1 = m + 1;
   constexpr size_t word = sizeof(cudaSolverType);
   cudaErrChk(cudaMalloc(&d_blasScratch, krylov_.reductionSlots * word));
@@ -262,7 +261,7 @@ void EMfields3D::gpuSolverAllocate() {
     // face is periodic or a perfect conductor; the checkerboards of two axes
     // each periodic with an even cell count or, for div(E), between two
     // perfect conductors (the odd ghosts of phi).
-    if (PoissonCorrection || divBCorrection) {
+    if (solver_.cleaningEnabled()) {
       const Grid* grid = &get_grid();
       const double invh2[3] = {grid->get_invdx() * grid->get_invdx(),
                                grid->get_invdy() * grid->get_invdy(),
@@ -271,7 +270,7 @@ void EMfields3D::gpuSolverAllocate() {
       const int N[3] = {col->getNxc(), col->getNyc(), col->getNzc()};
       const int offset[3] = {grid->getCellOffsetX(), grid->getCellOffsetY(),
                              grid->getCellOffsetZ()};
-      if (PoissonCorrection) {
+      if (solver_.divE.enabled) {
         const bool none[6] = {}, notShared[3] = {};
         const int cellRows[3] = {nxc - 2, nyc - 2, nzc - 2};
         CleaningSolve& s = divE_;
@@ -290,7 +289,7 @@ void EMfields3D::gpuSolverAllocate() {
         d_correctionMaskRows_ =
             DeviceArray<int>::fromHost(correctionMaskRows());
       }
-      if (divBCorrection) {
+      if (solver_.divB.enabled) {
         const int nB[3] = {divBExtent(0), divBExtent(1), divBExtent(2)};
         const int nodeRows[3] = {nB[0] - 2, nB[1] - 2, nB[2] - 2};
         bool faceRow[kFaces], conductor[kFaces], meanNull = true,
@@ -712,9 +711,9 @@ void EMfields3D::gpuSmoothPasses(GPUFieldArray3* const src[N],
                                  GPUFieldArray3* const dst[N],
                                  GPUFieldArray3* const scratch[N], int nx,
                                  int ny, int nz, GhostSet ghosts, Fix&& fix) {
-  const double alpha = Smooth;
+  const double alpha = solver_.smoothing.alpha;
   const double beta3D = (1.0 - alpha) / 6.0;
-  const int passes = SmoothNiter;
+  const int passes = solver_.smoothing.passes;
   // Pass p writes dst when passes - 1 - p (+ flip) is even, the scratch
   // otherwise, so the last pass writes dst.  In place with an odd count the
   // first pass would write the array it reads: flip the parity, end in the
@@ -1987,7 +1986,7 @@ void EMfields3D::gpuCalculateB(int cycle) {
   // A cleaning cycle changes the whole cell B before the interpolation to
   // the nodes, which the overlapped variant starts early: it runs blocking
   // (both variants give the same values)
-  if (solver_.haloOverlap && !isDivBCleaningCycle(cycle))
+  if (solver_.haloOverlap && !solver_.divB.due(cycle))
     gpuCalculateB<HaloMode::Overlap>(cycle);
   else
     gpuCalculateB<HaloMode::Blocking>(cycle);
@@ -2288,7 +2287,7 @@ template <EMfields3D::HaloMode M> void EMfields3D::gpuCalculateB(int cycle) {
 
     // div(B) cleaning of the cell B, before its interpolation to the nodes
     // (gpuCalculateB(int) runs every cleaning cycle Blocking)
-    if (isDivBCleaningCycle(cycle))
+    if (solver_.divB.due(cycle))
       gpuApplyDivBCleaning(cycle);
 
     // Interpolate center → node
@@ -2953,7 +2952,7 @@ bool EMfields3D::cleaningAtRoundOff(const cudaSolverType* d_b, int n,
 // =========================================================================
 
 void EMfields3D::gpuPoissonCorrection(int cycle) {
-  if (!PoissonCorrection || cycle % PoissonCorrectionCycle != 0)
+  if (!solver_.divE.due(cycle))
     return;
   profiling::Range range(profiling::Region::PoissonCorrection);
 

@@ -722,9 +722,6 @@ private:
     const char* label = ""; // of the FGMRES output
     GPUKrylovVector x, b;
   };
-  bool isDivBCleaningCycle(int cycle) const {
-    return divBCorrection && cycle % divBCorrectionCycle == 0;
-  }
   /** A flat axis: one periodic cell on one rank (the flat direction of a 2D
    *  run; FieldBoundarySpec::flat). */
   bool flatAxis(int a) const { return bc_.spec().flat[a]; }
@@ -799,10 +796,8 @@ public:
   GPUFieldArray3& gpuEzForPcls() {
     return smoothingOn() ? d_EzthSmooth : d_Ezth;
   }
-  /** True when the smoothing of E, rhoc and Jhat changes the fields
-   *  (Smooth != 1 and SmoothNiter > 0); otherwise ExthSmooth is neither
-   *  allocated nor used. */
-  bool smoothingOn() const { return Smooth != 1.0 && SmoothNiter > 0; }
+  /** E, rhoc and Jhat share the filter. ExthSmooth exists only when on. */
+  bool smoothingOn() const { return solver_.smoothing.enabled(); }
   GPUFieldArray3& gpuExth() { return d_Exth; } // unit tests only
   GPUFieldArray3& gpuEyth() { return d_Eyth; } // unit tests only
   GPUFieldArray3& gpuEzth() { return d_Ezth; } // unit tests only
@@ -938,9 +933,6 @@ private:
   double dt;
   /*! decentering parameter */
   double th;
-  /*! Smoothing value */
-  double Smooth;
-  int SmoothNiter;
   /*! ||b|| of the previous Maxwell solve (field-solver guard); 0 before the
    *  first one */
   double previousMaxwellSourceNorm_ = 0.0;
@@ -1075,12 +1067,6 @@ private:
   double* rhoINIT;
   /*! Drift of the species */
   bool* DriftSpecies;
-
-  /*! boolean for divergence cleaning */
-  bool PoissonCorrection;
-  int PoissonCorrectionCycle;
-  bool divBCorrection;
-  int divBCorrectionCycle;
 
   // Krylov vector lengths: 3 x interior nodes (Maxwell), interior cells
   // (div(E) cleaning), interior nodes with one row plane along a flat axis

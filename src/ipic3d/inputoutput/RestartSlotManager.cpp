@@ -4,10 +4,9 @@
 #include "MPIdata.h"
 #include "debug.h"
 #include "outputPrepare.h"
+#include "parseNumber.h"
 
 #include <algorithm>
-#include <charconv>
-#include <cmath>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
@@ -97,14 +96,8 @@ bool readMember(const std::string& object, const char* key, T& value,
         value = false;
       else
         return false;
-    } else {
-      auto end = token.data() + token.size();
-      auto result = std::from_chars(token.data(), end, value);
-      if (result.ec != std::errc{} || result.ptr != end)
-        return false;
-      if constexpr (std::is_floating_point_v<T>)
-        if (!std::isfinite(value))
-          return false;
+    } else if (!iPic3D::parseNumber(token, value)) {
+      return false;
     }
   }
   const auto next = object.find_first_not_of(spaces, last);

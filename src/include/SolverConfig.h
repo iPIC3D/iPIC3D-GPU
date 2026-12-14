@@ -29,6 +29,24 @@ struct KrylovOptions {
   double tolerance;
 };
 
+struct CleaningSchedule {
+  bool enabled = false;
+  int interval = 10;
+
+  // The reader validates the interval when enabled. A disabled correction
+  // can have a zero interval. Restarts use the absolute simulation cycle.
+  constexpr bool due(int cycle) const noexcept {
+    return enabled && cycle % interval == 0;
+  }
+};
+
+struct SmoothingConfig {
+  double alpha = 1.0;
+  int passes = 6;
+
+  constexpr bool enabled() const noexcept { return alpha != 1.0 && passes > 0; }
+};
+
 struct KrylovWorkspace {
   std::size_t v, w, z;        // element counts of the bases and work vector
   int maxLength;              // largest active restart length
@@ -39,6 +57,8 @@ struct SolverConfig {
   MaxwellSolver method = MaxwellSolver::GMRES;
   KrylovOptions maxwell{20, 200, 1e-3};
   KrylovOptions cleaning{60, 66, 1e-6};
+  CleaningSchedule divE, divB;
+  SmoothingConfig smoothing;
 
   bool haloOverlap = false;
   double sourceGrowthLimit = 100.0;
@@ -61,13 +81,21 @@ struct SolverConfig {
     return "unknown";
   }
 
+  constexpr bool cleaningEnabled() const noexcept {
+    return divE.enabled || divB.enabled;
+  }
+
   // The solves run sequentially. Size each basis for its largest use, with
-  // one extra vector for V. Pass zero for a disabled cleaning.
+  // one extra vector for V. The schedules select the active cleaning grids.
   constexpr KrylovWorkspace workspace(std::size_t nMaxwell, std::size_t nDivE,
                                       std::size_t nDivB,
                                       std::size_t species) const {
     if (method == MaxwellSolver::Chebyshev)
       nMaxwell = 0;
+    if (!divE.enabled)
+      nDivE = 0;
+    if (!divB.enabled)
+      nDivB = 0;
     const auto nClean = std::max(nDivE, nDivB);
     const int m = nMaxwell ? maxwell.restartLength : 0;
     const int c = nClean ? cleaning.restartLength : 0;

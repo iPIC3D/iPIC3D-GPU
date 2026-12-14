@@ -56,6 +56,13 @@ double thermalSpeed2(const Collective* col, int s) {
           col->getWth(s) * col->getWth(s)) /
          3.0;
 }
+
+void printInitialDensitiesAndSmoothing(const Collective& col) {
+  for (int i = 0; i < col.getNs(); ++i)
+    cout << "rho species " << i << " = " << col.getRHOinit(i) << '\n';
+  cout << "Smoothing Factor = " << col.getSmooth() << '\n'
+       << "-------------------------" << endl;
+}
 } // namespace
 
 // Declare grid dimensions before the arrays sized from them.
@@ -130,17 +137,7 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
   Bx_ext.setall(0.);
   By_ext.setall(0.);
   Bz_ext.setall(0.);
-  //
-  PoissonCorrection = false;
-  if (col->getPoissonCorrection() == "yes") {
-    PoissonCorrection = true;
-    PoissonCorrectionCycle = col->getPoissonCorrectionCycle();
-  }
-  divBCorrection = false;
-  if (col->getdivBCorrection() == "yes") {
-    divBCorrection = true;
-    divBCorrectionCycle = col->getdivBCorrectionCycle();
-  }
+
   qom = AlignedAllocPinned(double, ns); // copied to the device (d_qom)
   for (int i = 0; i < ns; i++)
     qom[i] = col->getQOM(i);
@@ -161,8 +158,6 @@ EMfields3D::EMfields3D(Collective* col, Grid* grid, VirtualTopology3D* vct)
   maxwellKrylovSize_ = checkedKrylovLength("Maxwell", 3, nxn, nyn, nzn);
   divBKrylovSize_ = checkedKrylovLength("div(B)", 1, divBExtent(0),
                                         divBExtent(1), divBExtent(2));
-  Smooth = col->getSmooth();
-  SmoothNiter = col->getSmoothNiter();
   // per-species initial density and drifting (u0 or w0 != 0) species
   rhoINIT = new double[ns];
   DriftSpecies = new bool[ns];
@@ -1135,11 +1130,7 @@ void EMfields3D::initNullPoints() {
       cout << "B0x                              = " << B0x << endl;
       cout << "B0y                              = " << B0y << endl;
       cout << "B0z                              = " << B0z << endl;
-      for (int i = 0; i < ns; i++) {
-        cout << "rho species " << i << " = " << rhoINIT[i] << endl;
-      }
-      cout << "Smoothing Factor = " << Smooth << endl;
-      cout << "-------------------------" << endl;
+      printInitialDensitiesAndSmoothing(get_col());
     }
 
 #pragma omp parallel for collapse(3)
@@ -1221,11 +1212,7 @@ void EMfields3D::initTaylorGreen() {
       cout << "----------------------------------------" << endl;
       cout << "B0                               = " << B0x << endl;
       cout << "u0                               = " << ue0 << endl;
-      for (int i = 0; i < ns; i++) {
-        cout << "rho species " << i << " = " << rhoINIT[i] << endl;
-      }
-      cout << "Smoothing Factor = " << Smooth << endl;
-      cout << "-------------------------" << endl;
+      printInitialDensitiesAndSmoothing(get_col());
     }
 
 #pragma omp parallel for collapse(3)
@@ -1934,11 +1921,7 @@ void EMfields3D::initForceFree() {
       cout << "B0y                              = " << B0y << endl;
       cout << "B0z                              = " << B0z << endl;
       cout << "Delta (current sheet thickness) = " << delta << endl;
-      for (int i = 0; i < ns; i++) {
-        cout << "rho species " << i << " = " << rhoINIT[i] << endl;
-      }
-      cout << "Smoothing Factor = " << Smooth << endl;
-      cout << "-------------------------" << endl;
+      printInitialDensitiesAndSmoothing(get_col());
     }
 #pragma omp parallel for collapse(3)
     for (int i = 0; i < nxn; i++)
@@ -2161,8 +2144,10 @@ void EMfields3D::initDipole2D() {
     cout << "Center planet - Y                = " << y_center_planet << endl;
     cout << "Center planet - Z                = " << z_center_planet << endl;
     cout << "Solar Wind drift velocity        = " << ue0 << endl;
-    cout << "2D Smoothing Factor              = " << Smooth << endl;
-    cout << "Smooth Iteration                 = " << SmoothNiter << endl;
+    cout << "2D Smoothing Factor              = " << solver_.smoothing.alpha
+         << endl;
+    cout << "Smooth Iteration                 = " << solver_.smoothing.passes
+         << endl;
   }
 
   double ebc[3];

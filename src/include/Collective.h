@@ -91,9 +91,6 @@ private:
   /** Stops the run on every rank unless ok; rank 0 prints "ERROR: in input
    *  file <name> <fmt...>". */
   void requireInput(bool ok, const char* fmt, ...) const;
-  /** Reads the on/off option key into value, which holds its default: 0 or
-   *  1 (read<bool> takes any other word for true). */
-  void readSwitch(const ConfigFile& config, const char* key, bool& value) const;
   /** Reads and checks the data-analysis options (after ns, qom, the cells
    *  and XLEN, YLEN, ZLEN). */
   void readDataAnalysisInput(const ConfigFile& config);
@@ -216,8 +213,7 @@ public:
   double getPushWithEatTime() const { return PushWithEatTime; }
   double getImplSusceptTime() const { return ImplSusceptTime; }
   int getImplSusceptMode() const { return ImplSusceptMode; }
-  double getSmooth() const { return (Smooth); }
-  int getSmoothNiter() const { return SmoothNiter; }
+  double getSmooth() const { return solver_.smoothing.alpha; }
   /*! The Smooth below which the filter's response to the shortest grid modes
    *  is negative, so that every pass flips their sign: 1/2 in 3D, 1/4 in 2D
    *  (directions of one periodic cell do not count), 0 in 1D. */
@@ -434,8 +430,6 @@ public:
                ? TrackParticleID[species] != 0
                : false;
   }
-  string getPoissonCorrection() const { return (PoissonCorrection); }
-  int getPoissonCorrectionCycle() const { return (PoissonCorrectionCycle); }
   /** Shell thickness in dx around the planet excluded from the div(E)
    *  correction source. A negative value disables the mask. */
   double getPoissonCorrectionPlanetCells() const {
@@ -444,8 +438,6 @@ public:
   bool getPoissonCorrectionExcludeOpenLayers() const {
     return poissonCorrectionExcludeOpenLayers;
   }
-  string getdivBCorrection() const { return (divBCorrection); }
-  int getdivBCorrectionCycle() const { return (divBCorrectionCycle); }
   int getLast_cycle() const {
     return restart_ ? restart_->checkpoint.cycle : -1;
   }
@@ -532,9 +524,6 @@ private:
   /*! time of implicit susceptibility used in field advance */
   double ImplSusceptTime; // 0=initial (default), 1=final
   //
-  /*! Smoothing value */
-  double Smooth;
-  int SmoothNiter;
   iPic3D::SolverConfig solver_;
   /*! number of time cycles */
   int ncycles;
@@ -662,15 +651,10 @@ private:
   FieldBackend fieldBackend_ = FieldBackend::NONE;
   /*! Simulation name */
   string SimName;
-  /*! Poisson correction flag */
-  string PoissonCorrection;
-  int PoissonCorrectionCycle;
   /*! cells within Planet_radius + this many dx of the planet centre are left
    *  out of the div(E) correction's source; negative (default -1): none */
   double PoissonCorrectionPlanetCells;
   bool poissonCorrectionExcludeOpenLayers;
-  string divBCorrection;
-  int divBCorrectionCycle;
   /*! Sort particles every SortingCycle cycles (0=disabled) */
   int SortingCycle;
   /*! Split particles on a rank that lost particles of a species */

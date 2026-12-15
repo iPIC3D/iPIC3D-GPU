@@ -29,6 +29,7 @@
 #include "GPUFieldBoundary.cuh"
 #include "GPUPhysicsKernels.cuh"
 #include "GPUStencils.cuh"
+#include "arrayCUDA.cuh"
 #include "cudaTypeDef.cuh"
 
 #include <algorithm>
@@ -75,11 +76,15 @@ struct Dev {
   ~Dev() { cudaFree(p); }
 };
 
-static Vec randomVec(size_t n, std::mt19937_64& g) {
+static void randomize(Vec& v, std::mt19937_64& g) {
   std::normal_distribution<double> d(0.0, 1.0);
-  Vec v(n);
   for (auto& x : v)
     x = d(g);
+}
+
+static Vec randomVec(size_t n, std::mt19937_64& g) {
+  Vec v(n);
+  randomize(v, g);
   return v;
 }
 
@@ -112,10 +117,14 @@ static Vec negated(Vec v) {
   return v;
 }
 
-/** max |a - b| / max |b|, or max |a - b| when b is zero; +infinity if an
- *  entry of a or b is NaN or infinite. */
-static double relDiff(const Vec& a, const Vec& b) {
-  const double d = maxAbs(minus(a, b)), m = maxAbs(b);
+/** Relative max error against b or -b. Use absolute error for zero b.
+ *  Any nonfinite entry gives +infinity. */
+static double relDiff(const Vec& a, const Vec& b, T sign = 1) {
+  double d = 0, m = 0;
+  for (size_t q = 0; q < a.size(); q++) {
+    keepMax(d, std::fabs(a[q] - sign * b[q]));
+    keepMax(m, std::fabs(b[q]));
+  }
   return m > 0 && m < kInf ? d / m : d;
 }
 
@@ -300,11 +309,11 @@ static bool hostFaceRow(const Lap27Op& op, int i, int j, int k) {
  *  the periodic image, along an axis of odd minus the row itself (the odd
  *  ghost of phi on a perfect conductor); a face-plane neighbour 0 or the
  *  reading row; a flat axis the row; -diag x on a face row. */
-static Vec hostLap27(const Vec& x, const Lap27Op& op,
-                     const bool* wrap = nullptr, const bool* odd = nullptr) {
+static void applyHostLap27(Vec& r, const Vec& x, const Lap27Op& op,
+                           const bool* wrap = nullptr,
+                           const bool* odd = nullptr) {
   const int n[3] = {op.ni, op.nj, op.nk};
   const double m[3] = {0.25, 0.5, 0.25}, d2[3] = {1, -2, 1};
-  Vec r(x.size());
   auto P = [&](int i, int j, int k) {
     return ((size_t)i * op.nj + j) * op.nk + k;
   };
@@ -357,6 +366,12 @@ static Vec hostLap27(const Vec& x, const Lap27Op& op,
             }
         r[P(i, j, k)] = sum;
       }
+}
+
+static Vec hostLap27(const Vec& x, const Lap27Op& op,
+                     const bool* wrap = nullptr, const bool* odd = nullptr) {
+  Vec r(x.size());
+  applyHostLap27(r, x, op, wrap, odd);
   return r;
 }
 
@@ -589,33 +604,61 @@ struct StepErrors {
 constexpr T kTheta = 2.5, kDelta = 1.5, kRho = 0.4, kSigma = kTheta / kDelta,
             kRhoOld = 0.3;
 
-template <class Op>
-static void checkFusedSteps(const Op& op, const Vec& b, const Vec& y,
-                            const Vec& z, const Vec& Ab, const Vec& Ay,
-                            StepErrors& e) {
-  const int n = (int)b.size();
-  Dev db(b), dy(y), dz(z), dAb(Ab), dAy(Ay);
-  Dev yRef(Vec(n, 0)), zRef(Vec(n, 0)), wRef(Vec(n, 0));
-  gpuChebyshevStep1(yRef.p, zRef.p, db.p, dAb.p, kTheta, kDelta, kRho, n, 0);
-  gpuChebyshevStepN(wRef.p, dy.p, dz.p, db.p, dAy.p, kDelta, kSigma, kRho,
-                    kRhoOld, n, 0);
-  Dev out1(Vec(n, 0)), z1(Vec(n, 0)), outNeg(Vec(n, 0)), z1b(Vec(n, 0));
-  gpuChebyshevPoissonStep1(out1.p, z1.p, db.p, op, kTheta, kDelta, kRho, 1.0,
-                           0);
-  gpuChebyshevPoissonStep1(outNeg.p, z1b.p, db.p, op, kTheta, kDelta, kRho,
-                           -1.0, 0);
-  Dev zInPlace(z), outN(Vec(n, 0));
-  gpuChebyshevPoissonStepN(zInPlace.p, dy.p, zInPlace.p, db.p, op, kDelta,
-                           kSigma, kRho, kRhoOld, 1.0, 0);
-  gpuChebyshevPoissonStepN(outN.p, dy.p, dz.p, db.p, op, kDelta, kSigma, kRho,
-                           kRhoOld, -1.0, 0);
-  const Vec y1 = yRef.get(), w = wRef.get();
-  keepMax(e.step1, relDiff(out1.get(), y1));
-  keepMax(e.z, relDiff(z1.get(), zRef.get()));
-  keepMax(e.stepN, relDiff(zInPlace.get(), w));
-  keepMax(e.neg, relDiff(outNeg.get(), negated(y1)));
-  keepMax(e.neg, relDiff(outN.get(), negated(w)));
-}
+// Each box runs hundreds of face combinations. Reuse its pinned and device
+// storage and read all results back on the same stream as the kernels.
+struct StepBuffers {
+  struct Vector {
+    Vec host;
+    DeviceArray<T> device;
+    explicit Vector(int n) : host(n), device(n) {}
+    T* ptr() { return device.devPtr(); }
+    void upload() { device.copyFromHostAsync(host.data(), 0); }
+    void download() { device.copyToHostAsync(host.data(), 0); }
+  };
+
+  const int n;
+  Vector b{n}, y{n}, z{n}, Ab{n}, Ay{n};
+  Vector yRef{n}, zRef{n}, wRef{n}, out1{n}, z1{n}, outNeg{n}, z1Neg{n},
+      outN{n};
+
+  explicit StepBuffers(int size) : n(size) {}
+
+  void randomInputs(std::mt19937_64& gen) {
+    for (Vector* v : {&b, &y, &z}) {
+      randomize(v->host, gen);
+      v->upload();
+    }
+  }
+
+  template <class Op> void checkFusedSteps(const Op& op, StepErrors& e) {
+    // Poison the fused outputs with NaNs so an unwritten row fails relDiff.
+    for (Vector* v : {&out1, &z1, &outNeg, &z1Neg, &outN})
+      cudaErrChk(cudaMemsetAsync(v->ptr(), 0xff, v->device.bytes(), 0));
+    gpuChebyshevStep1(yRef.ptr(), zRef.ptr(), b.ptr(), Ab.ptr(), kTheta, kDelta,
+                      kRho, n, 0);
+    gpuChebyshevStepN(wRef.ptr(), y.ptr(), z.ptr(), b.ptr(), Ay.ptr(), kDelta,
+                      kSigma, kRho, kRhoOld, n, 0);
+    gpuChebyshevPoissonStep1(out1.ptr(), z1.ptr(), b.ptr(), op, kTheta, kDelta,
+                             kRho, 1.0, 0);
+    gpuChebyshevPoissonStep1(outNeg.ptr(), z1Neg.ptr(), b.ptr(), op, kTheta,
+                             kDelta, kRho, -1.0, 0);
+    // Use the original z for both comparisons before overwriting it in place.
+    gpuChebyshevPoissonStepN(outN.ptr(), y.ptr(), z.ptr(), b.ptr(), op, kDelta,
+                             kSigma, kRho, kRhoOld, -1.0, 0);
+    gpuChebyshevPoissonStepN(z.ptr(), y.ptr(), z.ptr(), b.ptr(), op, kDelta,
+                             kSigma, kRho, kRhoOld, 1.0, 0);
+    for (Vector* v :
+         {&yRef, &zRef, &wRef, &out1, &z1, &outNeg, &z1Neg, &outN, &z})
+      v->download();
+    cudaErrChk(cudaStreamSynchronize(0));
+    keepMax(e.step1, relDiff(out1.host, yRef.host));
+    keepMax(e.z, relDiff(z1.host, zRef.host));
+    keepMax(e.z, relDiff(z1Neg.host, zRef.host));
+    keepMax(e.stepN, relDiff(z.host, wRef.host));
+    keepMax(e.neg, relDiff(outNeg.host, yRef.host, -1));
+    keepMax(e.neg, relDiff(outN.host, wRef.host, -1));
+  }
+};
 
 static void reportSteps(const StepErrors& e, const std::string& what) {
   const struct {
@@ -679,17 +722,25 @@ static void testLap27Local() {
                            {1, 4, 5}, {4, 1, 5}, {5, 1, 1}};
   for (const auto& sh : shapes) {
     const bool flat[3] = {sh[0] == 1, sh[1] == 1, sh[2] == 1};
+    const int N = sh[0] * sh[1] * sh[2];
+    StepBuffers buffers(N);
+    Vec unit(N, 0), column(N);
     for (int code = 0; code < 729; code++) {
       bool row[6], copy[6];
       if (!faceCode(code, sh, flat, row, copy))
         continue;
       combos++;
       const Lap27Op op = makeOp(sh, flat, row, copy, true);
-      const int N = sh[0] * sh[1] * sh[2];
-      const Vec b = randomVec(N, gen), y = randomVec(N, gen),
-                z = randomVec(N, gen);
-      auto negHost = [&](const Vec& v) { return negated(hostLap27(v, op)); };
-      checkFusedSteps(op, b, y, z, negHost(b), negHost(y), steps);
+      buffers.randomInputs(gen);
+      auto negHost = [&](StepBuffers::Vector& out, const Vec& x) {
+        applyHostLap27(out.host, x, op);
+        for (auto& v : out.host)
+          v = -v;
+        out.upload();
+      };
+      negHost(buffers.Ab, buffers.b.host);
+      negHost(buffers.Ay, buffers.y.host);
+      buffers.checkFusedSteps(op, steps);
 
       // symmetry and exact bounds of -L without the identity rows, whose
       // value is diag
@@ -702,11 +753,11 @@ static void testLap27Local() {
       const int m = basis.size();
       std::vector<double> A((size_t)m * m);
       for (int col = 0; col < m; col++) {
-        Vec e(N, 0);
-        e[basis[col]] = 1;
-        const Vec Ae = negHost(e);
+        unit[basis[col]] = 1;
+        applyHostLap27(column, unit, op);
+        unit[basis[col]] = 0;
         for (int r = 0; r < m; r++)
-          A[(size_t)r * m + col] = Ae[basis[r]];
+          A[(size_t)r * m + col] = -column[basis[r]];
       }
       double asym = 0, scale = 0;
       for (int r = 0; r < m; r++)
@@ -1385,8 +1436,8 @@ static void testKrylovKernels() {
 // 7-point operators (not used currently)
 
 /** Host -∇² of PoissonLocalOperator on the packed cells. */
-static Vec hostNegLapLocal(const Vec& y, const PoissonLocalOperator& op) {
-  Vec r(y.size());
+static void hostNegLapLocal(Vec& r, const Vec& y,
+                            const PoissonLocalOperator& op) {
   for (int i = 0; i < op.ni; i++)
     for (int j = 0; j < op.nj; j++)
       for (int k = 0; k < op.nk; k++) {
@@ -1404,7 +1455,6 @@ static Vec hostNegLapLocal(const Vec& y, const PoissonLocalOperator& op) {
             -((xm - 2 * f + xp) * op.invdx2 + (ym - 2 * f + yp) * op.invdy2 +
               (zm - 2 * f + zp) * op.invdz2);
       }
-  return r;
 }
 
 static void testPoissonLocal() {
@@ -1426,6 +1476,10 @@ static void testPoissonLocal() {
     const int n = op.ni * op.nj * op.nk;
     const int nxc = op.ni + 2, nyc = op.nj + 2, nzc = op.nk + 2;
     const size_t nCell = (size_t)nxc * nyc * nzc;
+    StepBuffers buffers(n);
+    const Vec nanCells(nCell, kNaN);
+    DeviceArray<T> phys(nCell), lap(nCell);
+    Vec hostAy(n);
     // every combination on the small boxes, a random sample on the large one
     const bool all = n <= 64;
     std::uniform_int_distribution<int> pick(0, 728);
@@ -1436,25 +1490,25 @@ static void testPoissonLocal() {
         factor[f] = code % 3 - 1;
         op.g[f] = factor[f];
       }
-      const Vec b = randomVec(n, gen), y = randomVec(n, gen),
-                z = randomVec(n, gen);
-      Dev db(b), dy(y);
-      const Vec nanCells(nCell, kNaN);
+      buffers.randomInputs(gen);
 
-      // composed reference: Ay = -(pack(lapLocal(unpack(v))))
-      auto refNegLap = [&](const Dev& v) {
-        Dev phys(nanCells), lap(nanCells), out(Vec(n, 0));
-        gpuSolver2Phys1(phys.p, v.p, nxc, nyc, nzc, 0);
-        gpuLapC2CLocalKernel(lap.p, phys.p, nxc, nyc, nzc, op.invdx2, op.invdy2,
-                             op.invdz2, factor, 0);
-        gpuPhys2Solver1(out.p, lap.p, nxc, nyc, nzc, 0);
-        gpuScale(out.p, -1.0, n, 0);
-        return out.get();
+      // Composed reference: Ay = -(pack(lapLocal(unpack(v)))).
+      // Keep Ab and Ay on the GPU for the generic steps.
+      auto refNegLap = [&](StepBuffers::Vector& out, StepBuffers::Vector& v) {
+        phys.copyFromHostAsync(nanCells.data(), 0);
+        lap.copyFromHostAsync(nanCells.data(), 0);
+        gpuSolver2Phys1(phys.devPtr(), v.ptr(), nxc, nyc, nzc, 0);
+        gpuLapC2CLocalKernel(lap.devPtr(), phys.devPtr(), nxc, nyc, nzc,
+                             op.invdx2, op.invdy2, op.invdz2, factor, 0);
+        gpuPhys2Solver1(out.ptr(), lap.devPtr(), nxc, nyc, nzc, 0);
+        gpuScale(out.ptr(), -1.0, n, 0);
       };
-      const Vec Ab = refNegLap(db), Ay = refNegLap(dy);
-      keepMax(errHost, relDiff(Ay, hostNegLapLocal(y, op)));
-
-      checkFusedSteps(op, b, y, z, Ab, Ay, steps);
+      refNegLap(buffers.Ab, buffers.b);
+      refNegLap(buffers.Ay, buffers.y);
+      buffers.Ay.download();
+      hostNegLapLocal(hostAy, buffers.y.host, op);
+      buffers.checkFusedSteps(op, steps);
+      keepMax(errHost, relDiff(buffers.Ay.host, hostAy));
     }
   }
   std::printf("  %d operator/box combinations\n", combos);

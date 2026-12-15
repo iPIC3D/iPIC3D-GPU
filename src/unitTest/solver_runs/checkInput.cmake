@@ -22,9 +22,30 @@ function(check_input overrides expected_status)
   endforeach()
 endfunction()
 
+# CTest exercises the solver interval, two kinds of invalid lists, paired
+# species and a valid deck with legacy warnings. Each one needs two ranks.
 set(cheb "SolverType = Chebyshev")
-check_input("${cheb}\nChebyshevMaxIter = 0" 1 "ChebyshevMaxIter must be at least 1")
 check_input("${cheb}\nChebyshevEigMin = 0\nChebyshevEigMax = 0.5" 1 "invalid Chebyshev interval")
+check_input("npcelx = 4 4 4 4.5" 1 "npcelx needs 4 values")
+# GCC 11's libstdc++ rejects this subnormal while parsing the qom list,
+# before the solver can check its reciprocal.
+check_input("qom = -64 1 -64 1e-310" 1 "finite reciprocal|qom needs 4 values")
+set(empty "npcelx = 4 4 0 0\nrhoINIT = 1 1 0 0")
+set(exo "${empty}\nAddExosphereInjection = 1\nns_solar_wind = 2\nns_planetary = 2
+Planet_radius = 1\nRmaxExosphereInjection = 2\nNeutralSurfaceDensity = 1 1
+ExosphericScaleHeight = 1 1\nMacroParticleWeightRatio = 1 1\nPhotoionizationFrequency = 1 1")
+check_input("${exo}\nNeutralSurfaceDensity = 1 2" 1 "must match for paired species")
+check_input("ncycles = 0\nSmooth = 0.5\nSmoothNiter = 0\nParticleMerging = flase\nPoissonCorrection = YES\ndivBCorrection = 1" 0
+            "Smoothing +: off" "Unrecognised ParticleMerging = 'flase'"
+            "Unrecognised PoissonCorrection = 'YES'" "Unrecognised divBCorrection = '1'"
+            "merging on" "correction +: no" "cleaning +: no" "Input check passed")
+
+if(SMOKE)
+  file(REMOVE "${deck}")
+  return()
+endif()
+
+check_input("${cheb}\nChebyshevMaxIter = 0" 1 "ChebyshevMaxIter must be at least 1")
 check_input("${cheb}\nChebyshevEigMin = 1\nChebyshevEigMax = 1" 0 "Input check passed")
 check_input("${cheb}\nChebyshevEigMax = 0\nBlockJacobiSweeps = 0" 0 "Input check passed")
 set(jacobi "SolverType = FGMRESBlockJacobi")
@@ -36,23 +57,14 @@ check_input("ncycles = 7.5" 1 "ncycles needs one integer")
 check_input("dt = bad" 1 "dt needs one finite number")
 check_input("dt = 0" 1 "dt must be positive")
 check_input("ncycles = -1" 1 "ncycles must be nonnegative")
-check_input("npcelx = 4 4 4 4.5" 1 "npcelx needs 4 values")
-set(empty "npcelx = 4 4 0 0\nrhoINIT = 1 1 0 0")
 check_input("${empty}\nqom = -64 1 -0 1" 1 "species 2 needs nonzero qom")
-# GCC 11's libstdc++ rejects this subnormal while parsing the qom list,
-# before the solver can check its reciprocal.
-check_input("qom = -64 1 -64 1e-310" 1 "finite reciprocal|qom needs 4 values")
 check_input("AddExosphereInjection = 2" 1 "AddExosphereInjection must be 0 or 1")
 check_input("MaxExosphereParticlesPerSpecies = -2" 1 "MaxExosphereParticlesPerSpecies must be nonnegative")
-set(exo "${empty}\nAddExosphereInjection = 1\nns_solar_wind = 2\nns_planetary = 2
-Planet_radius = 1\nRmaxExosphereInjection = 2\nNeutralSurfaceDensity = 1 1
-ExosphericScaleHeight = 1 1\nMacroParticleWeightRatio = 1 1\nPhotoionizationFrequency = 1 1")
 check_input("${exo}\nRmaxExosphereInjection = 1" 1 "Planet_radius < RmaxExosphereInjection")
 check_input("${exo}\nLx = -1\nLy = -1" 1 "positive grid spacings")
 check_input("${exo}\nExosphericScaleHeight = 0 0" 1 "positive for active species")
 check_input("${exo}\nMacroParticleWeightRatio = 0 0" 1 "positive for active species")
 check_input("${exo}\nPhotoionizationFrequency = -1 -1" 1 "nonnegative for species")
-check_input("${exo}\nNeutralSurfaceDensity = 1 2" 1 "must match for paired species")
 check_input("${exo}\nqom = -64 1 1 1" 1 "opposite qom signs")
 check_input("${exo}\nNeutralSurfaceDensity = 1e12 1e12" 1 "exceeds the particle count range")
 check_input("${exo}\nNeutralSurfaceDensity = 1e308 1e308\nMaxExosphereParticlesPerSpecies = 1" 1
@@ -75,10 +87,6 @@ check_input("PoissonCorrection = yes\nPoissonCorrectionCycle = 1.5" 1
             "PoissonCorrectionCycle needs one integer")
 check_input("divBCorrection = yes\ndivBCorrectionCycle = 0" 1
             "divBCorrectionCycle must be at least 1")
-check_input("ncycles = 0\nSmooth = 0.5\nSmoothNiter = 0\nParticleMerging = flase\nPoissonCorrection = YES\ndivBCorrection = 1" 0
-            "Smoothing +: off" "Unrecognised ParticleMerging = 'flase'"
-            "Unrecognised PoissonCorrection = 'YES'" "Unrecognised divBCorrection = '1'"
-            "merging on" "correction +: no" "cleaning +: no" "Input check passed")
 # Rank 0 has 256 or 257 guarded x cells. At 509 the last rank still fits.
 set(grid "npcelx = 1 1 1 1\nnpcely = 1 1 1 1\nnpcelz = 1 1 1 1\nSortingCycle = 0\nRestartOutputCycle = 0")
 set(limit "${grid}\nnyc = 252\nnzc = 252")

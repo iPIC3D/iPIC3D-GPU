@@ -43,6 +43,8 @@ inline constexpr int kMaxWallRefinements = 5;
 /** Most pushes of one step with reflecting walls, the free push included;
  *  beyond them the rest of the step is one free push. */
 inline constexpr int kMaxWallPushes = 10;
+/** Limit the cost of a relativistic push in a very large field. */
+inline constexpr int kMaxSubcycles = 1024;
 
 /** Position and velocity of a particle in a mover kernel.  The velocity is
  *  in the kernel's unit: physical, or in units of c (relativistic push). */
@@ -136,6 +138,29 @@ __host__ __device__ inline bool inflowTransit(const cudaParticleType start[3],
 // =========================================================================
 //  The implicit push of one step
 // =========================================================================
+
+/** Gyration over one step in units of pi/4 per unit of magnetic field. */
+__host__ __device__ __forceinline__ cudaParticleType
+moverSubcycleScale(const cudaParticleType& qom, const cudaParticleType& dt,
+                   cudaParticleType invc) {
+  return (4 / M_PI) * fabs(qom) * dt * invc;
+}
+
+/** Split the step using the field at the particle's starting position.
+ *  Bound the result before converting to int. NaN takes one subcycle so
+ *  the push can discard the particle. Positive infinity reaches the cap.
+ *  Pass qom and dt by reference so CUDA can load them from the launch
+ *  parameters after computing the field magnitude. */
+__host__ __device__ __forceinline__ int
+moverSubcycles(const cudaParticleType& qom, const cudaParticleType& dt,
+               cudaParticleType invc, cudaParticleType bx, cudaParticleType by,
+               cudaParticleType bz) {
+  const cudaParticleType b = sqrt(bx * bx + by * by + bz * bz);
+  const cudaParticleType nsub = moverSubcycleScale(qom, dt, invc) * b;
+  if (!(nsub >= 0))
+    return 1;
+  return nsub < kMaxSubcycles - 1 ? static_cast<int>(nsub) + 1 : kMaxSubcycles;
+}
 
 /**
  * @brief Predictor-corrector convergence test.

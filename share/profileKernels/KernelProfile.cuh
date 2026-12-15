@@ -40,32 +40,22 @@
 
 namespace profileKernels {
 
-/** Untimed launches before the timed ones, by default. */
-inline constexpr int kDefaultWarmupLaunches = 2;
-/** Timed launches, by default. */
-inline constexpr int kDefaultTimedLaunches = 10;
-/** profileMover: subcycles of the relativistic push, by default. */
-inline constexpr int kDefaultMoverSubcycles = 4;
-
 /** The order of the particles in device memory. */
 enum class Order {
   CellSorted, ///< sorted by cell with the solver's CellSorter
   Shuffled    ///< a random permutation of the particles
 };
 
-/** The command-line options of a profile (see the usage in KernelProfile.cu).
- */
+/** Defaults shared by the command line, --help and profile.sh. */
 struct Options {
   std::string deck;         ///< the input file
   int cells[3] = {0, 0, 0}; ///< cells per axis; 0 keeps the input file's
   int ppc = 0;              ///< particles per cell; 0 keeps the input file's
   int species = 0;          ///< the species profiled
-  int warmup = kDefaultWarmupLaunches;
-  int launches = kDefaultTimedLaunches;
-  /// profileMover: subcycles of the push, from a uniform B along z
-  /// (kDefaultMoverSubcycles by default); 0 keeps the B of the input file
-  int subcycles = 0;
-  double tail = 1.0; ///< profileMomentKernelNew: fraction deposited
+  int warmup = 2;           ///< untimed launches
+  int launches = 10;        ///< timed launches
+  int subcycles = 4;        ///< profileMover: 0 keeps the input field
+  double tail = 1.0;        ///< profileMomentKernelNew: fraction deposited
 };
 
 /** The times of the timed launches, in milliseconds. */
@@ -195,10 +185,6 @@ private:
   cudaMomentType* moments_ = nullptr;
   CellSorter cellSorter_;
 };
-
-/** The subcycles of the relativistic push (pushSubcycled in moverKernel.cu)
- *  of a particle of @p species in the uniform B of the input file. */
-int moverSubcycles(const Collective& col, int species);
 
 /** Print a message and end the run (with MPI_Finalize). */
 [[noreturn]] void fail(const std::string& message);

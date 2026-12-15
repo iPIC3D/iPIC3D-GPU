@@ -129,6 +129,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -710,6 +711,23 @@ GpuFieldPtrs gpuElectricFields(EMfields3D& fields) {
   return {&fields.gpuEx(), &fields.gpuEy(), &fields.gpuEz()};
 }
 
+GpuFieldPtrs gpuThetaElectricFields(EMfields3D& fields) {
+  return {&fields.gpuExth(), &fields.gpuEyth(), &fields.gpuEzth()};
+}
+
+GpuFieldPtrs gpuMoverElectricFields(EMfields3D& fields) {
+  return {&fields.gpuExForPcls(), &fields.gpuEyForPcls(),
+          &fields.gpuEzForPcls()};
+}
+
+GpuFieldPtrs gpuMagneticNodeFields(EMfields3D& fields) {
+  return {&fields.gpuBxn(), &fields.gpuByn(), &fields.gpuBzn()};
+}
+
+GpuFieldPtrs gpuMagneticCenterFields(EMfields3D& fields) {
+  return {&fields.gpuBxc(), &fields.gpuByc(), &fields.gpuBzc()};
+}
+
 FieldBounds fullBounds(const arr3_double& field) {
   return {0, field.dim1(), 0, field.dim2(), 0, field.dim3()};
 }
@@ -1246,7 +1264,7 @@ void runInflowLayersCase(EMfields3D& fields, Grid3DCU& grid,
   };
   // the deviation of three field components from a uniform value over the
   // layers of every inflow face this rank owns
-  auto inflowDeviation = [&](GPUFieldArray3* const a[3], const int n[3],
+  auto inflowDeviation = [&](const GpuFieldPtrs& a, const int n[3],
                              const Vec3& value, bool faceOnly) {
     const size_t size = (size_t)n[0] * n[1] * n[2];
     double dev = 0.0;
@@ -1263,24 +1281,17 @@ void runInflowLayersCase(EMfields3D& fields, Grid3DCU& grid,
   const int nodes[3] = {grid.getNXN(), grid.getNYN(), grid.getNZN()};
   const int cells[3] = {grid.getNXC(), grid.getNYC(), grid.getNZC()};
   const Vec3 e0 = input.driftElectric();
-  GPUFieldArray3* const initial[] = {&fields.gpuEx(), &fields.gpuEy(),
-                                     &fields.gpuEz()};
-  if (inflowDeviation(initial, nodes, e0, true) != 0.0)
+  if (inflowDeviation(gpuElectricFields(fields), nodes, e0, true) != 0.0)
     check.fail("initial inflow E differs from E0 on a face or shared edge");
   prepareManufacturedMoments(fields);
   fields.gpuCalculateE(0);
-  GPUFieldArray3* const solved[3] = {&fields.gpuExth(), &fields.gpuEyth(),
-                                     &fields.gpuEzth()};
-  GPUFieldArray3* const smoothed[3] = {
-      &fields.gpuExForPcls(), &fields.gpuEyForPcls(), &fields.gpuEzForPcls()};
   double local[3];
-  local[0] = inflowDeviation(solved, nodes, e0, false);
-  local[1] = inflowDeviation(smoothed, nodes, e0, false);
+  local[0] = inflowDeviation(gpuThetaElectricFields(fields), nodes, e0, false);
+  local[1] = inflowDeviation(gpuMoverElectricFields(fields), nodes, e0, false);
 
   fields.gpuCalculateB(0);
-  GPUFieldArray3* const bc[3] = {&fields.gpuBxc(), &fields.gpuByc(),
-                                 &fields.gpuBzc()};
-  local[2] = inflowDeviation(bc, cells, input.backgroundB, false);
+  local[2] = inflowDeviation(gpuMagneticCenterFields(fields), cells,
+                             input.backgroundB, false);
 
   double global[3];
   MPI_Allreduce(local, global, 3, MPI_DOUBLE, MPI_MAX,
@@ -1382,12 +1393,9 @@ void runConductorWallCase(EMfields3D& fields, Grid3DCU& grid,
   };
   if (!fields.smoothingOn())
     check.fail("the case runs without smoothing");
-  GPUFieldArray3* const solvedE[3] = {&fields.gpuExth(), &fields.gpuEyth(),
-                                      &fields.gpuEzth()};
-  GPUFieldArray3* const smoothedE[3] = {
-      &fields.gpuExForPcls(), &fields.gpuEyForPcls(), &fields.gpuEzForPcls()};
-  GPUFieldArray3* const nodeB[3] = {&fields.gpuBxn(), &fields.gpuByn(),
-                                    &fields.gpuBzn()};
+  const GpuFieldPtrs electric[] = {gpuThetaElectricFields(fields),
+                                   gpuMoverElectricFields(fields)};
+  const auto nodeB = gpuMagneticNodeFields(fields);
 
   // the Gauss residual divN2C(E^n) - 4 pi rho_c on the interior cells
   GPUFieldArray3 gauss(nxc, nyc, nzc);
@@ -1419,8 +1427,7 @@ void runConductorWallCase(EMfields3D& fields, Grid3DCU& grid,
                std::sqrt(sum / count), 0, 0, 0);
     return r;
   };
-  GPUFieldArray3* const storedE[3] = {&fields.gpuEx(), &fields.gpuEy(),
-                                      &fields.gpuEz()};
+  const auto storedE = gpuElectricFields(fields);
 
   // max over the cycles of |B_x - wall value| and |div - div0| on the face
   // nodes, of the change of B_x in the first cells, of |E_t| on the face
@@ -1440,7 +1447,7 @@ void runConductorWallCase(EMfields3D& fields, Grid3DCU& grid,
       local[6] = std::max(local[6], imageDeviation(h, c != 0));
     }
     local[8] = std::max(local[8], gaussResidual());
-    for (GPUFieldArray3* const* E : {solvedE, smoothedE})
+    for (const auto& E : electric)
       for (int c = 0; c < 3; c++) {
         const PinnedVector<cudaSolverType> h =
             toHost(E[c]->devPtr(), nodes, stream);
@@ -1626,12 +1633,11 @@ void runConductorEdgesCase(EMfields3D& fields, Grid3DCU& grid,
 }
 
 // One vacuum standing wave between the conductor walls at x = 0 and Lx (see
-// conductor-modes), two periods.  Returns, over the run: max over time of the
+// conductor-modes), two periods. Check the maximum over time of the
 // wall E_n relative to its exact amplitude (TM; 0 for TE), max |div E| on the
 // cells relative to max |E| / dx, and max |energy / initial - 1|.
-std::array<double, 3> runConductorMode(EMfields3D& fields, Grid3DCU& grid,
-                                       const TestInput& input, int rank,
-                                       bool tm) {
+void runConductorMode(EMfields3D& fields, Grid3DCU& grid,
+                      const TestInput& input, Check& check, bool tm) {
   const cudaStream_t stream = fields.gpuSolverStream();
   zeroFields(fields);
   const double kx = M_PI / input.Lx, ky = 2.0 * M_PI / input.Ly, c = input.c;
@@ -1668,42 +1674,51 @@ std::array<double, 3> runConductorMode(EMfields3D& fields, Grid3DCU& grid,
   const bool lo = vct.getXleft_neighbor() == MPI_PROC_NULL;
   const bool hi = vct.getXright_neighbor() == MPI_PROC_NULL;
   GPUFieldArray3 div(nc[0], nc[1], nc[2]);
+  std::array<PinnedVector<cudaSolverType>, 3> e, b;
+  for (int a = 0; a < 3; a++) {
+    e[a].resize(nodes);
+    b[a].resize(cells);
+  }
+  PinnedVector<cudaSolverType> d(cells);
   cudaErrChk(cudaDeviceSynchronize());
 
-  double energy0 = -1.0, wallMax = 0.0, divMax = 0.0, energyDev = 0.0;
+  const auto E = gpuElectricFields(fields);
+  const auto B = gpuMagneticCenterFields(fields);
+  // Neither std::max nor MPI_MAX reliably propagates NaNs.
+  auto magnitude = [](double x) {
+    return std::isfinite(x) ? std::fabs(x)
+                            : std::numeric_limits<double>::infinity();
+  };
+  double energy0 = 0.0, wallMax = 0.0, divMax = 0.0, energyDev = 0.0;
   const int steps = (int)std::lround(2.0 * 2.0 * M_PI / w / input.dt);
   for (int cycle = 0; cycle <= steps; cycle++) {
     if (cycle > 0) {
       fields.gpuCalculateE(cycle);
       fields.gpuCalculateB(cycle);
     }
-    std::array<PinnedVector<cudaSolverType>, 3> e, b;
-    GPUFieldArray3* const E[3] = {&fields.gpuEx(), &fields.gpuEy(),
-                                  &fields.gpuEz()};
-    GPUFieldArray3* const B[3] = {&fields.gpuBxc(), &fields.gpuByc(),
-                                  &fields.gpuBzc()};
-    for (int a = 0; a < 3; a++) {
-      e[a] = toHost(E[a]->devPtr(), nodes, stream);
-      b[a] = toHost(B[a]->devPtr(), cells, stream);
-    }
     gpuDivN2C(div.devPtr(), E[0]->devPtr(), E[1]->devPtr(), E[2]->devPtr(),
               nc[0], nc[1], nc[2], grid.get_invdx(), grid.get_invdy(),
               grid.get_invdz(), stream);
-    const PinnedVector<cudaSolverType> d = toHost(div.devPtr(), cells, stream);
+    for (int a = 0; a < 3; a++) {
+      E[a]->copyToHostAsync(e[a].data(), stream);
+      B[a]->copyToHostAsync(b[a].data(), stream);
+    }
+    div.copyToHostAsync(d.data(), stream);
+    cudaErrChk(cudaStreamSynchronize(stream));
     // [0] max |E_x| on the walls, [1] max |div E|, [2] max |E|; energy:
     // the cells' B^2 and the owned nodes' E^2 (trapezoidal on the walls)
     double mx[3] = {0.0, 0.0, 0.0}, sum = 0.0;
     for (int j = 1; j < nn[1] - 1; j++)
       for (int k = 1; k < nn[2] - 1; k++) {
         if (lo)
-          mx[0] = std::max(mx[0], (double)std::fabs(e[0][N(1, j, k)]));
+          mx[0] = std::max(mx[0], magnitude(e[0][N(1, j, k)]));
         if (hi)
-          mx[0] = std::max(mx[0], (double)std::fabs(e[0][N(nn[0] - 2, j, k)]));
+          mx[0] = std::max(mx[0], magnitude(e[0][N(nn[0] - 2, j, k)]));
       }
     for (int i = 1; i < nc[0] - 1; i++)
       for (int j = 1; j < nc[1] - 1; j++)
         for (int k = 1; k < nc[2] - 1; k++) {
-          mx[1] = std::max(mx[1], (double)std::fabs(d[C(i, j, k)]));
+          mx[1] = std::max(mx[1], magnitude(d[C(i, j, k)]));
           for (int a = 0; a < 3; a++)
             sum += b[a][C(i, j, k)] * b[a][C(i, j, k)];
         }
@@ -1714,7 +1729,7 @@ std::array<double, 3> runConductorMode(EMfields3D& fields, Grid3DCU& grid,
               ((lo && i == 1) || (hi && i == nn[0] - 2)) ? 0.5 : 1.0;
           for (int a = 0; a < 3; a++) {
             sum += wgt * e[a][N(i, j, k)] * e[a][N(i, j, k)];
-            mx[2] = std::max(mx[2], (double)std::fabs(e[a][N(i, j, k)]));
+            mx[2] = std::max(mx[2], magnitude(e[a][N(i, j, k)]));
           }
         }
     double gmx[3], gsum;
@@ -1722,34 +1737,30 @@ std::array<double, 3> runConductorMode(EMfields3D& fields, Grid3DCU& grid,
                   MPIdata::get_PicGlobalComm());
     MPI_Allreduce(&sum, &gsum, 1, MPI_DOUBLE, MPI_SUM,
                   MPIdata::get_PicGlobalComm());
-    if (energy0 < 0.0)
+    if (cycle == 0)
       energy0 = gsum;
+    if (!std::isfinite(gmx[0]) || !std::isfinite(gmx[1]) ||
+        !std::isfinite(gsum) || energy0 <= 0.0) {
+      if (check.rank == 0)
+        check.fail("conductor mode has non-finite fields or invalid energy");
+      return;
+    }
     if (tm)
       wallMax = std::max(wallMax, gmx[0] / (c * ky / w));
     if (gmx[2] > 0.0)
       divMax = std::max(divMax, gmx[1] / (gmx[2] * grid.get_invdx()));
     energyDev = std::max(energyDev, std::fabs(gsum / energy0 - 1.0));
   }
-  if (rank == 0)
+  if (check.rank == 0) {
     std::cout << "conductor-modes " << (tm ? "TM" : "TE")
               << ": max wall E_n / exact amplitude = " << wallMax
               << ", max |div E| / (max |E| / dx) = " << divMax
               << ", max |energy / initial - 1| = " << energyDev << "\n";
-  return {wallMax, divMax, energyDev};
-}
-
-void runConductorModesCase(EMfields3D& fields, Grid3DCU& grid,
-                           const TestInput& input, int rank, Check& check) {
-  const std::array<double, 3> tm =
-      runConductorMode(fields, grid, input, rank, true);
-  const std::array<double, 3> te =
-      runConductorMode(fields, grid, input, rank, false);
-  if (rank == 0) {
-    if (tm[0] < kModeWallMin || tm[0] > kModeWallMax)
+    if (tm && (wallMax < kModeWallMin || wallMax > kModeWallMax))
       check.fail("TM: the wall E_n does not follow the mode");
-    if (tm[1] > kModeDivMax || te[1] > kModeDivMax)
+    if (divMax > kModeDivMax)
       check.fail("div E left the solver's tolerance");
-    if (tm[2] > kModeEnergyDev || te[2] > kModeEnergyDev)
+    if (energyDev > kModeEnergyDev)
       check.fail("the vacuum energy is not conserved");
   }
 }
@@ -2807,10 +2818,8 @@ long countNodeBMismatches(EMfields3D& fields, const Grid3DCU& grid) {
   GPUFieldArray3 interpolated(nxn, nyn, nzn);
   // the allocation zeroes the array outside the solver stream
   cudaErrChk(cudaDeviceSynchronize());
-  GPUFieldArray3* const cell[3] = {&fields.gpuBxc(), &fields.gpuByc(),
-                                   &fields.gpuBzc()};
-  GPUFieldArray3* const node[3] = {&fields.gpuBxn(), &fields.gpuByn(),
-                                   &fields.gpuBzn()};
+  const auto cell = gpuMagneticCenterFields(fields);
+  const auto node = gpuMagneticNodeFields(fields);
   long local = 0;
   for (int c = 0; c < 3; c++) {
     gpuInterpC2N(interpolated.devPtr(), cell[c]->devPtr(), nxn, nyn, nzn,
@@ -3122,7 +3131,8 @@ int runOnFields(TestCase testCase, EMfields3D& fields, Grid3DCU& grid,
     break;
 
   case TestCase::ConductorModes:
-    runConductorModesCase(fields, grid, input, rank, check);
+    runConductorMode(fields, grid, input, check, true);
+    runConductorMode(fields, grid, input, check, false);
     break;
 
   case TestCase::ObliqueWave:
@@ -3716,16 +3726,22 @@ int runCase(TestCase testCase, int rank, int nprocs, const TestInput& input) {
     return globalFailures;
   }
 
-  // conductor-modes: a small vacuum box, theta = 1/2
   TestInput caseInput = input;
+  if (testCase == TestCase::ConductorWall) {
+    // Keep an odd local y extent and both halo paths on a smaller grid.
+    caseInput.nxc = 32;
+    caseInput.nyc = 30;
+    caseInput.nzc = 32;
+  }
+  // conductor-modes: a small vacuum box, theta = 1/2
   if (testCase == TestCase::ConductorModes) {
     caseInput.Lx = 1.0;
     caseInput.Ly = 1.0;
     caseInput.Lz = 0.25;
     caseInput.nxc = 32;
     caseInput.nyc = 32;
-    caseInput.nzc = 8; // 4 cells per rank: the overlap variant splits
-    caseInput.dt = 0.01;
+    caseInput.nzc = 8;   // 4 cells per rank: the overlap variant splits
+    caseInput.dt = 0.02; // about 45 steps per period for each polarization
     caseInput.th = 0.5;
   }
   ConfigFile config = caseInput.config(testCase);

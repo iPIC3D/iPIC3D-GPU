@@ -23,12 +23,6 @@ using commonType = cudaParticleType;
 /** Safety cap of the particle speed, |v| < kVelocityCapOverC c. */
 constexpr commonType kVelocityCapOverC = 0.9999;
 
-/** Most subcycles of one relativistic push.  The implicit rotation is stable
- *  at any angle; the subcycles keep it accurate (at most pi/4 of gyration
- *  each), and the shipped dipole decks need about 50 at the planet surface.
- *  The cap bounds the cost of a corrupted, huge or infinite, |B|. */
-constexpr int kMaxSubcycles = 1024;
-
 /** Alignment in bytes of the mover's field buffer (a cudaMalloc base),
  *  promised to the compiler for its 128-bit loads (GridFields). */
 constexpr std::uintptr_t kFieldBufferAlignment = 16;
@@ -369,22 +363,10 @@ pushSubcycled(const moverParameter* moverParam, const GridFields& fields,
       f[i] = sampled[i];
   };
 
-  // evaluate local B field magnitude
-  const commonType B_mag =
-      sqrt(sampled[PackedField::Bx] * sampled[PackedField::Bx] +
-           sampled[PackedField::By] * sampled[PackedField::By] +
-           sampled[PackedField::Bz] * sampled[PackedField::Bz]);
-
-  // number of sub cycles: at most pi/4 of gyration per subcycle, so
-  // nsub = dt |q/m| |B| / (c pi/4).  int() of a NaN or of a value past
-  // INT_MAX is undefined: a NaN |B| takes one subcycle (its NaN result
-  // deletes the particle after the push), a huge one kMaxSubcycles.
+  const int sub_cycles = moverSubcycles(
+      moverParam->qom, moverParam->dt, invc, sampled[PackedField::Bx],
+      sampled[PackedField::By], sampled[PackedField::Bz]);
   const commonType qom = moverParam->qom;
-  const commonType nsub =
-      (4 / M_PI) * fabs(qom) * moverParam->dt * invc * B_mag;
-  const int sub_cycles = !(nsub >= 0)               ? 1
-                         : nsub < kMaxSubcycles - 1 ? (int)nsub + 1
-                                                    : kMaxSubcycles;
   const commonType dt_sub =
       sub_cycles == 1 ? moverParam->dt : moverParam->dt / sub_cycles;
 

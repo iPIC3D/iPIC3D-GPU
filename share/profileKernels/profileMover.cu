@@ -5,9 +5,9 @@
  * particles sorted by cell: the order in which the solver's mover reads them
  * after the sort of the previous cycle.
  *
- * The fields are uniform (EMfields3D::init): the E of the input file, and a B
+ * The fields are uniform (EMfields3D::init) with E = 0 and a B
  * along z whose |B| makes every particle take N subcycles (--subcycles N,
- * default 4; 0 keeps the B of the input file), moved to the device and packed
+ * 0 keeps the B of the input file), moved to the device and packed
  * for the mover as the solver does (gpuSolverSyncH2D,
  * gpuPackFieldForPclsToCenter).  Every timed launch pushes the same
  * particles: their positions and velocities are put back, and the departure
@@ -25,6 +25,7 @@
 #include "BCparticles.h"
 #include "GPUFieldPacking.cuh"
 #include "KernelProfile.cuh"
+#include "moverPush.cuh"
 #include "moverSheath.cuh"
 
 namespace {
@@ -142,7 +143,14 @@ int main(int argc, char** argv) {
   if (mover.doReflect)
     fail("profileMover requires an input without reflecting particle walls");
 
-  MoverSheath sheath(profile.collective(), grid);
+  const auto& col = profile.collective();
+  const int subcycles =
+      moverSubcycles(mover.qom, mover.dt, mover.invc, col.getB0x(),
+                     col.getB0y(), col.getB0z());
+  if (profile.options().subcycles && subcycles != profile.options().subcycles)
+    fail("the uniform field cannot produce the requested --subcycles");
+
+  MoverSheath sheath(col, grid);
   sheath.bind(&mover, 1);
   const size_t capacity = profile.pclsArrayHost()->getCapacity();
   const size_t savedBytes =
@@ -154,8 +162,6 @@ int main(int argc, char** argv) {
   mover.departureArray = departures.devPtr();
 
   MoverInput input(profile);
-  const int subcycles =
-      moverSubcycles(profile.collective(), profile.options().species);
   std::string parameter = "subcycles=" + std::to_string(subcycles);
   if (mover.countOutflowFaces)
     parameter +=

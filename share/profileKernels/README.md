@@ -112,6 +112,12 @@ CMake command above in a separate build directory and replace
 <build>/profileMover share/profileKernels/profileKernels.inp --ppc 128
 ```
 
+Run `<build>/profileMover --print-defaults` to see the defaults compiled into
+the suite. Each of the three kernel profiles prints the same five values in
+order of species, warmup launches, timed launches, mover subcycles and deposit
+tail fraction. This command needs no input deck, MPI initialization or GPU.
+The cell counts and particles per cell below come from the supplied deck.
+
 | Option | Default | Meaning |
 |---|---|---|
 | `--cells NX NY NZ` | `64 64 64` | Cells per axis. The cell size of the input file is kept |
@@ -119,8 +125,13 @@ CMake command above in a separate build directory and replace
 | `--species S` | `0` | Species profiled |
 | `--warmup W` | `2` | Untimed launches before the timed ones |
 | `--launches L` | `10` | Timed launches |
-| `--subcycles N` | `4` | `profileMover`: subcycles of the push. Sets a uniform B along z; `0` keeps the input file's B, 1 subcycle for both species |
+| `--subcycles N` | `4` | `profileMover` sets a uniform B along z for 1–1024 subcycles. `0` keeps the input field. Larger requests fail before launch. |
 | `--tail F` | `1` | `profileMomentKernelNew`: deposit the last fraction `F` of the particles |
+
+The `subcycles` value in the text and JSON is the mover's prediction for the
+configured uniform field. With `--subcycles 0`, the supplied deck gives one
+subcycle for either species. The mover still uses the field gathered at each
+particle, so interpolation roundoff can affect counts at an exact threshold.
 
 A profile prints the set-up, the device memory in use, the minimum, median,
 mean and maximum launch time from CUDA events, and its check. Its last line is
@@ -140,9 +151,14 @@ python3 share/profileKernels/plot_roofline.py \
 bandwidth of a streaming kernel and the FP64 rate of FMA chains, printed at
 the start), then each profile at each particles-per-cell value: once timed
 with CUDA events (`LAUNCHES` launches), then `REPETITIONS` times under Nsight
-Compute. `REPETITIONS=0` gives the timings only, where the GPU counters are
-not available. The settings are at the top of `profile.sh`, set by the
-system's folder or in the environment:
+Compute. `REPETITIONS=0` gives the timings only.
+
+The driver queries the first selected executable once with `--print-defaults`.
+The values come from [Options](KernelProfile.cuh). Rebuild the profiles
+before using this driver with an older build. Nonempty environment variables
+override individual defaults, including `WARMUP=0` and `SUBCYCLES=0`.
+The driver records the resulting settings in `settings.txt` and passes the
+same warmup count to the profile and to Nsight Compute's `--launch-skip`.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -150,11 +166,11 @@ system's folder or in the environment:
 | `CELLS` | `64 64 64` | Cells per axis |
 | `PPC` | `64 128 256 512` | Particles per cell |
 | `PROFILES` | the three | Profiles run |
-| `SPECIES` | `0` | Species (0 electrons, 1 ions) |
-| `WARMUP`, `LAUNCHES` | `2`, `10` | Untimed launches before the timed or profiled one; timed launches |
+| `SPECIES` | `--species` default | Species (0 electrons, 1 ions) |
+| `WARMUP`, `LAUNCHES` | `--warmup`, `--launches` defaults | Warmups and timed launches. Each counter run uses one timed launch. |
 | `REPETITIONS` | `2` | Nsight Compute runs of each point |
 | `REPLAY` | `kernel` | Nsight Compute replay of the counter passes: `kernel` keeps a copy of the device memory the kernel reaches (twice the memory), `application` runs the whole profile again for each pass |
-| `SUBCYCLES`, `TAIL` | `4`, `1` | `--subcycles` of `profileMover` (`0`: the B of the input file), `--tail` of `profileMomentKernelNew` |
+| `SUBCYCLES`, `TAIL` | `--subcycles`, `--tail` defaults | Mover subcycles and the fraction deposited by `profileMomentKernelNew` |
 | `LAUNCHER` | | The launch of one task on one GPU (`srun ...`) |
 
 It refuses an existing `OUT` and stops at the first failing run. It writes:

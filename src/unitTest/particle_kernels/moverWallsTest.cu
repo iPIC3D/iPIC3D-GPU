@@ -21,6 +21,7 @@
  *   narrow       walls closer than a step: the push budget ends the step
  *   wall-time    wallTime against the roots of exact quadratics
  *   no-wall      pushWithWalls without walls is the free push, bitwise
+ *   subcycles    relativistic step counts at thresholds and invalid fields
  *   relativistic the relativistic push with walls: inside, gamma kept
  *   inflow-crossing the planes of the open-inflow layers a push crosses
  *                (inflowCrossing, inflowTransit): at edges, after a
@@ -402,6 +403,25 @@ int testNoWall() {
   return check(differ == 0, "not the free push");
 }
 
+int testSubcycles() {
+  // Choose |q/m| = c and dt = pi/4 so thresholds are integer field strengths.
+  const auto count = [](real b) {
+    return moverSubcycles(-2, M_PI / 4, 0.5, 0, 0, b);
+  };
+  constexpr real threshold = kMaxSubcycles - 1;
+  return check(count(0) == 1, "zero field") +
+         check(count(1) == 2, "first threshold") +
+         check(moverSubcycles(2, M_PI / 4, 0.5, 2, -3, 6) == 8,
+               "oblique field") +
+         check(count(std::nextafter(threshold, 0.0)) == kMaxSubcycles - 1,
+               "just below cap") +
+         check(count(threshold) == kMaxSubcycles, "at cap") +
+         check(count(threshold + 1) == kMaxSubcycles, "above cap") +
+         check(count(1e100) == kMaxSubcycles, "beyond integer range") +
+         check(count(kInf) == kMaxSubcycles, "infinite field") +
+         check(count(std::numeric_limits<real>::quiet_NaN()) == 1, "NaN field");
+}
+
 int testRelativistic() {
   // beta ~ 0.2, and c = 0.5 so that the units of c matter: the relativistic
   // push between two walls keeps gamma (E = 0)
@@ -467,6 +487,7 @@ void testMoverWalls(ParticleTests& tests) {
   tests.run("narrow", testNarrow);
   tests.run("wall-time", testWallTime);
   tests.run("no-wall", testNoWall);
+  tests.run("subcycles", testSubcycles);
   tests.run("relativistic", testRelativistic);
   tests.run("inflow-crossing", testInflowCrossing);
   tests.run("stopped", testStopped);

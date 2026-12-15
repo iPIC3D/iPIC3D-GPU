@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <numeric>
@@ -24,6 +25,7 @@
 #include "Parameters.h"
 #include "ParticleArrayConfig.h"
 #include "ParticleGridLayout.cuh"
+#include "moverPush.cuh"
 
 namespace profileKernels {
 
@@ -57,41 +59,45 @@ constexpr const char* kUsage =
     "  --cells NX NY NZ  cells per axis; the cell size of the input file is "
     "kept\n"
     "  --ppc N           particles per cell of every species\n"
-    "  --species S       species profiled (default 0)\n"
+    "  --species S       species profiled (default %d)\n"
     "  --warmup W        untimed launches before the timed ones (default %d)\n"
-    "  --launches L      timed launches (default %d)\n";
+    "  --launches L      timed launches (default %d)\n"
+    "  --print-defaults  print species, warmup, launches, mover subcycles "
+    "and tail without an input file\n";
 
-/** The integer @p text of @p option, at least @p minimum. */
-int intOption(const char* text, const std::string& option, int minimum) {
+/** Parse an integer option with inclusive bounds. */
+int intOption(const char* text, const std::string& option, int minimum,
+              int maximum = INT_MAX) {
   char* end = nullptr;
   const long value = std::strtol(text, &end, 10);
-  if (end == text || *end != '\0' || value < minimum || value > INT_MAX)
-    fail(option + " takes an integer >= " + std::to_string(minimum) +
-         ", not '" + text + "'");
+  if (end == text || *end != '\0' || value < minimum || value > maximum)
+    fail(option + " takes an integer in [" + std::to_string(minimum) + ", " +
+         std::to_string(maximum) + "], got '" + text + "'");
   return static_cast<int>(value);
 }
 
 void printUsage(const char* program, const std::string& extraOption) {
-  std::fprintf(stderr, kUsage, program, kDefaultWarmupLaunches,
-               kDefaultTimedLaunches);
+  const Options defaults;
+  std::fprintf(stderr, kUsage, program, defaults.species, defaults.warmup,
+               defaults.launches);
   if (extraOption == "--subcycles")
     std::fprintf(stderr,
-                 "  --subcycles N     subcycles of the relativistic push: "
-                 "sets a uniform B along z (default %d; 0 keeps the B of the "
-                 "input file)\n",
-                 kDefaultMoverSubcycles);
+                 "  --subcycles N     1 to %d sets a uniform B along z "
+                 "(default %d), 0 keeps the input field\n",
+                 kMaxSubcycles, defaults.subcycles);
   if (extraOption == "--tail")
-    std::fprintf(stderr, "  --tail F          fraction of the particles "
-                         "deposited, the last ones (default 1)\n");
+    std::fprintf(stderr,
+                 "  --tail F          fraction of the particles "
+                 "deposited, the last ones (default %g)\n",
+                 defaults.tail);
 }
 
 Options parseOptions(int argc, char** argv, const char* extraOptionName) {
   const std::string extraOption = extraOptionName ? extraOptionName : "";
   Options options;
-  // only profileMover sets B for its subcycles: the other profiles keep the
-  // B of the input file
-  if (extraOption == "--subcycles")
-    options.subcycles = kDefaultMoverSubcycles;
+  // Only the mover profile can override the input field.
+  if (extraOption != "--subcycles")
+    options.subcycles = 0;
   // the next value of option, which i then points to
   const auto value = [&](int& i, const std::string& option) -> const char* {
     if (i + 1 >= argc)
@@ -115,7 +121,7 @@ Options parseOptions(int argc, char** argv, const char* extraOptionName) {
     } else if (arg == "--launches") {
       options.launches = intOption(value(i, arg), arg, 1);
     } else if (arg == "--subcycles" && extraOption == arg) {
-      options.subcycles = intOption(value(i, arg), arg, 0);
+      options.subcycles = intOption(value(i, arg), arg, 0, kMaxSubcycles);
     } else if (arg == "--tail" && extraOption == arg) {
       const char* text = value(i, arg);
       char* end = nullptr;
@@ -238,6 +244,12 @@ KernelProfile::KernelProfile(int argc, char** argv, const char* kernel,
                              Order order, const char* extraOption,
                              MoverBoundaries* mover)
     : kernel_(kernel), order_(order) {
+  // The driver queries the suite defaults once, before MPI or GPU setup.
+  if (argc == 2 && std::strcmp(argv[1], "--print-defaults") == 0) {
+    std::printf("%d %d %d %d %.17g\n", options_.species, options_.warmup,
+                options_.launches, options_.subcycles, options_.tail);
+    std::exit(EXIT_SUCCESS);
+  }
   buildGrid(argc, argv, extraOption);
   if (mover)
     *mover = MoverBoundaries::build(*col_, *grid_);
@@ -250,12 +262,12 @@ void KernelProfile::buildGrid(int argc, char** argv, const char* extraOption) {
   MPIdata::init(&argc, &argv);
   if (MPIdata::get_nprocs() != 1)
     fail("a kernel profile runs on one process");
+  options_ = parseOptions(argc, argv, extraOption);
   // the device first: a page-locked allocation creates the context
   cudaErrChk(cudaSetDevice(0));
   gpu_ = deviceName();
   profiling::initRecording();
   Parameters::init_parameters();
-  options_ = parseOptions(argc, argv, extraOption);
 
   if (!std::ifstream(options_.deck))
     fail("cannot read the input file " + options_.deck);
@@ -285,13 +297,12 @@ void KernelProfile::buildGrid(int argc, char** argv, const char* extraOption) {
     fail("--species " + std::to_string(s) +
          " is not a species of the input file");
   if (options_.subcycles > 0) {
-    // the push takes int((4 / pi) |q/m| dt |B| / c) + 1 subcycles
-    // (moverSubcycles): B in the middle of the range that gives subcycles
-    const double qom = std::fabs(col_->getQOM(s));
-    if (qom == 0.0)
-      fail("--subcycles needs a species with q/m != 0");
-    const double b = (options_.subcycles - 0.5) * M_PI * col_->getC() /
-                     (4.0 * qom * col_->getDt());
+    // Aim halfway between adjacent thresholds to tolerate gather roundoff.
+    const double scale =
+        moverSubcycleScale(col_->getQOM(s), col_->getDt(), 1.0 / col_->getC());
+    const double b = (options_.subcycles - 0.5) / scale;
+    if (!(b > 0) || !std::isfinite(b))
+      fail("cannot represent the magnetic field for --subcycles");
     config.add("B0x", 0.0);
     config.add("B0y", 0.0);
     config.add("B0z", b);
@@ -487,11 +498,11 @@ void KernelProfile::time(const std::string& parameter, std::uint32_t particles,
   }
   cudaErrChk(cudaStreamSynchronize(stream_));
 
-  std::vector<double> ms;
+  std::vector<double> ms(options_.launches);
   {
     profiling::Range range(region, options_.species);
     profiling::recordSteadyState(true);
-    for (int i = 0; i < options_.launches; ++i) {
+    for (double& sample : ms) {
       prepare();
       cudaErrChk(cudaEventRecord(start_, stream_));
       launch();
@@ -500,7 +511,7 @@ void KernelProfile::time(const std::string& parameter, std::uint32_t particles,
       cudaErrChk(cudaEventSynchronize(stop_));
       float elapsed = 0.0f;
       cudaErrChk(cudaEventElapsedTime(&elapsed, start_, stop_));
-      ms.push_back(elapsed);
+      sample = elapsed;
     }
     profiling::recordSteadyState(false);
   }
@@ -546,15 +557,6 @@ int KernelProfile::finish(bool checked) {
        << ",\"check\":" << (checked ? "true" : "false") << '}';
   std::printf("%s\n", json.str().c_str());
   return checked ? EXIT_SUCCESS : EXIT_FAILURE;
-}
-
-int moverSubcycles(const Collective& col, int species) {
-  const double b =
-      std::sqrt(col.getB0x() * col.getB0x() + col.getB0y() * col.getB0y() +
-                col.getB0z() * col.getB0z());
-  return int(4.0 / M_PI * std::fabs(col.getQOM(species)) * col.getDt() * b /
-             col.getC()) +
-         1;
 }
 
 } // namespace profileKernels

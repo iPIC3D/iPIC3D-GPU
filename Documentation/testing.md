@@ -12,9 +12,28 @@ ctest --output-on-failure
 
 Tests that use the GPU run one at a time, also with `ctest -j`, and need about 3 GB of GPU memory. To run a subset, use `ctest -R <regex>`.
 
-The default suite with `BENCHMARK_MODE=0` has 24 tests, or 25 when the 27-rank halo test is enabled. Run all five end-to-end groups with `ctest -R '^solver_runs_' --output-on-failure` or one group with a command such as `ctest -R '^solver_runs_sheath$' --output-on-failure`. Failed runs keep their decks and logs in `src/unitTest/solver_runs/solver_runs_work/<group>/` under the build directory until that group runs again.
+With `BENCHMARK_MODE=0`, CTest registers 24 tests, or 25 when the 27-rank halo test is enabled. To keep MPI startup costs low, the five `solver_runs_*` smoke tests launch at most three MPI jobs each. Run them with `ctest -R '^solver_runs_' --output-on-failure`. Failed runs keep their decks and logs in `src/unitTest/solver_runs/solver_runs_work/<group>/` under the build directory until that group runs again.
 
-Run `ctest -R '^solver_(config|input)$' --output-on-failure` for the two host configuration tests. Build both `solverConfigTest` and `iPIC3D` first. The second test launches the production executable with `--check` in separate MPI jobs so a failed parse can terminate every rank.
+Run `ctest -R '^solver_(config|input)$' --output-on-failure` for the two host configuration tests. Build both `solverConfigTest` and `iPIC3D` first. The second test launches five separate two-rank jobs with `--check` so a failed parse can terminate every rank.
+
+### Full solver checks
+
+From the build directory, run the complete input and end-to-end checks separately with `BUILD_UTESTS=ON` and `BENCHMARK_MODE=0`.
+
+```shell
+cmake --build . --target check_solver_full
+```
+
+This target uses the same MPI launcher, Slurm settings and I/O backends as CTest. It runs all applicable input decks (up to 49) followed by all five solver groups. Allow several minutes. It includes the smoke cases plus the following checks.
+
+| Group | Additional coverage |
+|---|---|
+| Input | Numeric ranges, switches, solver options, exosphere and probe settings, grid sizes and sorting limits |
+| Reconnection | Restart equivalence, macrocell sorting, deposits, Krylov solvers, particle conservation and rank-layout comparisons |
+| Sheath | Legacy checkpoint remapping, corrupt particle counts, missing sheath state and cold reference species |
+| Outflow | Feedback and planet diagnostics across restarts, invalid outflow settings and thin subdomains |
+| 2D cases | Remaining initial conditions, including Harris sheets and ForceFree |
+| Output | 3D initial conditions, θ below one, test particles, disabled output on restart and malformed HDF5 checkpoints |
 
 ### Building GPU tests
 
@@ -54,7 +73,7 @@ The [GPU pipeline test](../src/unitTest/halo_communication/haloCommunicationTest
 
 ### Local Open MPI startup
 
-The solver groups start up to 53 MPI jobs in total. Even one second of transport discovery per launch adds nearly a minute. On a single CUDA node with Open MPI 5 where OFI and UCT discovery is slow, try the following from the build directory.
+MPI transport discovery repeats for each launch. On a single CUDA node with Open MPI 5 where OFI and UCT discovery is slow, try the following from the build directory.
 
 ```shell
 cmake -DMPIEXEC_PREFLAGS='--mca;pml;ob1;--mca;btl;^ofi,uct' ..
@@ -82,7 +101,7 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `histogram` | 1 | 2D, rank and macrocell velocity histograms against a CPU reference |
 | `gmm` | 1 | Gaussian-mixture fit of a synthetic histogram |
 | `planet` | 1 | Planet boundary kernels |
-| `particle_kernels` | 1 | Reflecting walls, particle splitting and merging, and selection for output |
+| `particle_kernels` | 1 | Mover subcycle limits, reflecting walls, particle splitting and merging, and selection for output |
 | `field_kernels` | 1 | Boundary rows, susceptibility, launch sets and layer blends of the Maxwell solve |
 | `cleaning` | 1 | ∇·E correction and ∇·B cleaning kernels |
 | `maxwell_solver` | 8 | Reference operator, manufactured solutions, oblique wave and node B interpolation |
@@ -97,12 +116,12 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `probes_host` | 1 | The split of the cells among the ranks; cells, weights, boxes and messages of the probes on every rank of several decompositions, stationary and moving along trajectories; an orbit against what the two-body problem keeps and against Kepler's equation; their writer (CPU only) |
 | `probes` | 8 | Stationary and moving probes on the GPU with arrays of the test, their messages (none for stationary ones without averaging) and their check, their files on a restart, and their weights against those of the mover |
 | `solver_config` | 1 | Numeric conversion, flag and mask policies, independent cleaning schedules, smoothing, Maxwell settings, Krylov workspaces, loading profiles, lattice indexing, IDs, interpolation, pitch and velocity rejection, checkpoint selection with malformed manifests, unsupported layouts or missing and empty rank files, and uneven restart remapping (CPU only, `BENCHMARK_MODE=0`) |
-| `solver_input` | 2 | Invalid scalars, lists, switches and intervals, one diagnostic per failure, legacy warnings and the effective zero-pass setting (CPU only, `BENCHMARK_MODE=0`) |
-| `solver_runs_reconnection` | 1, 4 | GEM energy, cleaning, analysis, macrocell histograms with reused and on-demand sorts, serial HDF5 tensor totals, particle control, restart continuity, deposits, conservation and rank-layout comparisons |
-| `solver_runs_sheath` | 2, 4 | Open-face sheaths, rejection of corrupt particle counts and checkpoint remapping across rank layouts |
-| `solver_runs_outflow` | 1, 2, 4 | Zero-current control, invalid outflow settings, planet charge balance, injection and diagnostics across restarts |
-| `solver_runs_cases_2d` | 4 | 2D initial conditions, particle loading, invalid drift and stationary, moving and orbiting probes |
-| `solver_runs_output` | 4 | 3D initial conditions, probe comparisons with different smoothing and θ, final-cycle tensor totals in both VTK modes and parallel HDF5, uneven-grid HDF5 coverage, total current without individual currents, serial HDF5 test particles, preserving disabled output on restart, and rejecting a changed domain length, wrong source rank or oversized particle column |
+| `solver_input` | 2 | Chebyshev interval, invalid particle counts, subnormal charge-to-mass ratio, paired species, legacy warnings and zero-pass smoothing (CPU only, `BENCHMARK_MODE=0`) |
+| `solver_runs_reconnection` | 4 | GEM energy, cleaning, analysis, serial HDF5 tensor totals, particle control and restart continuity |
+| `solver_runs_sheath` | 2, 4 | Open-face sheath steps and restoration on the same and a larger rank layout |
+| `solver_runs_outflow` | 1, 4 | Zero-current face selection, injection, planet charge balance and checkpoint intervals |
+| `solver_runs_cases_2d` | 4 | GEM host loading, Dipole2D, invalid drift and stationary, moving and orbiting probes |
+| `solver_runs_output` | 4 | Probe comparisons with smoothing off and odd passes, tensor totals in both VTK modes and parallel HDF5, uneven-grid coverage and total current without individual currents |
 
 The Maxwell tests share MPI and GPU startup within each group. The `image-reference`, `oblique-wave`, `inflow-layers` and `conductor-wall` cases run with both values of `HaloOverlap`. To isolate individual cases on a workstation, run the binaries from the build directory.
 
@@ -111,4 +130,4 @@ mpiexec -n 8 src/unitTest/gpu_maxwell_solver/gpuMaxwellSolverTest --case image-r
 src/unitTest/particle_kernels/particleKernelTest --case split-merge
 ```
 
-The `solver_runs_*` groups run the production executable on reduced input decks and require `BENCHMARK_MODE=0`. Checkpoints stay within the group that creates them. The sheath remapping cases edit separate copies of one checkpoint. The probe tests compare samples with the field files from the blocking and nonblocking VTK writers. The enabled I/O backends determine which runs apply.
+The `solver_runs_*` groups run the production executable on reduced input decks and require `BENCHMARK_MODE=0`. Checkpoints stay within the group that creates them. The probe tests compare samples with the field files from the blocking and nonblocking VTK writers. The enabled I/O backends determine which runs apply.

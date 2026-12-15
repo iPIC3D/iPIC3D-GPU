@@ -30,9 +30,9 @@
  *   test particles  the test species of a deck are written.
  *
  * Usage: solverRunsTest <iPIC3D> <launch.sh> <share/inputfiles> <HDF5 0|1>
- *                       <parallel HDF5 0|1> <ADIOS2 0|1> [group]
- * Without a group, run all checks. Each group keeps its own work directory
- * on failure so another CTest can run without deleting its logs.
+ *                       <parallel HDF5 0|1> <ADIOS2 0|1> [group [--smoke]]
+ * Without a group, run all checks. CTest requests a smoke test with at most
+ * three MPI launches per group. Each group keeps its own logs on failure.
  */
 
 #include "probeReference.h"
@@ -131,7 +131,7 @@ using Keys = std::vector<std::pair<std::string, std::string>>;
 struct Build {
   std::string binary, launch;
   fs::path decks, work;
-  bool hdf5, phdf5, adios2;
+  bool hdf5, phdf5, adios2, smoke;
 };
 
 int failures = 0;
@@ -1272,6 +1272,8 @@ void testOpenFaceSheath(const Build& build) {
       return;
     check(lineWith(dir / "restart.log", warning).empty(),
           "a restart onto more ranks restores the sheath of every rank");
+    if (build.smoke)
+      return;
     if (!runSolver(build, dir, kExosphere,
                    remapped + Keys{{"OpenFaceSheath", "1 0 1 1 1 1"}}, kRanks,
                    true))
@@ -1349,6 +1351,9 @@ void testOutflowZeroCurrent(const Build& build) {
     check(matched, axial ? "only x+ losses count, x- copies stay uncounted"
                          : "y+ controller ignores both x faces");
   }
+  if (build.smoke)
+    return;
+
   // Only the inflowing copies at the left outflow carry the correction.
   // Unequal source charges drive the electron factor below one on the first
   // push.  Cycle zero writes slot A before the push, Finalize the updated
@@ -1535,6 +1540,9 @@ void testMagnetosphere(const Build& build) {
   check(partial && following && (*partial)[planet.column("NCycles")] == 1 &&
             (*following)[planet.column("NCycles")] == 1,
         "an off-cadence checkpoint closes the interval before the next row");
+  if (build.smoke)
+    return;
+
   // Continue a legacy diagnostics file at the checkpoint boundary.
   const fs::path balance = dir / "data" / "PlanetBC.txt";
   std::ofstream(balance) << "Cycle NCycles Ecut_mean\n";
@@ -1736,31 +1744,36 @@ void runWithProbe(const Build& build, const std::string& name,
 void testCases2D(const Build& build) {
   std::cout << "2D cases\n";
   const Keys tiny2D = gemKeys(2, 2, 3) + kQuiet;
-  const std::vector<std::pair<std::string, std::pair<std::string, Keys>>> runs =
-      {{"GEMnoPert", {kGem2D, tiny2D + Keys{{"Case", "GEMnoPert"}}}},
-       {"GEMhost", {kGem2D, tiny2D + Keys{{"ParticleInitialization", "host"}}}},
-       {"GEMDoubleHarris",
-        {kGem2D, tiny2D + Keys{{"Case", "GEMDoubleHarris"}}}},
-       {"GEMHarris", {kGem2D, tiny2D + Keys{{"Case", "GEMHarris"}}}},
-       {"HumpPert", {kGem2D, tiny2D + Keys{{"Case", "HumpPert"}}}},
-       {"RandomCase", {kGem2D, tiny2D + Keys{{"Case", "RandomCase"}}}},
-       {"Default", {kGem2D, tiny2D + Keys{{"Case", "NoSuchCase"}}}},
-       {"ForceFree",
-        {"magneticReconnection/testForceFree2D.inp",
-         tiny2D +
-             Keys{{"npcelx", "2 2"}, {"npcely", "2 2"}, {"npcelz", "2 2"}}}},
-       {"Dipole2D",
-        {"magnetosphere/testMagnetosphere2Dsmall.inp",
-         kQuiet + Keys{{"nxc", "32"},
-                       {"nyc", "32"},
-                       {"XLEN", "2"},
-                       {"YLEN", "2"},
-                       {"ZLEN", "1"},
-                       {"ncycles", "3"}}}}};
-  // CIC and averages in turn
+  const struct {
+    const char* name;
+    const char* deck;
+    Keys keys;
+    bool smoke = false;
+  } runs[] = {
+      {"GEMnoPert", kGem2D, tiny2D + Keys{{"Case", "GEMnoPert"}}},
+      {"GEMhost", kGem2D, tiny2D + Keys{{"ParticleInitialization", "host"}},
+       true},
+      {"GEMDoubleHarris", kGem2D, tiny2D + Keys{{"Case", "GEMDoubleHarris"}}},
+      {"GEMHarris", kGem2D, tiny2D + Keys{{"Case", "GEMHarris"}}},
+      {"HumpPert", kGem2D, tiny2D + Keys{{"Case", "HumpPert"}}},
+      {"RandomCase", kGem2D, tiny2D + Keys{{"Case", "RandomCase"}}},
+      {"Default", kGem2D, tiny2D + Keys{{"Case", "NoSuchCase"}}},
+      {"ForceFree", "magneticReconnection/testForceFree2D.inp",
+       tiny2D + Keys{{"npcelx", "2 2"}, {"npcely", "2 2"}, {"npcelz", "2 2"}}},
+      {"Dipole2D", "magnetosphere/testMagnetosphere2Dsmall.inp",
+       kQuiet + Keys{{"nxc", "32"},
+                     {"nyc", "32"},
+                     {"XLEN", "2"},
+                     {"YLEN", "2"},
+                     {"ZLEN", "1"},
+                     {"ncycles", "3"}},
+       true}};
+  // Keep the same interpolation for each case in both suites.
   bool average = false;
-  for (const auto& [name, run] : runs) {
-    runWithProbe(build, "case_" + name, run.first, run.second, average);
+  for (const auto& run : runs) {
+    if (!build.smoke || run.smoke)
+      runWithProbe(build, std::string("case_") + run.name, run.deck, run.keys,
+                   average);
     average = !average;
   }
 
@@ -1880,8 +1893,9 @@ void testProbes(const Build& build) {
                setup + Keys{{"Smooth", "1.0"}}, false, "pvtk");
   runWithProbe(build, "probes_odd_smoothing", kGem2D,
                setup + Keys{{"SmoothNiter", "5"}}, true, "nbcvtk");
-  runWithProbe(build, "probes_theta", kGem2D, setup + Keys{{"th", "0.5"}},
-               false);
+  if (!build.smoke)
+    runWithProbe(build, "probes_theta", kGem2D, setup + Keys{{"th", "0.5"}},
+                 false);
 }
 
 void testParticlesOfTestSpecies(const Build& build) {
@@ -1898,27 +1912,32 @@ void testParticlesOfTestSpecies(const Build& build) {
     check(holdsFile(dir / "data", "proc0.hdf"), "test particles written");
 }
 
+using Tests = std::initializer_list<void (*)(const Build&)>;
 const struct {
   const char* name;
-  std::initializer_list<void (*)(const Build&)> tests;
+  Tests tests;
+  Tests extended;
 } groups[] = {
     {"reconnection",
-     {testReconnection, testRestart, testAnalysisSort, testDeposit, testKrylov,
+     {testReconnection},
+     {testRestart, testAnalysisSort, testDeposit, testKrylov,
       testDecomposition}},
-    {"sheath", {testOpenFaceSheath}},
-    {"outflow", {testOutflowZeroCurrent, testMagnetosphere}},
-    {"cases_2d", {testCases2D}},
+    {"sheath", {testOpenFaceSheath}, {}},
+    {"outflow", {testOutflowZeroCurrent, testMagnetosphere}, {}},
+    {"cases_2d", {testCases2D}, {}},
     {"output",
-     {testCases3D, testProbes, testParallelHdf5, testSerialHdf5Restart,
-      testParticlesOfTestSpecies}},
+     {testProbes, testParallelHdf5},
+     {testCases3D, testSerialHdf5Restart, testParticlesOfTestSpecies}},
 };
 
 } // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 7 && argc != 8) {
-    std::cerr << "usage: solverRunsTest <iPIC3D> <launch.sh> <share/inputfiles>"
-                 " <HDF5 0|1> <parallel HDF5 0|1> <ADIOS2 0|1> [group]\n";
+  const bool smoke = argc == 9 && std::strcmp(argv[8], "--smoke") == 0;
+  if (argc != 7 && argc != 8 && !smoke) {
+    std::cerr
+        << "usage: solverRunsTest <iPIC3D> <launch.sh> <share/inputfiles>"
+           " <HDF5 0|1> <parallel HDF5 0|1> <ADIOS2 0|1> [group [--smoke]]\n";
     return 2;
   }
   try {
@@ -1928,16 +1947,20 @@ int main(int argc, char** argv) {
                    {},
                    std::string(argv[4]) == "1",
                    std::string(argv[5]) == "1",
-                   std::string(argv[6]) == "1"};
+                   std::string(argv[6]) == "1",
+                   smoke};
     setenv("OMP_NUM_THREADS", kThreads, 0);
-    for (const auto& [name, tests] : groups) {
-      if (argc == 8 && std::strcmp(argv[7], name) != 0)
+    for (const auto& [name, tests, extended] : groups) {
+      if (argc >= 8 && std::strcmp(argv[7], name) != 0)
         continue;
       build.work = fs::absolute("solver_runs_work") / name;
       fs::remove_all(build.work);
       const int before = failures;
       for (const auto test : tests)
         test(build);
+      if (!smoke)
+        for (const auto test : extended)
+          test(build);
       if (failures == before)
         fs::remove_all(build.work);
     }

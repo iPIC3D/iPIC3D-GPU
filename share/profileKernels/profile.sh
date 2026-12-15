@@ -21,16 +21,11 @@ OUT=${OUT:?set OUT, a new folder for the results}
 CELLS=${CELLS:-"64 64 64"}
 PPC=(${PPC:-64 128 256 512})
 PROFILES=(${PROFILES:-profileMover profileCellAwareMoment profileMomentKernelNew})
-SPECIES=${SPECIES:-0}                 # 0: electrons, 1: ions
-WARMUP=${WARMUP:-2}                   # launches before the timed or profiled ones
-LAUNCHES=${LAUNCHES:-10}              # timed launches of the timed run
 REPETITIONS=${REPETITIONS:-2}         # Nsight Compute runs of each point; 0: timed runs only
 # Nsight Compute replay of the counter passes: kernel (saves the device
 # memory the kernel can reach, and restores it before each pass: twice the
 # memory) or application (runs the whole profile again for each pass)
 REPLAY=${REPLAY:-kernel}
-SUBCYCLES=${SUBCYCLES:-4}             # profileMover; 0: B of the input file (1 subcycle)
-TAIL=${TAIL:-}                        # profileMomentKernelNew; empty: 1
 read -ra launcher <<< "${LAUNCHER:-}" # the launch of one task on one GPU
 # ----
 
@@ -39,6 +34,25 @@ read -ra launcher <<< "${LAUNCHER:-}" # the launch of one task on one GPU
 for exe in profileCeilings "${PROFILES[@]}"; do
   [[ -x $BUILD/$exe ]] || { echo "no $BUILD/$exe: run build.sh, or set BUILD" >&2; exit 1; }
 done
+
+launch() {
+  ${launcher[@]+"${launcher[@]}"} "$@"
+}
+
+# Any selected kernel profile knows the defaults for the whole suite.
+# Use the same values for settings.txt, the launches and Nsight's skip count.
+defaults=$(launch "$BUILD/${PROFILES[0]}" --print-defaults)
+read -r species warmup launches subcycles tail extra <<< "$defaults"
+if [[ -z $tail || -n $extra || $defaults == *$'\n'* ]]; then
+  echo "invalid --print-defaults output from ${PROFILES[0]}" >&2
+  exit 1
+fi
+SPECIES=${SPECIES:-$species}
+WARMUP=${WARMUP:-$warmup}
+LAUNCHES=${LAUNCHES:-$launches}
+SUBCYCLES=${SUBCYCLES:-$subcycles}
+TAIL=${TAIL:-$tail}
+
 mkdir -p "$OUT"
 deck="$here/profileKernels.inp"
 
@@ -47,7 +61,7 @@ deck="$here/profileKernels.inp"
 on_gpu() {
   local log=$1
   shift
-  if ! ${launcher[@]+"${launcher[@]}"} "$@" > "$log" 2>&1; then
+  if ! launch "$@" > "$log" 2>&1; then
     echo "failed: $log" >&2
     tail -n 5 "$log" >&2
     exit 1
@@ -115,7 +129,7 @@ METRICS=$(IFS=,; echo "${metrics[*]}")
   echo "repetitions: $REPETITIONS"
   echo "replay: $REPLAY"
   echo "subcycles: $SUBCYCLES"
-  echo "tail: ${TAIL:-1}"
+  echo "tail: $TAIL"
   echo "launcher: ${LAUNCHER:-none}"
   ((REPETITIONS == 0)) || ncu --version | tail -n 1
 } > "$OUT/settings.txt"
@@ -130,7 +144,7 @@ for ppc in "${PPC[@]}"; do
     kernel=$(kernel_of "$profile")
     args=("$deck" --cells $CELLS --ppc "$ppc" --species "$SPECIES" --warmup "$WARMUP")
     [[ $profile == profileMover ]] && args+=(--subcycles "$SUBCYCLES")
-    [[ $profile == profileMomentKernelNew && -n $TAIL ]] && args+=(--tail "$TAIL")
+    [[ $profile == profileMomentKernelNew ]] && args+=(--tail "$TAIL")
     name="${profile}_ppc${ppc}"
     dir="$OUT/$name"
     mkdir "$dir"

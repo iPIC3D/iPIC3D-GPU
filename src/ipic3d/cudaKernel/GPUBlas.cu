@@ -4,6 +4,7 @@
  *        See GPUBlas.cuh for API documentation.
  */
 
+#include "FastDiv.cuh"
 #include "GPUBlas.cuh"
 #include <algorithm>
 #include <climits>
@@ -53,14 +54,6 @@ __global__ void k_sum(T* __restrict__ dst, const T* __restrict__ src,
 }
 
 template <typename T>
-__global__ void k_sub(T* __restrict__ dst, const T* __restrict__ src,
-                      size_t n) {
-  size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-  if (i < n)
-    dst[i] -= src[i];
-}
-
-template <typename T>
 __global__ void k_subRes(T* __restrict__ res, const T* __restrict__ a,
                          const T* __restrict__ b, size_t n) {
   size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
@@ -81,16 +74,16 @@ struct Combination {
 };
 
 template <typename T>
-__global__ void k_subCombination(T* __restrict__ w, const T* __restrict__ V,
-                                 size_t stride, int count, size_t n,
-                                 Combination coef) {
+__global__ void k_accumulateBasis(T* __restrict__ dst,
+                                  const T* __restrict__ basis, size_t stride,
+                                  int count, size_t n, Combination coef) {
   const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
   if (i >= n)
     return;
-  T acc = w[i];
+  T acc = dst[i];
   for (int j = 0; j < count; j++)
-    acc += -coef.c[j] * V[j * stride + i];
-  w[i] = acc;
+    acc += coef.c[j] * basis[j * stride + i];
+  dst[i] = acc;
 }
 
 /** Not used (gpuAddscale2). */
@@ -159,14 +152,6 @@ void gpuSum(cudaSolverType* dst, const cudaSolverType* src, size_t n,
   cudaErrChk(cudaGetLastError());
 }
 
-void gpuSub(cudaSolverType* dst, const cudaSolverType* src, size_t n,
-            cudaStream_t stream) {
-  if (n == 0)
-    return;
-  k_sub<<<divCeil(n, BLAS_BLOCK), BLAS_BLOCK, 0, stream>>>(dst, src, n);
-  cudaErrChk(cudaGetLastError());
-}
-
 void gpuSubRes(cudaSolverType* res, const cudaSolverType* a,
                const cudaSolverType* b, size_t n, cudaStream_t stream) {
   if (n == 0)
@@ -193,21 +178,28 @@ void gpuAddscale2(cudaSolverType alfa, cudaSolverType beta, cudaSolverType* dst,
   cudaErrChk(cudaGetLastError());
 }
 
-void gpuSubCombination(cudaSolverType* w, const cudaSolverType* V,
-                       size_t stride, int count, size_t n,
-                       const cudaSolverType* coef, cudaStream_t stream) {
+void gpuAccumulateBasis(BasisOp op, cudaSolverType* dst,
+                        const cudaSolverType* basis, size_t stride, int count,
+                        size_t n, const cudaSolverType* coef,
+                        cudaStream_t stream) {
   if (n == 0 || count <= 0)
     return;
   if (count > kMaxCombination) {
-    fprintf(stderr, "gpuSubCombination takes at most %d terms, not %d\n",
+    fprintf(stderr, "gpuAccumulateBasis takes at most %d terms, not %d\n",
             kMaxCombination, count);
     abort();
   }
+  const auto coefficient = [&](int j) {
+    return op == BasisOp::Add ? coef[j] : -coef[j];
+  };
+  if (count == 1)
+    return gpuAddscale(coefficient(0), dst, basis, n, stream);
+
   Combination c;
   for (int j = 0; j < count; j++)
-    c.c[j] = coef[j];
-  k_subCombination<<<divCeil(n, BLAS_BLOCK), BLAS_BLOCK, 0, stream>>>(
-      w, V, stride, count, n, c);
+    c.c[j] = coefficient(j);
+  k_accumulateBasis<<<divCeil(n, BLAS_BLOCK), BLAS_BLOCK, 0, stream>>>(
+      dst, basis, stride, count, n, c);
   cudaErrChk(cudaGetLastError());
 }
 
@@ -570,7 +562,7 @@ __device__ __forceinline__ int signedBoxPoint(const SignedBox& b, int c, int l,
   i = b.lo[0] + (c == 0 ? l : r / dj);
   j = b.lo[1] + (c == 1 ? l : r - (r / dj) * dj);
   k = b.lo[2] + (c == 2 ? l : t - r * dk);
-  return (i * b.n[1] + j) * b.n[2] + k;
+  return stencilIdx(i, j, k, b.n[1], b.n[2]);
 }
 
 template <typename T>
@@ -671,15 +663,19 @@ void gpuSubSignedTerms(cudaSolverType* v, const SignedBox& box,
 
 // ---- Async variants (no stream sync — caller must sync before reading) ----
 
+void gpuAddNorm2(const cudaSolverType* a, size_t n, cudaSolverType* d_sum,
+                 cudaStream_t stream) {
+  if (n == 0)
+    return;
+  k_norm2Reduce<<<reduceGridSize(n), BLAS_BLOCK, 0, stream>>>(a, n, d_sum);
+  cudaErrChk(cudaGetLastError());
+}
+
 void gpuNorm2_async(const cudaSolverType* a, size_t n,
                     cudaSolverType* d_scratch, cudaSolverType* h_result,
                     cudaStream_t stream) {
   cudaErrChk(cudaMemsetAsync(d_scratch, 0, sizeof(cudaSolverType), stream));
-  if (n > 0) {
-    k_norm2Reduce<<<reduceGridSize(n), BLAS_BLOCK, 0, stream>>>(a, n,
-                                                                d_scratch);
-    cudaErrChk(cudaGetLastError());
-  }
+  gpuAddNorm2(a, n, d_scratch, stream);
   cudaErrChk(cudaMemcpyAsync(h_result, d_scratch, sizeof(cudaSolverType),
                              cudaMemcpyDeviceToHost, stream));
 }
@@ -916,6 +912,22 @@ void gpuBatchedDotNorm(const cudaSolverType* w, const cudaSolverType* V_base,
 //  Phys2Solver / Solver2Phys CUDA kernels
 // =========================================================================
 
+// One packed row per interior point. Skip one ghost layer on each side
+// and use the same launch-invariant divisors for packing and unpacking.
+struct PackedInterior {
+  int count;
+  FastDiv nj, nk;
+
+  PackedInterior(int nx, int ny, int nz)
+      : count((nx - 2) * (ny - 2) * (nz - 2)), nj(ny - 2), nk(nz - 2) {}
+
+  __device__ __forceinline__ int physical(int p) const {
+    const int row = nk.div(p);
+    const int i = nj.div(row), j = row - i * nj.d, k = p - row * nk.d;
+    return stencilIdx(i + 1, j + 1, k + 1, nj.d + 2, nk.d + 2);
+  }
+};
+
 /**
  * Pack 3 node-based fields into interleaved Krylov vector.
  * Thread per interior point: tid ∈ [0, (nx-2)*(ny-2)*(nz-2)).
@@ -924,46 +936,38 @@ template <typename T>
 __global__ void
 k_phys2solver3(T* __restrict__ d_solver, const T* __restrict__ d_physX,
                const T* __restrict__ d_physY, const T* __restrict__ d_physZ,
-               int nx, int ny, int nz) {
-  int numInterior = (nx - 2) * (ny - 2) * (nz - 2);
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= numInterior)
-    return;
-
-  int nz2 = nz - 2;
-  int ny2 = ny - 2;
-  int kk = tid % nz2;
-  int jj = (tid / nz2) % ny2;
-  int ii = tid / (nz2 * ny2);
-
-  int i = ii + 1, j = jj + 1, k = kk + 1;
-  int phys_idx = i * ny * nz + j * nz + k;
-  int sol_idx = tid * 3;
-
-  d_solver[sol_idx] = d_physX[phys_idx];
-  d_solver[sol_idx + 1] = d_physY[phys_idx];
-  d_solver[sol_idx + 2] = d_physZ[phys_idx];
+               PackedInterior rows) {
+  // Interleave on chip so adjacent threads also write adjacent values.
+  // The final partial block must reach the barrier in full.
+  __shared__ T tile[3 * BLAS_BLOCK];
+  const int base = blockIdx.x * BLAS_BLOCK;
+  const int t = threadIdx.x;
+  if (base + t < rows.count) {
+    const int f = rows.physical(base + t);
+    tile[3 * t] = d_physX[f];
+    tile[3 * t + 1] = d_physY[f];
+    tile[3 * t + 2] = d_physZ[f];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int c = 0; c < 3; ++c) {
+    const int q = c * BLAS_BLOCK + t;
+    if (q < 3 * (rows.count - base))
+      d_solver[3 * base + q] = tile[q];
+  }
 }
 
 /** Pack single scalar field into Krylov vector (unit tests and the unused
  *  7-point images). */
 template <typename T>
 __global__ void k_phys2solver1(T* __restrict__ d_solver,
-                               const T* __restrict__ d_phys, int nx, int ny,
-                               int nz) {
-  int numInterior = (nx - 2) * (ny - 2) * (nz - 2);
+                               const T* __restrict__ d_phys,
+                               PackedInterior rows) {
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= numInterior)
+  if (tid >= rows.count)
     return;
 
-  int nz2 = nz - 2;
-  int ny2 = ny - 2;
-  int kk = tid % nz2;
-  int jj = (tid / nz2) % ny2;
-  int ii = tid / (nz2 * ny2);
-
-  int i = ii + 1, j = jj + 1, k = kk + 1;
-  int phys_idx = i * ny * nz + j * nz + k;
+  const int phys_idx = rows.physical(tid);
 
   d_solver[tid] = d_phys[phys_idx];
 }
@@ -972,21 +976,13 @@ __global__ void k_phys2solver1(T* __restrict__ d_solver,
 template <typename T>
 __global__ void k_solver2phys3(T* __restrict__ d_physX, T* __restrict__ d_physY,
                                T* __restrict__ d_physZ,
-                               const T* __restrict__ d_solver, int nx, int ny,
-                               int nz) {
-  int numInterior = (nx - 2) * (ny - 2) * (nz - 2);
+                               const T* __restrict__ d_solver,
+                               PackedInterior rows) {
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= numInterior)
+  if (tid >= rows.count)
     return;
 
-  int nz2 = nz - 2;
-  int ny2 = ny - 2;
-  int kk = tid % nz2;
-  int jj = (tid / nz2) % ny2;
-  int ii = tid / (nz2 * ny2);
-
-  int i = ii + 1, j = jj + 1, k = kk + 1;
-  int phys_idx = i * ny * nz + j * nz + k;
+  const int phys_idx = rows.physical(tid);
   int sol_idx = tid * 3;
 
   d_physX[phys_idx] = d_solver[sol_idx];
@@ -998,21 +994,13 @@ __global__ void k_solver2phys3(T* __restrict__ d_physX, T* __restrict__ d_physY,
  *  unused 7-point images). */
 template <typename T>
 __global__ void k_solver2phys1(T* __restrict__ d_phys,
-                               const T* __restrict__ d_solver, int nx, int ny,
-                               int nz) {
-  int numInterior = (nx - 2) * (ny - 2) * (nz - 2);
+                               const T* __restrict__ d_solver,
+                               PackedInterior rows) {
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= numInterior)
+  if (tid >= rows.count)
     return;
 
-  int nz2 = nz - 2;
-  int ny2 = ny - 2;
-  int kk = tid % nz2;
-  int jj = (tid / nz2) % ny2;
-  int ii = tid / (nz2 * ny2);
-
-  int i = ii + 1, j = jj + 1, k = kk + 1;
-  int phys_idx = i * ny * nz + j * nz + k;
+  const int phys_idx = rows.physical(tid);
 
   d_phys[phys_idx] = d_solver[tid];
 }
@@ -1025,44 +1013,44 @@ void gpuPhys2Solver3(cudaSolverType* d_solver, const cudaSolverType* d_physX,
                      const cudaSolverType* d_physY,
                      const cudaSolverType* d_physZ, int nx, int ny, int nz,
                      cudaStream_t stream) {
-  int numInterior = (nx - 2) * (ny - 2) * (nz - 2);
-  if (numInterior <= 0)
+  const PackedInterior rows(nx, ny, nz);
+  if (rows.count <= 0)
     return;
-  int grid = (int)divCeil((size_t)numInterior, BLAS_BLOCK);
+  int grid = (int)divCeil((size_t)rows.count, BLAS_BLOCK);
   k_phys2solver3<<<grid, BLAS_BLOCK, 0, stream>>>(d_solver, d_physX, d_physY,
-                                                  d_physZ, nx, ny, nz);
+                                                  d_physZ, rows);
   cudaErrChk(cudaGetLastError());
 }
 
 void gpuPhys2Solver1(cudaSolverType* d_solver, const cudaSolverType* d_phys,
                      int nx, int ny, int nz, cudaStream_t stream) {
-  int numInterior = (nx - 2) * (ny - 2) * (nz - 2);
-  if (numInterior <= 0)
+  const PackedInterior rows(nx, ny, nz);
+  if (rows.count <= 0)
     return;
-  int grid = (int)divCeil((size_t)numInterior, BLAS_BLOCK);
-  k_phys2solver1<<<grid, BLAS_BLOCK, 0, stream>>>(d_solver, d_phys, nx, ny, nz);
+  int grid = (int)divCeil((size_t)rows.count, BLAS_BLOCK);
+  k_phys2solver1<<<grid, BLAS_BLOCK, 0, stream>>>(d_solver, d_phys, rows);
   cudaErrChk(cudaGetLastError());
 }
 
 void gpuSolver2Phys3(cudaSolverType* d_physX, cudaSolverType* d_physY,
                      cudaSolverType* d_physZ, const cudaSolverType* d_solver,
                      int nx, int ny, int nz, cudaStream_t stream) {
-  int numInterior = (nx - 2) * (ny - 2) * (nz - 2);
-  if (numInterior <= 0)
+  const PackedInterior rows(nx, ny, nz);
+  if (rows.count <= 0)
     return;
-  int grid = (int)divCeil((size_t)numInterior, BLAS_BLOCK);
+  int grid = (int)divCeil((size_t)rows.count, BLAS_BLOCK);
   k_solver2phys3<<<grid, BLAS_BLOCK, 0, stream>>>(d_physX, d_physY, d_physZ,
-                                                  d_solver, nx, ny, nz);
+                                                  d_solver, rows);
   cudaErrChk(cudaGetLastError());
 }
 
 void gpuSolver2Phys1(cudaSolverType* d_phys, const cudaSolverType* d_solver,
                      int nx, int ny, int nz, cudaStream_t stream) {
-  int numInterior = (nx - 2) * (ny - 2) * (nz - 2);
-  if (numInterior <= 0)
+  const PackedInterior rows(nx, ny, nz);
+  if (rows.count <= 0)
     return;
-  int grid = (int)divCeil((size_t)numInterior, BLAS_BLOCK);
-  k_solver2phys1<<<grid, BLAS_BLOCK, 0, stream>>>(d_phys, d_solver, nx, ny, nz);
+  int grid = (int)divCeil((size_t)rows.count, BLAS_BLOCK);
+  k_solver2phys1<<<grid, BLAS_BLOCK, 0, stream>>>(d_phys, d_solver, rows);
   cudaErrChk(cudaGetLastError());
 }
 

@@ -7,7 +7,7 @@
  *
  * Element-wise vector operations (fill, scale, sum, sub, addscale, add a
  * constant, neg), reduction operations (dot product, norm, sum, the batched
- * dots of an Arnoldi step) and the fused Arnoldi update (gpuSubCombination)
+ * dots of an Arnoldi step) and ordered basis updates (gpuAccumulateBasis)
  * on flat device arrays, and the signed box sums and updates of the
  * cleaning null spaces.
  * Also provides the Krylov <-> physical packing kernels (gpuPhys2Solver*,
@@ -42,10 +42,6 @@ void gpuScaleCopy(cudaSolverType* dst, const cudaSolverType* src,
 void gpuSum(cudaSolverType* dst, const cudaSolverType* src, size_t n,
             cudaStream_t stream = 0);
 
-/** dst[i] -= src[i] */
-void gpuSub(cudaSolverType* dst, const cudaSolverType* src, size_t n,
-            cudaStream_t stream = 0);
-
 /** res[i] = a[i] - b[i] */
 void gpuSubRes(cudaSolverType* res, const cudaSolverType* a,
                const cudaSolverType* b, size_t n, cudaStream_t stream = 0);
@@ -58,15 +54,15 @@ void gpuAddscale(cudaSolverType alfa, cudaSolverType* dst,
 void gpuAddscale2(cudaSolverType alfa, cudaSolverType beta, cudaSolverType* dst,
                   const cudaSolverType* src, size_t n, cudaStream_t stream = 0);
 
-/** Most terms of gpuSubCombination (the coefficients travel by value). */
+/** Arnoldi projection subtracts a combination of V. The solution update
+ *  adds a combination of V or Z. Apply host coefficients in basis order,
+ *  with the same rounding as successive gpuAddscale calls. */
+enum class BasisOp { Add, Subtract };
 inline constexpr int kMaxCombination = iPic3D::kMaxRestartLength;
-
-/** w[i] -= sum_{j < count} coef[j] V[j stride + i], coef a host array of
- *  count <= kMaxCombination values: the Arnoldi orthogonalisation in one pass
- *  (each element in the order of count gpuAddscale calls). */
-void gpuSubCombination(cudaSolverType* w, const cudaSolverType* V,
-                       size_t stride, int count, size_t n,
-                       const cudaSolverType* coef, cudaStream_t stream = 0);
+void gpuAccumulateBasis(BasisOp op, cudaSolverType* dst,
+                        const cudaSolverType* basis, size_t stride, int count,
+                        size_t n, const cudaSolverType* coef,
+                        cudaStream_t stream = 0);
 
 /** d[i] += c  (not used) */
 void gpuAddConst(cudaSolverType* d, cudaSolverType c, size_t n,
@@ -170,6 +166,11 @@ cudaSolverType gpuNorm2(const cudaSolverType* a, size_t n,
 cudaSolverType gpuReduceSum(const cudaSolverType* a, size_t n,
                             cudaSolverType* d_scratch, cudaSolverType* h_result,
                             cudaStream_t stream = 0);
+
+/** Add the local squared norm to a device scalar. A batch can clear
+ *  all its scalars together and copy the results back in one transfer. */
+void gpuAddNorm2(const cudaSolverType* a, size_t n, cudaSolverType* d_sum,
+                 cudaStream_t stream);
 
 /**
  * Async variants: launch reduction kernel + D→H copy into PINNED host

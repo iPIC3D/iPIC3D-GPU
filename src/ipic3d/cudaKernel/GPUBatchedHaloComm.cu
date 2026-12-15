@@ -24,13 +24,6 @@
 #include <cstring>
 #include <utility>
 
-// =========================================================================
-//  Helper: linear index into a flat (nx, ny, nz) row-major array
-// =========================================================================
-__device__ __forceinline__ int bidx3(int i, int j, int k, int ny, int nz) {
-  return (i * ny + j) * nz + k;
-}
-
 static constexpr int HALO_BLOCK = 256; // copy and accumulation kernels
 
 static inline int haloBlocks(int threads) {
@@ -159,28 +152,29 @@ __global__ void k_batchAddCorner(cudaSolverType* const* __restrict__ fields,
     return;
 
   if (hasXR && hasYR && hasZR)
-    fields[f][bidx3(nx - 2, ny - 2, nz - 2, ny, nz)] +=
-        fields[f][bidx3(nx - 1, ny - 1, nz - 1, ny, nz)];
+    fields[f][stencilIdx(nx - 2, ny - 2, nz - 2, ny, nz)] +=
+        fields[f][stencilIdx(nx - 1, ny - 1, nz - 1, ny, nz)];
   if (hasXL && hasYR && hasZR)
-    fields[f][bidx3(1, ny - 2, nz - 2, ny, nz)] +=
-        fields[f][bidx3(0, ny - 1, nz - 1, ny, nz)];
+    fields[f][stencilIdx(1, ny - 2, nz - 2, ny, nz)] +=
+        fields[f][stencilIdx(0, ny - 1, nz - 1, ny, nz)];
   if (hasXR && hasYL && hasZR)
-    fields[f][bidx3(nx - 2, 1, nz - 2, ny, nz)] +=
-        fields[f][bidx3(nx - 1, 0, nz - 1, ny, nz)];
+    fields[f][stencilIdx(nx - 2, 1, nz - 2, ny, nz)] +=
+        fields[f][stencilIdx(nx - 1, 0, nz - 1, ny, nz)];
   if (hasXL && hasYL && hasZR)
-    fields[f][bidx3(1, 1, nz - 2, ny, nz)] +=
-        fields[f][bidx3(0, 0, nz - 1, ny, nz)];
+    fields[f][stencilIdx(1, 1, nz - 2, ny, nz)] +=
+        fields[f][stencilIdx(0, 0, nz - 1, ny, nz)];
   if (hasXR && hasYR && hasZL)
-    fields[f][bidx3(nx - 2, ny - 2, 1, ny, nz)] +=
-        fields[f][bidx3(nx - 1, ny - 1, 0, ny, nz)];
+    fields[f][stencilIdx(nx - 2, ny - 2, 1, ny, nz)] +=
+        fields[f][stencilIdx(nx - 1, ny - 1, 0, ny, nz)];
   if (hasXL && hasYR && hasZL)
-    fields[f][bidx3(1, ny - 2, 1, ny, nz)] +=
-        fields[f][bidx3(0, ny - 1, 0, ny, nz)];
+    fields[f][stencilIdx(1, ny - 2, 1, ny, nz)] +=
+        fields[f][stencilIdx(0, ny - 1, 0, ny, nz)];
   if (hasXR && hasYL && hasZL)
-    fields[f][bidx3(nx - 2, 1, 1, ny, nz)] +=
-        fields[f][bidx3(nx - 1, 0, 0, ny, nz)];
+    fields[f][stencilIdx(nx - 2, 1, 1, ny, nz)] +=
+        fields[f][stencilIdx(nx - 1, 0, 0, ny, nz)];
   if (hasXL && hasYL && hasZL)
-    fields[f][bidx3(1, 1, 1, ny, nz)] += fields[f][bidx3(0, 0, 0, ny, nz)];
+    fields[f][stencilIdx(1, 1, 1, ny, nz)] +=
+        fields[f][stencilIdx(0, 0, 0, ny, nz)];
 }
 
 /** Add the ghosts of the faces, edges and corners with a neighbour (present:

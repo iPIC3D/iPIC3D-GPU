@@ -79,14 +79,29 @@ void gpuMUdotSpecies(cudaSolverType* MUdotX, cudaSolverType* MUdotY,
 //  MUdot of all species in one kernel
 // =========================================================================
 
-/** Per-species constants of one MUdot launch, passed by value (constant
- *  bank). */
-template <typename T> struct MUdotSpeciesSet {
-  int count;                 // species in this set
-  T scale[kMUdotMaxSpecies]; // (4π/2) delt dt/c (q/m)_s
-  T beta[kMUdotMaxSpecies];  // (q/m)_s dt / (2c)
-  T beta2[kMUdotMaxSpecies]; // beta_s^2
+struct Susceptibility {
+  double beta, scale;
 };
+
+static __host__ __device__ inline Susceptibility
+susceptibility(double q, double dt, double c, double FourPI, double delt) {
+  return {0.5 * q * dt / c, FourPI / 2.0 * delt * dt / c * q};
+}
+
+MUdotSets makeMUdotSets(const double* qom, int ns, double dt, double c,
+                        double FourPI, double delt) {
+  // Even an empty plasma needs one launch to write zeros.
+  MUdotSets sets(mudotBatchCount(ns));
+  for (int is = 0; is < ns; ++is) {
+    auto& set = sets[is / kMUdotMaxSpecies];
+    const int s = set.count++;
+    const auto coeff = susceptibility(qom[is], dt, c, FourPI, delt);
+    set.scale[s] = coeff.scale;
+    set.beta[s] = coeff.beta;
+    set.beta2[s] = coeff.beta * coeff.beta;
+  }
+  return sets;
+}
 
 /** μ·v = A v + C1 v×b + C2 (v·b) b over the species of set (gpuMUdot).
  *  NS > 0 is the species count at compile time (loop fully unrolled); NS = 0
@@ -168,29 +183,18 @@ void gpuMUdot(cudaSolverType* MUdotX, cudaSolverType* MUdotY,
               const cudaSolverType* Bxn, const cudaSolverType* Byn,
               const cudaSolverType* Bzn, const cudaSolverType* Bx_ext,
               const cudaSolverType* By_ext, const cudaSolverType* Bz_ext,
-              const cudaSolverType* rhons, const double* qom, int ns, double dt,
-              double c, double FourPI, double delt, int nxn, int nyn, int nzn,
-              const Points& points, cudaStream_t stream) {
+              const cudaSolverType* rhons, const MUdotSets& sets, int nxn,
+              int nyn, int nzn, const Points& points, cudaStream_t stream) {
   if (points.empty())
     return;
   const PointLaunch L = pointLaunch(points);
   const size_t stride = (size_t)nxn * nyn * nzn;
   MUdotArgs a{MUdotX, MUdotY, MUdotZ, vX,     vY,    vZ,     Bxn, Byn,
               Bzn,    Bx_ext, By_ext, Bz_ext, rhons, stride, nyn, nzn};
-  // Species sets of up to kMUdotMaxSpecies: the first writes, the others add.
-  // With ns = 0 one launch with an empty set writes zero.
-  for (int first = 0; first == 0 || first < ns; first += kMUdotMaxSpecies) {
-    MUdotSpeciesSet<cudaSolverType> set{};
-    set.count = ns - first < kMUdotMaxSpecies ? ns - first : kMUdotMaxSpecies;
-    for (int s = 0; s < set.count; s++) {
-      const double q = qom[first + s];
-      const double beta = 0.5 * q * dt / c;
-      set.scale[s] = FourPI / 2.0 * delt * dt / c * q;
-      set.beta[s] = beta;
-      set.beta2[s] = beta * beta;
-    }
-    a.rhons = rhons + first * stride;
-    if (first > 0)
+  for (size_t batch = 0; batch < sets.size(); ++batch) {
+    const auto& set = sets[batch];
+    a.rhons = rhons + batch * kMUdotMaxSpecies * stride;
+    if (batch > 0)
       launchMUdot<0, true>(L, a, points, set, stream);
     else if (set.count == 1)
       launchMUdot<1, false>(L, a, points, set, stream);
@@ -213,8 +217,8 @@ void gpuMUdot(cudaSolverType* MUdotX, cudaSolverType* MUdotY,
       const cudaSolverType*, const cudaSolverType*, const cudaSolverType*,     \
       const cudaSolverType*, const cudaSolverType*, const cudaSolverType*,     \
       const cudaSolverType*, const cudaSolverType*, const cudaSolverType*,     \
-      const cudaSolverType*, const double*, int, double, double, double,       \
-      double, int, int, int, const Points&, cudaStream_t);
+      const cudaSolverType*, const MUdotSets&, int, int, int, const Points&,   \
+      cudaStream_t);
 MUDOT_INSTANTIATE(PointBox)
 MUDOT_INSTANTIATE(PointList)
 #undef MUDOT_INSTANTIATE
@@ -312,9 +316,9 @@ __global__ void k_lapC2CToKrylov(T* __restrict__ lapK, const T* __restrict__ fC,
     return;
   const int sX = nyc * nzc; // stride in X direction
   const int sY = nzc;       // stride in Y direction
-  const int idx = ((i + 1) * nyc + (j + 1)) * nzc + (k + 1);
+  const int idx = stencilIdx(i + 1, j + 1, k + 1, nyc, nzc);
   const T f = fC[idx];
-  lapK[(i * nj + j) * nk + k] =
+  lapK[stencilIdx(i, j, k, nj, nk)] =
       (fC[idx - sX] - 2.0 * f + fC[idx + sX]) * invdx2 +
       (fC[idx - sY] - 2.0 * f + fC[idx + sY]) * invdy2 +
       (fC[idx - 1] - 2.0 * f + fC[idx + 1]) * invdz2;
@@ -343,7 +347,7 @@ __global__ void k_lapC2C(T* lapC, const T* fC, int nxc, int nyc, int nzc,
   int rem = tid % (nj * nk);
   int j = rem / nk + 1;
   int k = rem % nk + 1;
-  int idx = (i * nyc + j) * nzc + k;
+  int idx = stencilIdx(i, j, k, nyc, nzc);
   int sX = nyc * nzc; // stride in X direction
   int sY = nzc;       // stride in Y direction
   lapC[idx] = (fC[idx - sX] - 2.0 * fC[idx] + fC[idx + sX]) * invdx2 +
@@ -380,7 +384,7 @@ __global__ void k_lapC2CLocal(T* lapC, const T* fC, int nxc, int nyc, int nzc,
   int rem = tid % (nj * nk);
   int j = rem / nk + 1;
   int k = rem % nk + 1;
-  int idx = (i * nyc + j) * nzc + k;
+  int idx = stencilIdx(i, j, k, nyc, nzc);
   int sX = nyc * nzc; // stride in X direction
   int sY = nzc;       // stride in Y direction
   T f = fC[idx];
@@ -411,13 +415,60 @@ void gpuLapC2CLocalKernel(cudaSolverType* lapC, const cudaSolverType* fC,
 }
 
 // =========================================================================
-//  Block-Jacobi preconditioner kernel (not used: FGMRESBlockJacobi uses
-//  gpuPrecomputeBlockJacobiInv + gpuApplyBlockJacobiInvKrylov)
-//  Solves D_i * z_i = r_i at each interior node, where
-//    D_i = (1 + δ²/2 * cΣ) I  +  (I + δ²/2 * C) * μ_i
-//  μ_i is the full MUdot susceptibility tensor summed over species.
-//  3×3 inversion via Cramer's rule.
+//  Block Jacobi. D = diagScalar I + diag(wx,wy,wz) μ at each interior node.
+//  Keep the adjugate separate so the direct solve still scales after the dot
+//  product, while precomputation scales each entry before storing it.
 // =========================================================================
+
+template <typename T> struct JacobiAdjugate {
+  T invDet, entries[kJacobiEntries];
+};
+
+template <typename T>
+__device__ __forceinline__ JacobiAdjugate<T>
+jacobiAdjugate(int idx, size_t nodeSlice, const T* Bxn, const T* Byn,
+               const T* Bzn, const T* Bx_ext, const T* By_ext, const T* Bz_ext,
+               const T* rhons, const T* d_qom, int ns, T dt, T c_val, T delt,
+               T FourPI, T diagScalar, T wx, T wy, T wz) {
+  // Sum the species susceptibility tensors, then scale each row of D.
+  T mu00 = 0.0, mu01 = 0.0, mu02 = 0.0;
+  T mu10 = 0.0, mu11 = 0.0, mu12 = 0.0;
+  T mu20 = 0.0, mu21 = 0.0, mu22 = 0.0;
+
+  T bx = Bxn[idx] + Bx_ext[idx];
+  T by = Byn[idx] + By_ext[idx];
+  T bz = Bzn[idx] + Bz_ext[idx];
+
+  for (int is = 0; is < ns; is++) {
+    const auto coeff = susceptibility(d_qom[is], dt, c_val, FourPI, delt);
+    const T beta = coeff.beta;
+    T omcx = beta * bx, omcy = beta * by, omcz = beta * bz;
+    T omc2 = omcx * omcx + omcy * omcy + omcz * omcz;
+    T denom = coeff.scale * rhons[is * nodeSlice + idx] / (1.0 + omc2);
+
+    mu00 += denom * (1.0 + omcx * omcx);
+    mu01 += denom * (omcz + omcx * omcy);
+    mu02 += denom * (-omcy + omcx * omcz);
+    mu10 += denom * (-omcz + omcy * omcx);
+    mu11 += denom * (1.0 + omcy * omcy);
+    mu12 += denom * (omcx + omcy * omcz);
+    mu20 += denom * (omcy + omcz * omcx);
+    mu21 += denom * (-omcx + omcz * omcy);
+    mu22 += denom * (1.0 + omcz * omcz);
+  }
+
+  T D00 = diagScalar + wx * mu00, D01 = wx * mu01, D02 = wx * mu02;
+  T D10 = wy * mu10, D11 = diagScalar + wy * mu11, D12 = wy * mu12;
+  T D20 = wz * mu20, D21 = wz * mu21, D22 = diagScalar + wz * mu22;
+
+  T det = D00 * (D11 * D22 - D12 * D21) - D01 * (D10 * D22 - D12 * D20) +
+          D02 * (D10 * D21 - D11 * D20);
+  return {1.0 / det,
+          {D11 * D22 - D12 * D21, D02 * D21 - D01 * D22, D01 * D12 - D02 * D11,
+           D12 * D20 - D10 * D22, D00 * D22 - D02 * D20, D02 * D10 - D00 * D12,
+           D10 * D21 - D11 * D20, D01 * D20 - D00 * D21,
+           D00 * D11 - D01 * D10}};
+}
 
 template <typename T>
 __global__ void
@@ -444,75 +495,14 @@ k_BlockJacobiPrecond(T* __restrict__ zX, T* __restrict__ zY, T* __restrict__ zZ,
   int idx = stencilIdx(i, j, k, nyn, nzn);
   size_t nodeSlice = (size_t)nxn * nyn * nzn;
 
-  // ---- Build μ tensor at this node (sum over species) ----
-  T mu00 = 0.0, mu01 = 0.0, mu02 = 0.0;
-  T mu10 = 0.0, mu11 = 0.0, mu12 = 0.0;
-  T mu20 = 0.0, mu21 = 0.0, mu22 = 0.0;
-
-  T bx = Bxn[idx] + Bx_ext[idx];
-  T by = Byn[idx] + By_ext[idx];
-  T bz = Bzn[idx] + Bz_ext[idx];
-
-  for (int is = 0; is < ns; is++) {
-    T beta = 0.5 * d_qom[is] * dt / c_val;
-    T omcx = beta * bx;
-    T omcy = beta * by;
-    T omcz = beta * bz;
-    T omc2 = omcx * omcx + omcy * omcy + omcz * omcz;
-    T prefactor = FourPI / 2.0 * delt * dt / c_val * d_qom[is];
-    T denom = prefactor * rhons[is * nodeSlice + idx] / (1.0 + omc2);
-
-    // μ_s = denom * (I + ω×  + ωωᵀ)
-    // Row 0: E_x + (E_y*ωz - E_z*ωy) + (E·ω)*ωx
-    //   → coeffs: E_x*(1 + ωx²), E_y*(ωz + ωx*ωy), E_z*(-ωy + ωx*ωz)
-    mu00 += denom * (1.0 + omcx * omcx);
-    mu01 += denom * (omcz + omcx * omcy);
-    mu02 += denom * (-omcy + omcx * omcz);
-    // Row 1: E_y + (E_z*ωx - E_x*ωz) + (E·ω)*ωy
-    //   → coeffs: E_x*(-ωz + ωy*ωx), E_y*(1 + ωy²), E_z*(ωx + ωy*ωz)
-    mu10 += denom * (-omcz + omcy * omcx);
-    mu11 += denom * (1.0 + omcy * omcy);
-    mu12 += denom * (omcx + omcy * omcz);
-    // Row 2: E_z + (E_x*ωy - E_y*ωx) + (E·ω)*ωz
-    //   → coeffs: E_x*(ωy + ωz*ωx), E_y*(-ωx + ωz*ωy), E_z*(1 + ωz²)
-    mu20 += denom * (omcy + omcz * omcx);
-    mu21 += denom * (-omcx + omcz * omcy);
-    mu22 += denom * (1.0 + omcz * omcz);
-  }
-
-  // ---- Build D_i = diagScalar*I + diag(wx,wy,wz) * μ ----
-  // D[p][s] = diagScalar * δ_{ps} + w_p * μ_{ps}
-  T D00 = diagScalar + wx * mu00;
-  T D01 = wx * mu01;
-  T D02 = wx * mu02;
-  T D10 = wy * mu10;
-  T D11 = diagScalar + wy * mu11;
-  T D12 = wy * mu12;
-  T D20 = wz * mu20;
-  T D21 = wz * mu21;
-  T D22 = diagScalar + wz * mu22;
-
-  // ---- Solve D * z = r via Cramer's rule ----
-  T rx = rX[idx], ry = rY[idx], rz = rZ[idx];
-
-  // det(D)
-  T det = D00 * (D11 * D22 - D12 * D21) - D01 * (D10 * D22 - D12 * D20) +
-          D02 * (D10 * D21 - D11 * D20);
-
-  T invDet = 1.0 / det;
-
-  // Adjugate (cofactor transpose) applied to r
-  zX[idx] =
-      invDet * ((D11 * D22 - D12 * D21) * rx + (D02 * D21 - D01 * D22) * ry +
-                (D01 * D12 - D02 * D11) * rz);
-
-  zY[idx] =
-      invDet * ((D12 * D20 - D10 * D22) * rx + (D00 * D22 - D02 * D20) * ry +
-                (D02 * D10 - D00 * D12) * rz);
-
-  zZ[idx] =
-      invDet * ((D10 * D21 - D11 * D20) * rx + (D01 * D20 - D00 * D21) * ry +
-                (D00 * D11 - D01 * D10) * rz);
+  const auto a = jacobiAdjugate(idx, nodeSlice, Bxn, Byn, Bzn, Bx_ext, By_ext,
+                                Bz_ext, rhons, d_qom, ns, dt, c_val, delt,
+                                FourPI, diagScalar, wx, wy, wz);
+  const T rx = rX[idx], ry = rY[idx], rz = rZ[idx];
+  const T* m = a.entries;
+  zX[idx] = a.invDet * (m[0] * rx + m[1] * ry + m[2] * rz);
+  zY[idx] = a.invDet * (m[3] * rx + m[4] * ry + m[5] * rz);
+  zZ[idx] = a.invDet * (m[6] * rx + m[7] * ry + m[8] * rz);
 }
 
 void gpuBlockJacobiPrecondKernel(
@@ -556,49 +546,12 @@ __global__ void k_PrecomputeBlockJacobiInv(
   int idx = stencilIdx(i, j, k, nyn, nzn);
   size_t nodeSlice = (size_t)nxn * nyn * nzn;
 
-  T mu00 = 0.0, mu01 = 0.0, mu02 = 0.0;
-  T mu10 = 0.0, mu11 = 0.0, mu12 = 0.0;
-  T mu20 = 0.0, mu21 = 0.0, mu22 = 0.0;
-
-  T bx = Bxn[idx] + Bx_ext[idx];
-  T by = Byn[idx] + By_ext[idx];
-  T bz = Bzn[idx] + Bz_ext[idx];
-
-  for (int is = 0; is < ns; is++) {
-    T beta = 0.5 * d_qom[is] * dt / c_val;
-    T omcx = beta * bx, omcy = beta * by, omcz = beta * bz;
-    T omc2 = omcx * omcx + omcy * omcy + omcz * omcz;
-    T prefactor = FourPI / 2.0 * delt * dt / c_val * d_qom[is];
-    T denom = prefactor * rhons[is * nodeSlice + idx] / (1.0 + omc2);
-
-    mu00 += denom * (1.0 + omcx * omcx);
-    mu01 += denom * (omcz + omcx * omcy);
-    mu02 += denom * (-omcy + omcx * omcz);
-    mu10 += denom * (-omcz + omcy * omcx);
-    mu11 += denom * (1.0 + omcy * omcy);
-    mu12 += denom * (omcx + omcy * omcz);
-    mu20 += denom * (omcy + omcz * omcx);
-    mu21 += denom * (-omcx + omcz * omcy);
-    mu22 += denom * (1.0 + omcz * omcz);
-  }
-
-  T D00 = diagScalar + wx * mu00, D01 = wx * mu01, D02 = wx * mu02;
-  T D10 = wy * mu10, D11 = diagScalar + wy * mu11, D12 = wy * mu12;
-  T D20 = wz * mu20, D21 = wz * mu21, D22 = diagScalar + wz * mu22;
-
-  T det = D00 * (D11 * D22 - D12 * D21) - D01 * (D10 * D22 - D12 * D20) +
-          D02 * (D10 * D21 - D11 * D20);
-  T invDet = 1.0 / det;
-
-  Dinv[0 * nodeSlice + idx] = invDet * (D11 * D22 - D12 * D21); // (0,0)
-  Dinv[1 * nodeSlice + idx] = invDet * (D02 * D21 - D01 * D22); // (0,1)
-  Dinv[2 * nodeSlice + idx] = invDet * (D01 * D12 - D02 * D11); // (0,2)
-  Dinv[3 * nodeSlice + idx] = invDet * (D12 * D20 - D10 * D22); // (1,0)
-  Dinv[4 * nodeSlice + idx] = invDet * (D00 * D22 - D02 * D20); // (1,1)
-  Dinv[5 * nodeSlice + idx] = invDet * (D02 * D10 - D00 * D12); // (1,2)
-  Dinv[6 * nodeSlice + idx] = invDet * (D10 * D21 - D11 * D20); // (2,0)
-  Dinv[7 * nodeSlice + idx] = invDet * (D01 * D20 - D00 * D21); // (2,1)
-  Dinv[8 * nodeSlice + idx] = invDet * (D00 * D11 - D01 * D10); // (2,2)
+  const auto a = jacobiAdjugate(idx, nodeSlice, Bxn, Byn, Bzn, Bx_ext, By_ext,
+                                Bz_ext, rhons, d_qom, ns, dt, c_val, delt,
+                                FourPI, diagScalar, wx, wy, wz);
+#pragma unroll
+  for (size_t e = 0; e < kJacobiEntries; ++e)
+    Dinv[e * nodeSlice + idx] = a.invDet * a.entries[e];
 }
 
 void gpuPrecomputeBlockJacobiInv(
@@ -637,10 +590,7 @@ __global__ void k_ApplyBlockJacobiInvKrylov(T* __restrict__ zKrylov,
   int nodeIdx = stencilIdx(i, j, k, nyn, nzn);
   size_t nodeSlice = (size_t)nxn * nyn * nzn;
 
-  // Interior linearisation (matches gpuSolver2Phys3/gpuPhys2Solver3)
-  int nz2 = nzn - 2, ny2 = nyn - 2;
-  int tid = ((i - 1) * ny2 + (j - 1)) * nz2 + (k - 1);
-  int sol_idx = tid * 3;
+  const int sol_idx = 3 * krylovNode(i, j, k, nyn, nzn);
 
   // Read r from interleaved Krylov vector
   T rx = rKrylov[sol_idx];

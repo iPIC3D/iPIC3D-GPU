@@ -37,7 +37,6 @@
 
 #include <cstdint>
 #include <type_traits>
-#include <vector>
 
 /** The 27-point operator of a cleaning solve on its packed rows. */
 struct Lap27Op {
@@ -182,7 +181,7 @@ void gpuSubGradC2N(cudaSolverType* ex, cudaSolverType* ey, cudaSolverType* ez,
  * one total, axis -1): local slots local..local+lines of a buffer of
  * localSize; they add up over the ranks in a global buffer of globalSize,
  * plane l at global + first + l.
- * gpuCleaningNullSubtract turns the global sums into the terms subtracted
+ * gpuCleaningNullSubtract_async turns the global sums into the terms subtracted
  * from the rows in box (the rows that are not face rows).
  */
 struct CleaningNullSpace {
@@ -211,20 +210,22 @@ CleaningNullSpace cleaningNullSpace(const Lap27Op& op, bool nodes,
 
 /** One pass of the null-space removal on one rank, before the sum over the
  *  ranks: the signed sums of b into the localSize device slots d_sums, copied
- *  to as many page-locked host slots h_sums, then placed in global
- *  (globalSize, zero elsewhere).  Synchronises stream. */
+ *  to as many page-locked host slots h_sums, then placed in global.
+ *  The caller provides ns.globalSize host slots. Unowned slots are zeroed.
+ *  Synchronises stream. */
 void gpuCleaningNullSums(const cudaSolverType* d_b, const CleaningNullSpace& ns,
                          cudaSolverType* d_sums, cudaSolverType* h_sums,
-                         std::vector<cudaSolverType>& global,
-                         cudaStream_t stream);
+                         cudaSolverType* global, cudaStream_t stream);
 
 /** After the sum over the ranks: b loses the terms of the global sums
  *  (d_coef receives the line coefficients, at most one per row along each
- *  axis, from as many page-locked host slots h_coef).  Synchronises stream. */
-void gpuCleaningNullSubtract(cudaSolverType* d_b, const CleaningNullSpace& ns,
-                             const std::vector<cudaSolverType>& global,
-                             cudaSolverType* d_coef, cudaSolverType* h_coef,
-                             cudaStream_t stream);
+ *  axis, from as many page-locked host slots h_coef). Keep h_coef valid and
+ *  unchanged until the stream completes the upload. */
+void gpuCleaningNullSubtract_async(cudaSolverType* d_b,
+                                   const CleaningNullSpace& ns,
+                                   const cudaSolverType* global,
+                                   cudaSolverType* d_coef,
+                                   cudaSolverType* h_coef, cudaStream_t stream);
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 /** Whether axis a is flat in the mask FLAT (lap27FlatMask). */

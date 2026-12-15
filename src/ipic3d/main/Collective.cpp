@@ -508,6 +508,24 @@ void Collective::ReadInput(const ConfigFile& config) try {
     config.readInto(solver_.poissonChebRescaleEigMax,
                     "PoissonChebRescaleEigMax");
     config.readInto(solver_.poissonChebEigRatio, "PoissonChebEigRatio");
+    if (solver_.method == MaxwellSolver::Chebyshev) {
+      requireInput(solver_.chebMaxIter >= 1,
+                   "ChebyshevMaxIter must be at least 1");
+      requireInput(
+          solver_.chebEigMax <= 0 ||
+              iPic3D::ChebyshevInterval(solver_.maxwellEigMin(),
+                                        solver_.chebEigMax)
+                  .usable(),
+          "invalid Chebyshev interval [%g, %g] after applying defaults",
+          solver_.maxwellEigMin(), solver_.chebEigMax);
+    }
+    if (solver_.method == MaxwellSolver::FGMRESBlockJacobi) {
+      requireInput(solver_.blockJacobiSweeps >= 1,
+                   "BlockJacobiSweeps must be at least 1");
+      requireInput(solver_.blockJacobiSweeps > 1 ||
+                       solver_.blockJacobiOmega != 0,
+                   "BlockJacobiOmega must be nonzero for one sweep");
+    }
     // take the injection of the particless
     Vinj = config.read<double>("Vinj", 0.0);
 

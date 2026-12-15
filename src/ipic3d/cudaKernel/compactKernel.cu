@@ -26,12 +26,7 @@ compactParticles2(const KERNEL_CONSTANT ParticleSoADevice particles,
     return;
 
   const uint32_t src = fillers[holeCounts->getIndex(pidx, departure.hashedId)];
-  particles.x[pidx] = particles.x[src];
-  particles.y[pidx] = particles.y[src];
-  particles.z[pidx] = particles.z[src];
-  particles.u[pidx] = particles.u[src];
-  particles.v[pidx] = particles.v[src];
-  particles.w[pidx] = particles.w[src];
+  particles.copyPhaseSpace(pidx, src);
   particles.q[pidx] = particles.q[src];
   if (particles.id)
     particles.id[pidx] = particles.id[src];

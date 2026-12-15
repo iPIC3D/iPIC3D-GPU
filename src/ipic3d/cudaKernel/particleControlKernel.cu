@@ -175,12 +175,7 @@ __global__ void particleSplittingKernel(ParticleSoADevice pcls, uint32_t count,
   const cudaParticleType halfCharge = (cudaParticleType)0.5 * pcls.q[parent];
   pcls.q[parent] = halfCharge;
   pcls.q[twin] = halfCharge;
-  pcls.x[twin] = pcls.x[parent];
-  pcls.y[twin] = pcls.y[parent];
-  pcls.z[twin] = pcls.z[parent];
-  pcls.u[twin] = pcls.u[parent];
-  pcls.v[twin] = pcls.v[parent];
-  pcls.w[twin] = pcls.w[parent];
+  pcls.copyPhaseSpace(twin, parent);
   position[a][parent] = xa - delta;
   position[a][twin] = xa + delta;
   if (pcls.trackParticleID)

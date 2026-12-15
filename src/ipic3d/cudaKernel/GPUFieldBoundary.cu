@@ -153,12 +153,6 @@ __device__ __forceinline__ void rowFacesAt(const RowFaces& rf, int i, int j,
   }
 }
 
-/** Packed Krylov index of node (i, j, k) (layout of gpuPhys2Solver3). */
-__device__ __forceinline__ int krylovNode(int i, int j, int k, int nyn,
-                                          int nzn) {
-  return ((i - 1) * (nyn - 2) + (j - 1)) * (nzn - 2) + (k - 1);
-}
-
 /** The identity rows (image = v) where an inflow face or a conductor face
  *  tangential to the component holds the node.  A conductor's normal row is
  *  the interior row the node kernel wrote, read through the conductor image

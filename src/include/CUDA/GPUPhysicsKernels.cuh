@@ -15,6 +15,7 @@
 #include "GPUPointLaunch.cuh"
 #include "cudaTypeDef.cuh"
 #include <cstddef>
+#include <vector>
 
 // =========================================================================
 //  MUdot: magnetised susceptibility response  μ·E
@@ -22,6 +23,22 @@
 
 /** Species per MUdot launch; more species run in several launches. */
 inline constexpr int kMUdotMaxSpecies = 16;
+
+/** Per-species constants of one MUdot launch, passed by value (constant
+ *  bank). */
+template <typename T> struct MUdotSpeciesSet {
+  int count;                 // species in this set
+  T scale[kMUdotMaxSpecies]; // (4π/2) delt dt/c (q/m)_s
+  T beta[kMUdotMaxSpecies];  // (q/m)_s dt / (2c)
+  T beta2[kMUdotMaxSpecies]; // beta_s^2
+};
+
+using MUdotSets = std::vector<MUdotSpeciesSet<cudaSolverType>>;
+inline constexpr int mudotBatchCount(int ns) {
+  return ns > 0 ? 1 + (ns - 1) / kMUdotMaxSpecies : 1;
+}
+MUdotSets makeMUdotSets(const double* qom, int ns, double dt, double c,
+                        double FourPI, double delt);
 
 /**
  * @brief MUdot = μ·v, the implicit susceptibility of all species applied to v
@@ -41,9 +58,7 @@ inline constexpr int kMUdotMaxSpecies = 16;
  * @param Bxn/Byn/Bzn B at nodes, without B_ext (the kernel adds it).
  * @param Bx_ext/By_ext/Bz_ext External B at nodes.
  * @param rhons       Species densities: ns contiguous node slices.
- * @param qom         Host array of the ns charge-to-mass ratios.
- * @param ns          Number of species.
- * @param dt,c,FourPI,delt Time step, light speed, 4π and c θ dt.
+ * @param sets        Fixed species coefficients from makeMUdotSets.
  * @param nxn,nyn,nzn Grid dimensions (node-based, including ghosts).
  * @param points      Nodes to compute: a PointBox (3D launch) or a PointList
  *                    (1D launch).
@@ -56,9 +71,8 @@ void gpuMUdot(cudaSolverType* MUdotX, cudaSolverType* MUdotY,
               const cudaSolverType* Bxn, const cudaSolverType* Byn,
               const cudaSolverType* Bzn, const cudaSolverType* Bx_ext,
               const cudaSolverType* By_ext, const cudaSolverType* Bz_ext,
-              const cudaSolverType* rhons, const double* qom, int ns, double dt,
-              double c, double FourPI, double delt, int nxn, int nyn, int nzn,
-              const Points& points, cudaStream_t stream = 0);
+              const cudaSolverType* rhons, const MUdotSets& sets, int nxn,
+              int nyn, int nzn, const Points& points, cudaStream_t stream = 0);
 
 /**
  * @brief One species' term of MUdot = Σ_s ( denom_s * rot_s(E) );
@@ -156,6 +170,8 @@ void gpuLapC2CLocalKernel(cudaSolverType* lapC, const cudaSolverType* fC,
 // =========================================================================
 //  Block-Jacobi preconditioner: solve D_i z_i = r_i per node
 // =========================================================================
+
+inline constexpr size_t kJacobiEntries = 3 * 3;
 
 /**
  * @brief Point-block Jacobi preconditioner for the Maxwell operator.

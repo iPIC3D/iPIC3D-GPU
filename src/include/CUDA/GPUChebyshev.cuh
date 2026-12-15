@@ -36,7 +36,24 @@
 //    rho_0 = 1/sigma,  rho_n = 1 / (2*sigma - rho_{n-1})
 // =========================================================================
 
+#include "SolverConfig.h"
 #include "cudaTypeDef.cuh"
+
+// Construct only for a usable, non-single interval. Maxwell and cleaning
+// apply different operators but generate exactly the same polynomial.
+struct ChebyshevIteration {
+  double sigma, rho, previous;
+
+  explicit ChebyshevIteration(iPic3D::ChebyshevInterval interval)
+      : sigma(interval.theta / interval.delta), rho(1.0 / sigma) {
+    advance();
+  }
+
+  void advance() {
+    previous = rho;
+    rho = 1.0 / (2.0 * sigma - previous);
+  }
+};
 
 struct Lap27Op; // GPUCleaning.cuh
 
@@ -50,7 +67,7 @@ void gpuChebyshevStep1(cudaSolverType* d_y, cudaSolverType* d_z,
                        cudaSolverType theta, cudaSolverType delta,
                        cudaSolverType rho, int n, cudaStream_t stream);
 
-// Step N: compute  w = fY*y + fB*b + fAy*A(y) + fZ*z
+// Step N (w may overwrite z): compute  w = fY*y + fB*b + fAy*A(y) + fZ*z
 //   fY  = rho * 2 * sigma
 //   fB  = rho * 2 / delta
 //   fAy = -rho * 2 / delta          (sign encodes b - A(y))

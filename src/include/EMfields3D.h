@@ -50,6 +50,7 @@
 #include "GPUFieldBoundary.cuh"
 #include "GPUHaloComm.cuh"
 #include "GPUMaxwellLocal.cuh"
+#include "GPUPhysicsKernels.cuh"
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
 #include "GPUCycleDiagnostics.cuh"
 #endif
@@ -529,16 +530,14 @@ public:
    *  @param d_x      [in/out] initial guess → solution (Krylov vector, device)
    *  @param n         Krylov vector length = 3*(nxn-2)*(nyn-2)*(nzn-2)
    *  @param d_b       [in] right-hand side (Krylov vector, device)
-   *  @param GpuImage  operator callback A·v  (e.g. gpuMaxwellImageFn())
+   *  @param image  operator callback A·v  (e.g. gpuMaxwellImageFn())
    *  @param maxIter   number of Chebyshev polynomial steps
    *  @param eigMin    lower bound on eigenvalues of A  (>0)
-   *  @param eigMax    upper bound on eigenvalues of A  (>eigMin)
+   *  @param eigMax    upper bound on eigenvalues of A (>= eigMin)
    *  @param fieldcomm MPI communicator for residual norms
    */
   void gpuChebyshevSolve(cudaSolverType* d_x, int n, cudaSolverType* d_b,
-                         void (EMfields3D::*GpuImage)(cudaSolverType*,
-                                                      cudaSolverType*),
-                         int maxIter, cudaSolverType eigMin,
+                         GpuImageFn image, int maxIter, cudaSolverType eigMin,
                          cudaSolverType eigMax, MPI_Comm fieldcomm);
 
   /** GPU point-block Jacobi preconditioner (communication-free).
@@ -551,12 +550,9 @@ public:
    */
   void gpuBlockJacobiPrecond(cudaSolverType* d_x, cudaSolverType* d_b);
 
-  /** Allocate the FGMRES Z workspace on first actual FGMRES use. */
-  void gpuEnsureFGMRESWorkspace(int m, int n);
-
   /** GPU FGMRES(m) with communication-free block-Jacobi preconditioner.
    *  Right-preconditioned flexible GMRES: Z[k] = M⁻¹ V[k], w = A Z[k].
-   *  Uses gpuBlockJacobiPrecond as the preconditioner.
+   *  Prepares the inverse once before the first Arnoldi step.
    */
   KrylovSolveStatus gpuFGMRES_BlockJacobiPrecond(cudaSolverType* d_x, int n,
                                                  cudaSolverType* d_b, int m,
@@ -571,9 +567,8 @@ public:
    *  @param fieldcomm MPI communicator for reductions
    *  @return          estimate of lambda_max
    */
-  cudaSolverType gpuEstimateMaxEigenvalue(
-      void (EMfields3D::*GpuImage)(cudaSolverType*, cudaSolverType*), int n,
-      int nIter, MPI_Comm fieldcomm);
+  cudaSolverType gpuEstimateMaxEigenvalue(GpuImageFn GpuImage, int n, int nIter,
+                                          MPI_Comm fieldcomm);
   /** GPU MUdot: compute μ·E for all species on the interior nodes (after
    *  gpuSolverAllocate). */
   void gpuMUdot(GPUFieldArray3& MUdotX, GPUFieldArray3& MUdotY,
@@ -746,13 +741,6 @@ private:
   bool flatAxis(int a) const { return bc_.spec().flat[a]; }
   /** The Chebyshev interval of a local cleaning operator (printed). */
   ChebBounds cleaningChebBounds(const Lap27Op& op, const char* label);
-  /** A field the right-hand side of a cleaning was computed from, weight
-   *  times its squared norm adding to the round-off scale. */
-  struct RoundOffTerm {
-    const cudaSolverType* data;
-    size_t n;
-    double weight;
-  };
   /** Image of the solve cleaning_ points to, in halo mode M: unpack into its
    *  buf (face rules of the rows), exchange the halo and fill the ghosts of
    *  its set (the conductor ghosts of phi follow the iterate), 27-point
@@ -760,21 +748,21 @@ private:
   template <HaloMode M>
   void gpuCleaningImage(cudaSolverType* d_im, cudaSolverType* d_vec);
   /** Its preconditioner: x ≈ L^-1 b (gpuChebyshevCleaning). */
-  void gpuCleaningPrecond(cudaSolverType* d_x, cudaSolverType* d_b);
+  void gpuCleaningPrecond(cudaSolverType* x, const cudaSolverType* b,
+                          cudaSolverType* y, cudaSolverType* z);
   /** FGMRES of s from x = 0 to DivCleaningTol, after removing
    *  the null space from s.b; false (nothing solved) when s.b is at the
-   *  round-off of the fields in scale. */
-  bool gpuCleaningSolve(CleaningSolve& s,
-                        const std::vector<RoundOffTerm>& scale, int cycle);
+   *  round-off of the input fields. */
+  bool gpuCleaningSolve(CleaningSolve& s, cudaSolverType* const fields[3],
+                        int cycle);
   /** Subtract from the right-hand side of a cleaning solve its components on
    *  the null space of the operator (ns, CleaningNullSpace). */
   void gpuRemoveCleaningNullSpace(cudaSolverType* d_b,
                                   const CleaningNullSpace& ns);
-  /** Whether the right-hand side b is at the round-off of the fields it was
-   *  computed from, ||b||² <= (1e3 eps)² sum weight ||field||² over the
-   *  ranks: then there is nothing to clean. */
-  bool cleaningAtRoundOff(const cudaSolverType* d_b, int n,
-                          const std::vector<RoundOffTerm>& fields);
+  /** Global norm of the projected RHS, or zero when it is at the
+   *  round-off of the input fields and no correction is needed. */
+  double cleaningRhsNorm(const CleaningSolve& s,
+                         cudaSolverType* const fields[3]);
 
 public:
   // ---- Field-solver guard (SolverSourceGrowthLimit,
@@ -880,52 +868,44 @@ private: // ideal drift field
    *  it. */
   void driftElectricField(double E0[3]) const;
 
-private: // outflow faces
+private: // GPU solver steps
   // Maxwell-operator closure of an outflow face: the ghost node plane of
   // the operator's node arrays copies the face (LayerSet::OutflowNodes), the
   // node-to-cell stencils evaluate the ghost cell plane (kept by the face's
   // rule, GHOST_KEEP; FieldBoundarySpec::operatorCells), and its ghost rows
   // follow FieldBoundarySpec::outflowRows (FieldBoundary::outflowGhostRows).
-  /** Outflow faces: the ghost node plane of the operator's node arrays
-   *  a[0..2] := their face plane (LayerSet::OutflowNodes); no-op
-   *  elsewhere. */
-  void outflowGhostNodes(GPUFieldArray3* const a[3]);
-  /** The 10 cell arrays of the Maxwell operator (full and local image):
-   *  the gradients grad_d E_c in cp[3 c + d] and div(mu E) in cp[9]. */
-  void operatorCells(cudaSolverType* cp[10]);
+  template <HaloMode M, bool Local>
+  void applyMaxwellImage(cudaSolverType* im, cudaSolverType* vector);
+  double krylovNorm(const cudaSolverType* v, int n, MPI_Comm comm);
+  void krylovDotNorm(const cudaSolverType* w, const cudaSolverType* V, int n,
+                     int k, double* global, MPI_Comm comm);
+  double trueResidual(cudaSolverType* r, const cudaSolverType* b,
+                      cudaSolverType* x, cudaSolverType* tmp, int n,
+                      MPI_Comm comm, GpuImageFn image);
+  void prepareBlockJacobi();
+  void applyBlockJacobi(cudaSolverType* x, const cudaSolverType* b,
+                        cudaSolverType* correction, cudaSolverType* residual);
+  // M⁻¹ b into x, using two otherwise idle Arnoldi vectors as scratch.
+  using PreconditionFn = void (EMfields3D::*)(cudaSolverType* x,
+                                              const cudaSolverType* b,
+                                              cudaSolverType*, cudaSolverType*);
+  KrylovSolveStatus
+  gpuKrylovSolve(cudaSolverType* x, int n, const cudaSolverType* b,
+                 const iPic3D::KrylovOptions& options, MPI_Comm comm,
+                 GpuImageFn image, PreconditionFn precondition,
+                 const char* label, const double* cleaningNorm = nullptr);
 
-private: // solver steps in halo mode M (see HaloMode)
   template <HaloMode M> void gpuCalculateE(int cycle);
   template <HaloMode M> void gpuCalculateB(int cycle);
   template <HaloMode M> void gpuCalculateHatFunctions(int cycle);
-  /** SmoothNiter smoothing passes of the N fields src into dst (dst == src:
-   *  in place).  The outputs alternate between dst and scratch so that the
-   *  last pass writes dst, with no copies (in place with an odd SmoothNiter:
-   *  one copy at the end).  Each pass first refreshes the ghosts of its
-   *  input: the exchange of the 6 face boxes (the box stencil reads no edge)
-   *  and the ghost rules of set ghosts; with HaloMode::Overlap the interior
-   *  is smoothed while the exchange is in flight.  fix(out), on the device
-   *  pointers of the output, then corrects it before the next pass reads
-   *  it. */
-  template <HaloMode M, int N, typename Fix>
-  void gpuSmoothPasses(GPUFieldArray3* const src[N],
-                       GPUFieldArray3* const dst[N],
-                       GPUFieldArray3* const scratch[N], int nx, int ny, int nz,
-                       GhostSet ghosts, Fix&& fix);
-  /** Smoothing in place of the N arrays a (rhoc: N = 1, Jhat: N = 3) with
-   *  the rules of ghosts, which also fixes cells or nodes: gpuSmoothPasses
-   *  with the scratch d_temp2X/Y/Z viewed with their shape. */
-  template <HaloMode M, int N>
-  void gpuSmoothInPlace(GPUFieldArray3* const a[N], GhostSet ghosts);
-  /** Smoothing of the electric field src (3 components) into dst,
-   *  gpuSmoothPasses with the scratch d_tempX/Y/Z.  On physical faces the
-   *  ghost nodes are even about the face node (GhostSet::ENodeSmooth), and
-   *  every pass restores the values of the identity rows (conductor E_t = 0,
-   *  inflow E0: FieldBoundary::rowValues), so those rows keep the values the
-   *  solve imposed.  Needs smoothingOn(); src keeps its interior, its ghosts
-   *  are overwritten. */
-  template <HaloMode M>
-  void gpuSmoothE(GPUFieldArray3* const src[3], GPUFieldArray3* const dst[3]);
+  /** Smooth with equal-shaped scratch. Each pass exchanges the input faces.
+   *  In-place charge and current may swap storage with scratch. The electric
+   *  field keeps its unsmoothed interior and restores identity rows each pass.
+   */
+  template <HaloMode M, GhostSet G, int N>
+  void gpuSmoothPasses(GPUFieldArray3* const (&src)[N],
+                       GPUFieldArray3* const (&dst)[N],
+                       GPUFieldArray3* const (&scratch)[N]);
 
   /* ********************************* // VARIABLES
    * ********************************* */
@@ -1166,7 +1146,8 @@ private:
   // Krylov vectors of the Maxwell solve (the cleanings: CleaningSolve)
   GPUKrylovVector d_xkrylovMaxwell, d_bkrylovMaxwell;
 
-  // Device copy of species q/m
+  // Host launch coefficients and the device copy of species q/m
+  MUdotSets mudotSets_;
   cudaSolverType* d_qom = nullptr;
 
   // Planet nodes of the constant-charge model (Dipole, Dipole2D): the host
@@ -1179,8 +1160,8 @@ private:
   // Reduction scratch buffer for GPU BLAS dot/norm operations
   cudaSolverType* d_blasScratch = nullptr;
 
-  // The Maxwell and cleaning solves share V and w. Flexible solves also
-  // share Z, which is allocated on first use.
+  // All Krylov solves share V and w. Only non-identity preconditioners
+  // need Z, allocated on first use.
   iPic3D::KrylovWorkspace krylov_{};
   cudaSolverType* d_gmresV = nullptr;
   cudaSolverType* d_gmresW = nullptr;
@@ -1193,28 +1174,17 @@ private:
   // FGMRES runs (its image and preconditioner read it)
   CleaningSolve divE_, divB_;
   const CleaningSolve* cleaning_ = nullptr;
-  // the null-space sums, then the line coefficients (cleanLinesSlots() each)
-  cudaSolverType* d_cleanLines_ = nullptr;
+  // Null-space sums and line coefficients reuse the same slots in sequence.
+  DeviceArray<cudaSolverType> d_cleanLines_;
   // their page-locked host slots, for the copies of the sums and coefficients
   PinnedVector<cudaSolverType> h_cleanLines_;
-  // the two Chebyshev iterates of the cleaning preconditioner, of
-  // cleanChebLength_ each
-  cudaSolverType* d_cleanCheb_ = nullptr;
-  int cleanChebLength_ = 0;
+  std::vector<cudaSolverType> cleanGlobal_; // shared null-space sums
 
-  static constexpr size_t inverseEntries = 9; // 3 x 3 per node
   DeviceArray<cudaSolverType> blockJacobiInverse_;
-  bool blockJacobiDinvStale = true;
-  std::array<DeviceArray<cudaSolverType>, 2> bjScratch_;
 
-  // Pinned host buffers shared by the Arnoldi processes.
+  // Only the asynchronous copy from the GPU needs page-locked storage.
   double* h_gmresReduceLocal = nullptr;
-  double* h_gmresReduceGlobal = nullptr;
-  double* h_gmresH = nullptr;
-  double* h_gmresG = nullptr;
-  double* h_gmresCS = nullptr;
-  double* h_gmresSN = nullptr;
-  double* h_gmresY = nullptr;
+  std::vector<double> arnoldi_;
 
   // Dedicated non-blocking CUDA stream for the GPU field solver.
   // Avoids implicit serialisation with particle streams via the legacy default

@@ -212,9 +212,8 @@ CleaningNullSpace cleaningNullSpace(const Lap27Op& op, bool nodes,
  *  nCoef line coefficients of the rows of box (to be copied to d_coef, which
  *  the terms point into); returns the number of terms. */
 static int cleaningNullTerms(const CleaningNullSpace& ns,
-                             const std::vector<cudaSolverType>& global,
-                             cudaSolverType* coef, int& nCoef,
-                             const cudaSolverType* d_coef,
+                             const cudaSolverType* global, cudaSolverType* coef,
+                             int& nCoef, const cudaSolverType* d_coef,
                              SignedTerm terms[kMaxSignedTerms]) {
   int nTerms = 0, nFamilies = 0;
   nCoef = 0;
@@ -254,8 +253,7 @@ static int cleaningNullTerms(const CleaningNullSpace& ns,
 
 void gpuCleaningNullSums(const cudaSolverType* d_b, const CleaningNullSpace& ns,
                          cudaSolverType* d_sums, cudaSolverType* h_sums,
-                         std::vector<cudaSolverType>& global,
-                         cudaStream_t stream) {
+                         cudaSolverType* global, cudaStream_t stream) {
   for (int s = 0; s < ns.nSums; s++)
     gpuSignedBoxSums(d_b, ns.sums[s].box, ns.sums[s].axis,
                      d_sums + ns.sums[s].local, stream);
@@ -263,17 +261,19 @@ void gpuCleaningNullSums(const cudaSolverType* d_b, const CleaningNullSpace& ns,
                              ns.localSize * sizeof(cudaSolverType),
                              cudaMemcpyDeviceToHost, stream));
   cudaErrChk(cudaStreamSynchronize(stream));
-  global.assign(ns.globalSize, 0.0);
+  std::fill_n(global, ns.globalSize, 0.0);
   for (int s = 0; s < ns.nSums; s++)
     for (int l = 0; l < ns.sums[s].lines; l++)
       global[ns.sums[s].global + ns.sums[s].first + l] =
           h_sums[ns.sums[s].local + l];
 }
 
-void gpuCleaningNullSubtract(cudaSolverType* d_b, const CleaningNullSpace& ns,
-                             const std::vector<cudaSolverType>& global,
-                             cudaSolverType* d_coef, cudaSolverType* h_coef,
-                             cudaStream_t stream) {
+void gpuCleaningNullSubtract_async(cudaSolverType* d_b,
+                                   const CleaningNullSpace& ns,
+                                   const cudaSolverType* global,
+                                   cudaSolverType* d_coef,
+                                   cudaSolverType* h_coef,
+                                   cudaStream_t stream) {
   SignedTerm terms[kMaxSignedTerms];
   int nCoef = 0;
   const int nTerms =
@@ -282,7 +282,6 @@ void gpuCleaningNullSubtract(cudaSolverType* d_b, const CleaningNullSpace& ns,
     cudaErrChk(cudaMemcpyAsync(d_coef, h_coef, nCoef * sizeof(cudaSolverType),
                                cudaMemcpyHostToDevice, stream));
   gpuSubSignedTerms(d_b, ns.box, terms, nTerms, stream);
-  cudaErrChk(cudaStreamSynchronize(stream));
 }
 
 // =========================================================================

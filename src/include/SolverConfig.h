@@ -2,6 +2,7 @@
 #define IPIC3D_SOLVER_CONFIG_H
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 
 namespace iPic3D {
@@ -51,6 +52,36 @@ struct KrylovWorkspace {
   std::size_t v, w, z;        // element counts of the bases and work vector
   int maxLength;              // largest active restart length
   std::size_t reductionSlots; // local dot products and norms
+
+  // Host-only H, g, two Givens arrays and the global reduction result.
+  constexpr std::size_t arnoldiSlots() const {
+    const std::size_t m = maxLength;
+    return m ? m * m + (m + 1) + 2 * m + (m + 1) : 0;
+  }
+};
+
+// Derived from the effective bounds, after estimation or rescaling.
+struct ChebyshevInterval {
+  double theta, delta;
+
+  constexpr ChebyshevInterval(double lo, double hi)
+      : theta(0.5 * lo + 0.5 * hi), delta(0.5 * (hi - lo)) {}
+
+  constexpr bool single() const { return delta <= 1e-12 * theta; }
+
+  // A single eigenvalue only needs the inverse midpoint. Otherwise the
+  // first operator coefficient is -2*rho/(delta*theta), with rho <= 1.
+  // Leave room for its numerator even on an interval starting at zero.
+  bool usable() const {
+    if (!(theta > 0 && delta >= 0 && std::isfinite(theta) &&
+          std::isfinite(1.0 / theta)))
+      return false;
+    if (single())
+      return true;
+    const double product = delta * theta;
+    return product > 0 && std::isfinite(product) &&
+           std::isfinite(2.0 / product);
+  }
 };
 
 struct SolverConfig {
@@ -74,6 +105,10 @@ struct SolverConfig {
   double poissonChebRescaleEigMax = 1.0;
   double poissonChebEigRatio = 300.0; // non-positive disables the floor
 
+  constexpr double maxwellEigMin() const {
+    return chebEigMin > 0.0 ? chebEigMin : 1.0;
+  }
+
   constexpr const char* name() const {
     for (const auto& entry : kMaxwellSolvers)
       if (entry.method == method)
@@ -83,6 +118,10 @@ struct SolverConfig {
 
   constexpr bool cleaningEnabled() const noexcept {
     return divE.enabled || divB.enabled;
+  }
+
+  constexpr bool cleaningPreconditioned() const noexcept {
+    return poissonChebMaxIter > 0;
   }
 
   // The solves run sequentially. Size each basis for its largest use, with
@@ -102,11 +141,12 @@ struct SolverConfig {
     const int length = std::max(m, c);
     const auto zMaxwell =
         method == MaxwellSolver::FGMRESBlockJacobi ? m * nMaxwell : 0;
+    const auto zCleaning = cleaningPreconditioned() ? c * nClean : 0;
     // Arnoldi uses length dots plus a norm, power iteration needs two slots.
     // The round-off check takes the RHS, three fields and (div E) all charges.
     const std::size_t norms = nClean ? 4 + (nDivE ? species : 0) : 2;
     return {std::max((m + 1) * nMaxwell, (c + 1) * nClean),
-            std::max(nMaxwell, nClean), std::max(zMaxwell, c * nClean), length,
+            std::max(nMaxwell, nClean), std::max(zMaxwell, zCleaning), length,
             std::max(std::size_t(length) + 1, norms)};
   }
 };

@@ -19,7 +19,7 @@
  *                       charge's checkerboard the only part left.
  *   null-space          gpuCleaningNullSums/Subtract on emulated ranks: no
  *                       null component left, only null-space parts removed.
- *   krylov-kernels      gpuBatchedDotNorm beyond 32 vectors; gpuSubCombination
+ *   krylov-kernels      gpuBatchedDotNorm beyond 32 vectors; gpuAccumulateBasis
  *                       vs gpuAddscale.
  * Layout (i ny + j) nz + k, ghosts at 0 and n-1; NaN marks values never to
  * be read or left unwritten, and fails every comparison. */
@@ -204,7 +204,28 @@ static void gradN2C(const Grid& g, const Vec& psi, Vec out[3]) {
   out[2] = gz.get();
 }
 
+// At node (1,1,1) the four z differences are large, -large, 1, 0
+// for curl/divergence. Adding 1 before cancellation gives 0 for gradient.
+static void testZOrder() {
+  Vec values(27, 0);
+  values[13] = 0x1p60; // (1,1,1)
+  values[4] = -0x1p60; // (0,1,1)
+  values[10] = 1;      // (1,0,1)
+  Dev field(values), zeroX(Vec(27, 0)), zeroY(Vec(27, 0));
+  Dev x(Vec(64, kNaN)), y(Vec(64, kNaN)), z(Vec(64, kNaN));
+  constexpr int node = 21;
+  gpuGradC2N(x.p, y.p, z.p, field.p, 4, 4, 4, 1, 2, 4);
+  const double grad = z.get()[node];
+  gpuDivC2N(z.p, zeroX.p, zeroY.p, field.p, 4, 4, 4, 1, 2, 4);
+  const double div = z.get()[node];
+  gpuCurlC2N(x.p, y.p, z.p, zeroX.p, field.p, zeroY.p, 4, 4, 4, 1, 2, 4);
+  const double curl = x.get()[node];
+  check(grad == 0 && div == 1 && curl == -1, "z edge order and curl sign",
+        std::abs(grad) + std::abs(div - 1) + std::abs(curl + 1));
+}
+
 static void testAdjoint() {
+  testZOrder();
   std::printf("adjoint\n");
   const Grid g = makeGrid(10, 9, 8);
   std::mt19937_64 gen(2);
@@ -931,11 +952,11 @@ static void testDivBProjection() {
 static void projectNullSpace(std::vector<Vec>& v,
                              const std::vector<CleaningNullSpace>& ns) {
   const int ranks = (int)v.size();
-  std::vector<T> global(ns[0].globalSize, 0.0), part;
+  std::vector<T> global(ns[0].globalSize, 0.0), part(global.size(), kNaN);
   for (int r = 0; r < ranks; r++) {
     Dev d(v[r]), sums(Vec(std::max(ns[r].localSize, 1), 0));
     PinnedVector<T> hostSums(sums.n);
-    gpuCleaningNullSums(d.p, ns[r], sums.p, hostSums.data(), part, 0);
+    gpuCleaningNullSums(d.p, ns[r], sums.p, hostSums.data(), part.data(), 0);
     for (size_t q = 0; q < global.size(); q++)
       global[q] += part[q];
   }
@@ -943,7 +964,8 @@ static void projectNullSpace(std::vector<Vec>& v,
     const SignedBox& box = ns[r].box;
     Dev d(v[r]), coef(Vec(box.n[0] + box.n[1] + box.n[2], 0));
     PinnedVector<T> hostCoef(coef.n);
-    gpuCleaningNullSubtract(d.p, ns[r], global, coef.p, hostCoef.data(), 0);
+    gpuCleaningNullSubtract_async(d.p, ns[r], global.data(), coef.p,
+                                  hostCoef.data(), 0);
     v[r] = d.get();
   }
 }
@@ -1288,8 +1310,35 @@ static void testDivEWalls() {
 // ---------------------------------------------------------------------------
 // Krylov kernels up to the Arnoldi coefficient capacity (GPUBlas)
 
+// Exercise a single point, a complete tile and a partial tile across rows.
+// Build the reference independently of the GPU index conversion.
+static void testPacking(int ni, int nj, int nk) {
+  const int nx = ni + 2, ny = nj + 2, nz = nk + 2;
+  const int n = nx * ny * nz;
+  Vec x(n, -1), y(n, -1), z(n, -1), packed(3 * ni * nj * nk);
+  int p = 0;
+  for (int i = 1; i <= ni; ++i)
+    for (int j = 1; j <= nj; ++j)
+      for (int k = 1; k <= nk; ++k) {
+        const int q = (i * ny + j) * nz + k;
+        packed[p++] = x[q] = q;
+        packed[p++] = y[q] = n + q;
+        packed[p++] = z[q] = 2 * n + q;
+      }
+  Dev dx(x), dy(y), dz(z), result(Vec(p, kNaN));
+  gpuPhys2Solver3(result.p, dx.p, dy.p, dz.p, nx, ny, nz);
+  check(result.get() == packed, "interleaved Krylov order", p);
+  Dev a(Vec(n, -1)), b(Vec(n, -1)), c(Vec(n, -1));
+  gpuSolver2Phys3(a.p, b.p, c.p, result.p, nx, ny, nz);
+  check(a.get() == x && b.get() == y && c.get() == z,
+        "unpack leaves ghost layers intact", p);
+}
+
 static void testKrylovKernels() {
   std::printf("krylov-kernels\n");
+  testPacking(1, 1, 1);
+  testPacking(4, 8, 8);
+  testPacking(5, 7, 11);
   std::mt19937_64 gen(29);
   const size_t n = 3001; // not a multiple of the block
   constexpr int count = kMaxCombination;
@@ -1316,15 +1365,20 @@ static void testKrylovKernels() {
   check(errDot < 1e-12, "gpuBatchedDotNorm vs host dots", errDot);
   check(errNorm < 1e-12, "gpuBatchedDotNorm norm2 with the last chunk",
         errNorm);
-  // the fused Arnoldi update against count sequential gpuAddscale calls
+  // Check both the single-term fast path and the ordered basis kernel.
   const Vec h = randomVec(count, gen);
-  Dev seq(w), fused(w);
-  for (int j = 0; j < count; j++)
-    gpuAddscale(-h[j], seq.p, dV.p + j * n, n, 0);
-  gpuSubCombination(fused.p, dV.p, n, count, n, h.data(), 0);
-  const double diff = relDiff(fused.get(), seq.get());
-  check(diff == 0, "gpuSubCombination bit-identical to gpuAddscale calls",
-        diff);
+  for (const int terms : {1, 2, 7, count})
+    for (const auto op : {BasisOp::Add, BasisOp::Subtract}) {
+      Dev seq(w), fused(w);
+      for (int j = 0; j < terms; ++j)
+        gpuAddscale(op == BasisOp::Add ? h[j] : -h[j], seq.p, dV.p + j * n, n);
+      gpuAccumulateBasis(op, fused.p, dV.p, n, terms, n, h.data());
+      const Vec actual = fused.get(), expected = seq.get();
+      check(std::memcmp(actual.data(), expected.data(), n * sizeof(T)) == 0,
+            op == BasisOp::Add ? "ordered solution update, terms"
+                               : "ordered Arnoldi projection, terms",
+            terms);
+    }
 }
 
 // ---------------------------------------------------------------------------

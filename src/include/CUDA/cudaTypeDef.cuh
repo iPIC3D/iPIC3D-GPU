@@ -235,7 +235,12 @@ __host__ inline cudaStream_t createPriorityStream(StreamPriority priority) {
 #define KERNEL_CONSTANT_BY_ADDRESS 0
 #endif
 
-////////////////////////////////// One dimenstion to high dim index
+/** Row-major [i][j][k], z contiguous. Keep the caller's index width. */
+template <class Index>
+__host__ __device__ constexpr Index stencilIdx(Index i, Index j, Index k,
+                                               Index ny, Index nz) {
+  return (i * ny + j) * nz + k;
+}
 
 /**
  * @brief Convert a 3D index tuple to a flat row-major index.
@@ -250,7 +255,7 @@ __host__ inline cudaStream_t createPriorityStream(StreamPriority priority) {
 __host__ __device__ inline uint32_t
 toOneDimIndex(uint32_t dim1, uint32_t dim2, uint32_t dim3, uint32_t index1,
               uint32_t index2, uint32_t index3) {
-  return (index1 * dim2 * dim3 + index2 * dim3 + index3);
+  return stencilIdx(index1, index2, index3, dim2, dim3);
 }
 
 /**
@@ -269,8 +274,7 @@ __host__ __device__ inline uint32_t
 toOneDimIndex(uint32_t dim1, uint32_t dim2, uint32_t dim3, uint32_t dim4,
               uint32_t index1, uint32_t index2, uint32_t index3,
               uint32_t index4) {
-  return (index1 * dim2 * dim3 * dim4 + index2 * dim3 * dim4 + index3 * dim4 +
-          index4);
+  return stencilIdx(index1, index2, index3, dim2, dim3) * dim4 + index4;
 }
 
 ////////////////////////////////// Pinned memory allocation

@@ -52,8 +52,10 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -74,6 +76,31 @@ static void krylovSum(const cudaSolverType* local, cudaSolverType* global,
   cudaErrChk(cudaStreamSynchronize(stream));
   MPI_Allreduce(local, global, count, mpiTypeOf<cudaSolverType>(), MPI_SUM,
                 comm);
+}
+
+double EMfields3D::krylovNorm(const cudaSolverType* v, int n, MPI_Comm comm) {
+  gpuNorm2_async(v, n, d_blasScratch, h_gmresReduceLocal, solverStream_);
+  double sum;
+  krylovSum(h_gmresReduceLocal, &sum, 1, solverStream_, comm);
+  return sqrt(sum);
+}
+
+// Dot products of w with V[0..k], followed by ||w||², in one reduction.
+void EMfields3D::krylovDotNorm(const cudaSolverType* w, const cudaSolverType* V,
+                               int n, int k, double* global, MPI_Comm comm) {
+  gpuBatchedDotNorm(w, V, n, k, n, d_blasScratch, solverStream_);
+  cudaErrChk(cudaMemcpyAsync(h_gmresReduceLocal, d_blasScratch,
+                             (k + 2) * sizeof(*global), cudaMemcpyDeviceToHost,
+                             solverStream_));
+  krylovSum(h_gmresReduceLocal, global, k + 2, solverStream_, comm);
+}
+
+double EMfields3D::trueResidual(cudaSolverType* r, const cudaSolverType* b,
+                                cudaSolverType* x, cudaSolverType* tmp, int n,
+                                MPI_Comm comm, GpuImageFn image) {
+  (this->*image)(tmp, x);
+  gpuSubRes(r, b, tmp, n, solverStream_);
+  return krylovNorm(r, n, comm);
 }
 
 // =========================================================================
@@ -123,7 +150,7 @@ EMfields3D::Storage EMfields3D::storage(const iPic3D::LocalGrid& g,
   const size_t divE = solver.divE.enabled ? g.interiorCells() : 0;
   const size_t divB = solver.divB.enabled ? g.divBRows(flat) : 0;
   const auto workspace = solver.workspace(maxwell, divE, divB, species);
-  const size_t lines = solver.cleaningEnabled() ? 2 * g.cleanLinesSlots() : 0;
+  const size_t lines = solver.cleaningEnabled() ? g.cleanLinesSlots() : 0;
   // q/m, cleaning lines and the reduction slots have host and device copies.
   size_t host = species + lines + workspace.reductionSlots;
   size_t device = host;
@@ -134,20 +161,16 @@ EMfields3D::Storage EMfields3D::storage(const iPic3D::LocalGrid& g,
                 if (mirrored)
                   host += words;
               });
-  const size_t m = workspace.maxLength;
-  if (m)
-    host += (m + 1) * (m + 3) + 2 * m; // H, global reductions, g, y, cs, sn
-  device += 2 * (maxwell + divE + divB) + workspace.v + workspace.w +
-            2 * std::max(divE, divB);
+  host += workspace.arnoldiSlots();
+  device += 2 * (maxwell + divE + divB) + workspace.v + workspace.w;
   size_t lazy = workspace.z;
   if (solver.method == iPic3D::MaxwellSolver::Chebyshev)
     lazy += std::tuple_size_v<decltype(cheb_)> * maxwell;
-  if (solver.method == iPic3D::MaxwellSolver::FGMRESBlockJacobi) {
-    lazy += inverseEntries * g.nodes();
-    if (solver.blockJacobiSweeps > 1)
-      lazy += std::tuple_size_v<decltype(bjScratch_)> * maxwell;
-  }
-  return {host * sizeof(double), device * sizeof(cudaSolverType),
+  if (solver.method == iPic3D::MaxwellSolver::FGMRESBlockJacobi)
+    lazy += kJacobiEntries * g.nodes();
+  const size_t coeffBytes =
+      mudotBatchCount(species) * sizeof(MUdotSets::value_type);
+  return {host * sizeof(double) + coeffBytes, device * sizeof(cudaSolverType),
           lazy * sizeof(cudaSolverType)};
 }
 
@@ -200,7 +223,8 @@ void EMfields3D::gpuSolverAllocate() {
   d_xkrylovMaxwell = GPUKrylovVector(nMaxwellKrylov);
   d_bkrylovMaxwell = GPUKrylovVector(nMaxwellKrylov);
 
-  // ---- Device copy of qom ----
+  // Fixed for the lifetime of these field arrays, including local images.
+  mudotSets_ = makeMUdotSets(qom, ns, dt, c, FourPI, delt);
   cudaErrChk(cudaMalloc(&d_qom, ns * sizeof(cudaSolverType)));
   cudaErrChk(cudaMemcpy(d_qom, qom, ns * sizeof(cudaSolverType),
                         cudaMemcpyHostToDevice));
@@ -212,21 +236,13 @@ void EMfields3D::gpuSolverAllocate() {
   // The longest basis in elements can differ from the largest restart
   // length: Maxwell has three components and each cleaning has one.
   krylov_ = solver_.workspace(nMaxwellKrylov, nDivE, nDivB, ns);
-  const size_t m = krylov_.maxLength, mp1 = m + 1;
   constexpr size_t word = sizeof(cudaSolverType);
   cudaErrChk(cudaMalloc(&d_blasScratch, krylov_.reductionSlots * word));
   cudaErrChk(cudaHostAlloc(&h_gmresReduceLocal, krylov_.reductionSlots * word,
                            cudaHostAllocDefault));
-  if (m > 0) {
-    cudaErrChk(
-        cudaHostAlloc(&h_gmresReduceGlobal, mp1 * word, cudaHostAllocDefault));
-    cudaErrChk(cudaHostAlloc(&h_gmresH, mp1 * m * word, cudaHostAllocDefault));
-    cudaErrChk(cudaHostAlloc(&h_gmresG, mp1 * word, cudaHostAllocDefault));
-    cudaErrChk(cudaHostAlloc(&h_gmresCS, m * word, cudaHostAllocDefault));
-    cudaErrChk(cudaHostAlloc(&h_gmresSN, m * word, cudaHostAllocDefault));
-    cudaErrChk(cudaHostAlloc(&h_gmresY, mp1 * word, cudaHostAllocDefault));
-
-    // V and w are persistent. Z is allocated on first FGMRES use.
+  if (krylov_.maxLength > 0) {
+    arnoldi_.resize(krylov_.arnoldiSlots());
+    // V and w are persistent. Z is allocated on first preconditioner use.
     cudaErrChk(cudaMalloc(&d_gmresV, krylov_.v * word));
     cudaErrChk(cudaMalloc(&d_gmresW, krylov_.w * word));
   }
@@ -316,14 +332,10 @@ void EMfields3D::gpuSolverAllocate() {
         s.x = GPUKrylovVector(nDivB);
         s.b = GPUKrylovVector(nDivB);
       }
-      cudaErrChk(
-          cudaMalloc(&d_cleanLines_, 2 * _grid.sizes().cleanLinesSlots() *
-                                         sizeof(cudaSolverType)));
-      h_cleanLines_.resize(2 * _grid.sizes().cleanLinesSlots());
-      // the Chebyshev iterates, for the longer solve (an unset one has size 0)
-      cleanChebLength_ = (int)std::max(divE_.b.size(), divB_.b.size());
-      cudaErrChk(cudaMalloc(&d_cleanCheb_, 2 * (size_t)cleanChebLength_ *
-                                               sizeof(cudaSolverType)));
+      h_cleanLines_.resize(sizes.cleanLinesSlots());
+      d_cleanLines_.reserveDiscard(h_cleanLines_.size());
+      cleanGlobal_.resize(
+          std::max(divE_.null.globalSize, divB_.null.globalSize));
     }
   }
 
@@ -357,7 +369,7 @@ void EMfields3D::gpuSolverFree() {
   divB_.x.free();
   divB_.b.free();
 
-  // qom device copy
+  MUdotSets().swap(mudotSets_);
   if (d_qom) {
     cudaFree(d_qom);
     d_qom = nullptr;
@@ -378,16 +390,9 @@ void EMfields3D::gpuSolverFree() {
   }
   krylov_ = {};
 
-  if (d_cleanLines_) {
-    cudaFree(d_cleanLines_);
-    d_cleanLines_ = nullptr;
-  }
+  d_cleanLines_.free();
   PinnedVector<cudaSolverType>().swap(h_cleanLines_);
-  if (d_cleanCheb_) {
-    cudaFree(d_cleanCheb_);
-    d_cleanCheb_ = nullptr;
-  }
-  cleanChebLength_ = 0;
+  std::vector<cudaSolverType>().swap(cleanGlobal_);
 
   for (auto& vector : cheb_)
     vector.free();
@@ -398,40 +403,13 @@ void EMfields3D::gpuSolverFree() {
     d_fgmresZ = nullptr;
   }
 
-  for (auto& vector : bjScratch_)
-    vector.free();
   blockJacobiInverse_.free();
-  blockJacobiDinvStale = true;
 
-  // Free pinned GMRES host buffers
   if (h_gmresReduceLocal) {
     cudaFreeHost(h_gmresReduceLocal);
     h_gmresReduceLocal = nullptr;
   }
-  if (h_gmresReduceGlobal) {
-    cudaFreeHost(h_gmresReduceGlobal);
-    h_gmresReduceGlobal = nullptr;
-  }
-  if (h_gmresH) {
-    cudaFreeHost(h_gmresH);
-    h_gmresH = nullptr;
-  }
-  if (h_gmresG) {
-    cudaFreeHost(h_gmresG);
-    h_gmresG = nullptr;
-  }
-  if (h_gmresCS) {
-    cudaFreeHost(h_gmresCS);
-    h_gmresCS = nullptr;
-  }
-  if (h_gmresSN) {
-    cudaFreeHost(h_gmresSN);
-    h_gmresSN = nullptr;
-  }
-  if (h_gmresY) {
-    cudaFreeHost(h_gmresY);
-    h_gmresY = nullptr;
-  }
+  std::vector<double>().swap(arnoldi_);
 
   // Destroy solver stream
   if (solverStream_) {
@@ -561,8 +539,8 @@ void EMfields3D::gpuMUdot(GPUFieldArray3& MUdotX, GPUFieldArray3& MUdotY,
   ::gpuMUdot(MUdotX.devPtr(), MUdotY.devPtr(), MUdotZ.devPtr(), vX.devPtr(),
              vY.devPtr(), vZ.devPtr(), d_Bxn.devPtr(), d_Byn.devPtr(),
              d_Bzn.devPtr(), d_Bx_ext.devPtr(), d_By_ext.devPtr(),
-             d_Bz_ext.devPtr(), d_rhons.devPtr(), qom, ns, dt, c, FourPI, delt,
-             nxn, nyn, nzn, points, solverStream_);
+             d_Bz_ext.devPtr(), d_rhons.devPtr(), mudotSets_, nxn, nyn, nzn,
+             points, solverStream_);
 }
 
 template void EMfields3D::gpuMUdot<PointBox>(GPUFieldArray3&, GPUFieldArray3&,
@@ -577,7 +555,8 @@ template void EMfields3D::gpuMUdot<PointList>(GPUFieldArray3&, GPUFieldArray3&,
 void EMfields3D::gpuPIdot(GPUFieldArray3& PIX, GPUFieldArray3& PIY,
                           GPUFieldArray3& PIZ, GPUFieldArray3& vX,
                           GPUFieldArray3& vY, GPUFieldArray3& vZ, int is) {
-  double beta = 0.5 * qom[is] * dt / c;
+  const double beta =
+      mudotSets_[is / kMUdotMaxSpecies].beta[is % kMUdotMaxSpecies];
   gpuPIdotSpecies(PIX.devPtr(), PIY.devPtr(), PIZ.devPtr(), vX.devPtr(),
                   vY.devPtr(), vZ.devPtr(), d_Bxn.devPtr(), d_Byn.devPtr(),
                   d_Bzn.devPtr(), d_Bx_ext.devPtr(), d_By_ext.devPtr(),
@@ -585,78 +564,52 @@ void EMfields3D::gpuPIdot(GPUFieldArray3& PIX, GPUFieldArray3& PIY,
 }
 
 // =========================================================================
-//  Smoothing passes: rhoc and Jhat (gpuSmoothInPlace), E (gpuSmoothE)
+//  Smoothing passes for rhoc, Jhat and E
 // =========================================================================
 
-template <EMfields3D::HaloMode M, int N, typename Fix>
-void EMfields3D::gpuSmoothPasses(GPUFieldArray3* const src[N],
-                                 GPUFieldArray3* const dst[N],
-                                 GPUFieldArray3* const scratch[N], int nx,
-                                 int ny, int nz, GhostSet ghosts, Fix&& fix) {
-  const double alpha = solver_.smoothing.alpha;
+template <EMfields3D::HaloMode M, GhostSet G, int N>
+void EMfields3D::gpuSmoothPasses(GPUFieldArray3* const (&src)[N],
+                                 GPUFieldArray3* const (&dst)[N],
+                                 GPUFieldArray3* const (&scratch)[N]) {
+  const auto& smoothing = solver_.smoothing;
+  const double alpha = smoothing.alpha;
   const double beta3D = (1.0 - alpha) / 6.0;
-  const int passes = solver_.smoothing.passes;
-  // Pass p writes dst when passes - 1 - p (+ flip) is even, the scratch
-  // otherwise, so the last pass writes dst.  In place with an odd count the
-  // first pass would write the array it reads: flip the parity, end in the
-  // scratch and copy back once.
-  const int flip = (src[0] == dst[0] && passes % 2 == 1) ? 1 : 0;
-  GPUFieldArray3* const* in = src;
-  for (int p = 0; p < passes; p++) {
-    GPUFieldArray3* const* out =
-        (passes - 1 - p + flip) % 2 == 0 ? dst : scratch;
+  const int* e = bc_.extents(G);
+  const int nx = e[0], ny = e[1], nz = e[2];
+  // In place, always start in scratch. For a separate destination choose
+  // the first output so the last pass lands in dst.
+  auto* in = src;
+  const bool inPlace = src[0] == dst[0];
+  auto* out = inPlace || smoothing.passes % 2 == 0 ? scratch : dst;
+  for (int p = 0; p < smoothing.passes; p++) {
     cudaSolverType* pin[N];
-    cudaSolverType* pout[N];
     SmoothFields<N> f;
     for (int c = 0; c < N; c++) {
       f.in[c] = pin[c] = in[c]->devPtr();
-      f.out[c] = pout[c] = out[c]->devPtr();
+      f.out[c] = out[c]->devPtr();
     }
     if constexpr (M == HaloMode::Overlap) {
-      beginExchange(ghosts, pin, N, true);
+      beginExchange(G, pin, N, true);
       gpuSmoothFields<N>(f, nx, ny, nz, alpha, beta3D, SmoothRegion::Interior,
                          solverStream_);
-      endExchangeAndFill(ghosts, pin, N);
+      endExchangeAndFill(G, pin, N);
       gpuSmoothFields<N>(f, nx, ny, nz, alpha, beta3D, SmoothRegion::Shell,
                          solverStream_);
     } else {
-      exchangeAndFill(ghosts, pin, N, true);
+      exchangeAndFill(G, pin, N, true);
       gpuSmoothFields<N>(f, nx, ny, nz, alpha, beta3D, SmoothRegion::All,
                          solverStream_);
     }
-    fix(pout);
+    if constexpr (G == GhostSet::ENodeSmooth)
+      bc_.rowValues(f.out, solverStream_);
     in = out;
+    out = in == scratch ? dst : scratch;
   }
-  if (in[0] != dst[0])
+  // An odd in-place pass ended in scratch. The queued work holds the device
+  // addresses, so exchanging the two owners needs no stream synchronisation.
+  if (in == scratch)
     for (int c = 0; c < N; c++)
-      gpuEq(dst[c]->devPtr(), in[c]->devPtr(), (size_t)nx * ny * nz,
-            solverStream_);
-}
-
-template <EMfields3D::HaloMode M, int N>
-void EMfields3D::gpuSmoothInPlace(GPUFieldArray3* const a[N], GhostSet ghosts) {
-  if (!smoothingOn())
-    return;
-  const int* e = bc_.extents(ghosts);
-  const int nx = e[0], ny = e[1], nz = e[2];
-  // The node-sized work arrays also hold the smaller cell grid. The pass
-  // indexes the active region with nx, ny and nz.
-  GPUFieldArray3* const scratch[3] = {&d_temp2X, &d_temp2Y, &d_temp2Z};
-  gpuSmoothPasses<M, N>(a, a, scratch, nx, ny, nz, ghosts,
-                        [](cudaSolverType* const*) {});
-}
-
-template <EMfields3D::HaloMode M>
-void EMfields3D::gpuSmoothE(GPUFieldArray3* const src[3],
-                            GPUFieldArray3* const dst[3]) {
-  profiling::Range range(profiling::Region::SmoothE);
-  // Every physical face continues every component evenly about the face node
-  // (GhostSet::ENodeSmooth); the values of the identity rows (conductor E_t,
-  // inflow E0) are restored after each pass
-  GPUFieldArray3* const scratch[3] = {&d_tempX, &d_tempY, &d_tempZ};
-  gpuSmoothPasses<M, 3>(
-      src, dst, scratch, nxn, nyn, nzn, GhostSet::ENodeSmooth,
-      [&](cudaSolverType* const* out) { bc_.rowValues(out, solverStream_); });
+      dst[c]->swap(*scratch[c]);
 }
 
 // =========================================================================
@@ -697,52 +650,60 @@ template <EMfields3D::HaloMode M>
 void EMfields3D::gpuMaxwellImage(cudaSolverType* d_im,
                                  cudaSolverType* d_vector) {
   profiling::Range range(profiling::Region::MaxwellImage);
-  const Grid* grid = &get_grid();
-  const double _invdx = grid->get_invdx();
-  const double _invdy = grid->get_invdy();
-  const double _invdz = grid->get_invdz();
+  applyMaxwellImage<M, false>(d_im, d_vector);
+}
+
+void EMfields3D::gpuMaxwellImageLocal(cudaSolverType* d_im,
+                                      cudaSolverType* d_vector) {
+  applyMaxwellImage<HaloMode::Blocking, true>(d_im, d_vector);
+}
+
+template <EMfields3D::HaloMode M, bool Local>
+void EMfields3D::applyMaxwellImage(cudaSolverType* d_im,
+                                   cudaSolverType* d_vector) {
+  const auto inv = inverseSpacing(get_grid());
   const MaxwellImageBoxes& box = imageBoxes_;
   if constexpr (M == HaloMode::Overlap) {
     // without split the shell and interior lists are empty
     if (!box.split) {
-      cerr << "ERROR: gpuMaxwellImage<Overlap> on a subdomain that does not "
-              "split (see MaxwellImageBoxes::split)"
-           << endl;
+      std::fputs("ERROR: gpuMaxwellImage<Overlap> on a subdomain that does "
+                 "not split (see MaxwellImageBoxes::split)\n",
+                 stderr);
       MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
       std::abort();
     }
   }
 
-  // The 10 cell arrays: the 9 gradients of Ex, Ey, Ez and div(μ·E)
-  cudaSolverType* cp[10];
-  operatorCells(cp);
-  GPUFieldArray3* En[3] = {&d_vectX, &d_vectY, &d_vectZ};
-  GPUFieldArray3* Dn[3] = {&d_Dx, &d_Dy, &d_Dz};
-
+  MaxwellImageFields fields{
+      {d_tempXC.devPtr(), d_tempYC.devPtr(), d_tempZC.devPtr(), d_divC.devPtr(),
+       d_poissonTemp.devPtr(), d_poissonIm.devPtr(), d_divBwork.devPtr(),
+       d_divE_work.devPtr(), d_tempC.devPtr(), d_divD.devPtr()},
+      {d_vectX.devPtr(), d_vectY.devPtr(), d_vectZ.devPtr()},
+      {d_Dx.devPtr(), d_Dy.devPtr(), d_Dz.devPtr()},
+      nyn,
+      nzn,
+      diffScale(inv[0], inv[1], inv[2])};
+  auto& cp = fields.cells;
+  constexpr int count = MaxwellCells::count;
+  auto outflowGhostNodes = [&](cudaSolverType* const a[3]) {
+    bc_.layers(LayerSet::OutflowNodes, a[0], a[1], a[2], solverStream_);
+  };
   // each stage launches a PointList of imageBoxes_ (built once)
   auto mudot = [&](const PointList& points) {
     gpuMUdot(d_Dx, d_Dy, d_Dz, d_vectX, d_vectY, d_vectZ, points);
   };
   auto cellOps = [&](const PointList& points) {
-    gpuMaxwellLocalCenterOps(
-        cp[0], cp[1], cp[2], cp[3], cp[4], cp[5], cp[6], cp[7], cp[8], cp[9],
-        d_vectX.devPtr(), d_vectY.devPtr(), d_vectZ.devPtr(), d_Dx.devPtr(),
-        d_Dy.devPtr(), d_Dz.devPtr(), nxc, nyc, nzc, _invdx, _invdy, _invdz,
-        bc_.imageWalls(), points, solverStream_);
+    gpuMaxwellLocalCenterOps(fields, bc_.imageWalls(), points, solverStream_);
   };
-  // node level, straight into the Krylov image
   auto nodeOps = [&](const PointList& points, const CellIndex& index) {
-    gpuMaxwellLocalNodeFused(
-        d_im, cp[0], cp[1], cp[2], cp[3], cp[4], cp[5], cp[6], cp[7], cp[8],
-        cp[9], d_vectX.devPtr(), d_vectY.devPtr(), d_vectZ.devPtr(),
-        d_Dx.devPtr(), d_Dy.devPtr(), d_Dz.devPtr(), nxn, nyn, nzn, _invdx,
-        _invdy, _invdz, delt * delt, points, index, solverStream_);
+    gpuMaxwellLocalNodeFused(d_im, fields, delt * delt, points, index,
+                             solverStream_);
   };
   // Krylov → physical space; outflow faces: zero-gradient ghost nodes (the
   // cell stencils include their ghost cell planes)
-  gpuSolver2Phys3(d_vectX.devPtr(), d_vectY.devPtr(), d_vectZ.devPtr(),
-                  d_vector, nxn, nyn, nzn, solverStream_);
-  outflowGhostNodes(En);
+  gpuSolver2Phys3(fields.E[0], fields.E[1], fields.E[2], d_vector, nxn, nyn,
+                  nzn, solverStream_);
+  outflowGhostNodes(fields.E);
 
   // The exchange of the cell arrays fills the ghost cells of the physical
   // faces too (GhostSet::OpCells): the gradients 0 and div D a copy, an
@@ -752,24 +713,29 @@ void EMfields3D::gpuMaxwellImage(cudaSolverType* d_im,
     // The D the cell shells read, then the cell arrays the exchange sends,
     // one launch each (with a flat axis: both whole)
     mudot(box.mudotShells);
-    outflowGhostNodes(Dn);
+    outflowGhostNodes(fields.D);
     cellOps(box.cellShells);
-    bc_.outflowGhostRows(cp, 10, solverStream_);
-    beginExchange(GhostSet::OpCells, cp, 10);
+    bc_.outflowGhostRows(cp, count, solverStream_);
+    beginExchange(GhostSet::OpCells, cp, count);
     // The interior, queued before the host completes the MPI in
     // EndExchange: it runs while the exchange is in flight
     mudot(box.mudotInterior);
     cellOps(box.cellInterior);
     nodeOps(box.nodeInterior, box.splitCellIndex);
     // The nodes next to the faces read the exchanged ghost cells
-    endExchangeAndFill(GhostSet::OpCells, cp, 10);
+    endExchangeAndFill(GhostSet::OpCells, cp, count);
     nodeOps(box.nodeShells, box.splitCellIndex);
   } else {
     mudot(box.mudot);
-    outflowGhostNodes(Dn);
+    outflowGhostNodes(fields.D);
     cellOps(box.cells);
-    bc_.outflowGhostRows(cp, 10, solverStream_);
-    exchangeAndFill(GhostSet::OpCells, cp, 10);
+    if constexpr (Local) {
+      // Zero neighbour ghosts, keeping the conductor image for normal rows.
+      bc_.fill(GhostSet::OpCellsLocal, cp, count, solverStream_);
+    } else {
+      bc_.outflowGhostRows(cp, count, solverStream_);
+      exchangeAndFill(GhostSet::OpCells, cp, count);
+    }
     nodeOps(box.nodes, box.cellIndex);
   }
   // the identity rows of the face nodes (one launch): a conductor's E_t, the
@@ -784,146 +750,40 @@ template void
 EMfields3D::gpuMaxwellImage<EMfields3D::HaloMode::Overlap>(cudaSolverType*,
                                                            cudaSolverType*);
 
-// =========================================================================
-//  gpuMaxwellImageLocal:  communication-free  im = A * vector
-//
-//  Computes a local approximation to gpuMaxwellImage:
-//    • NO MPI communication  (halo exchanges skipped)
-//    • Ghost cells are 0, except the image ghost cells of conductor faces
-//    • The boundary rows of the full image
-//
-//  Intended for use as a GPU-local preconditioner in FGMRES.
-//
-//  Pipeline:
-//    1. gpuSolver2Phys3         — unpack Krylov → vectX/Y/Z
-//    2. gpuMUdot                — D = μ̂·E  (all species, one kernel)
-//    3. gpuMaxwellLocalCenterOps — fused 3×gradN2C + divN2C
-//       FieldBoundary::fill     — their ghost cells (GhostSet::OpCellsLocal)
-//    4. gpuMaxwellLocalNodeFused — fused 3×divC2N + gradC2N
-//                                  + arithmetic + Krylov packing → d_im
-//    5. gpuBoundaryRows          — the identity rows (a conductor's E_t,
-//                                  open inflow faces) written into d_im
-//
-//  Scratch arrays: those of the full image (vectX/Y/Z, Dx/y/z, operatorCells).
-//  Every value read is written first: the stencils write the cells of the
-//  image, the ghost fill every ghost cell (no array is zeroed).
-// =========================================================================
-
-void EMfields3D::gpuMaxwellImageLocal(cudaSolverType* d_im,
-                                      cudaSolverType* d_vector) {
-  const Grid* grid = &get_grid();
-  const double _invdx = grid->get_invdx();
-  const double _invdy = grid->get_invdy();
-  const double _invdz = grid->get_invdz();
-  cudaSolverType* cp[10];
-  operatorCells(cp);
-
-  // ---- Step 1: Krylov → physical space ----
-  gpuSolver2Phys3(d_vectX.devPtr(), d_vectY.devPtr(), d_vectZ.devPtr(),
-                  d_vector, nxn, nyn, nzn, solverStream_);
-
-  // ---- Step 2: MUdot: D = μ̂·E ----
-  // Purely local (no communication), loops over species internally.
-  // Outflow faces: zero-gradient ghost nodes of E and D for their ghost cell
-  // planes, whose ghost rows are 0 like every other ghost cell here.
-  GPUFieldArray3* En[3] = {&d_vectX, &d_vectY, &d_vectZ};
-  GPUFieldArray3* Dn[3] = {&d_Dx, &d_Dy, &d_Dz};
-  outflowGhostNodes(En);
-  gpuMUdot(d_Dx, d_Dy, d_Dz, d_vectX, d_vectY, d_vectZ, imageBoxes_.mudot);
-  outflowGhostNodes(Dn);
-
-  // ---- Step 3: Fused center-level operations ----
-  // Computes 3×gradN2C(Ex,Ey,Ez) → 9 center arrays
-  //        + divN2C(Dx,Dy,Dz)    → 1 center array
-  // in a single kernel launch, on the cells of the full image.
-  gpuMaxwellLocalCenterOps(
-      cp[0], cp[1], cp[2], cp[3], cp[4], cp[5], cp[6], cp[7], cp[8], cp[9],
-      d_vectX.devPtr(), d_vectY.devPtr(), d_vectZ.devPtr(), d_Dx.devPtr(),
-      d_Dy.devPtr(), d_Dz.devPtr(), nxc, nyc, nzc, _invdx, _invdy, _invdz,
-      bc_.imageWalls(), imageBoxes_.cells, solverStream_);
-
-  // ---- Step 3b: the ghost cells, no exchange (GhostSet::OpCellsLocal) ----
-  // Every ghost cell 0, the neighbours' too, except on a conductor face: the
-  // image ghost cells of the full image, which give the face nodes their
-  // normal row.  The stencils wrote every other cell (step 3).
-  bc_.fill(GhostSet::OpCellsLocal, cp, 10, solverStream_);
-
-  // ---- Step 4: Fused node-level operations + Krylov packing ----
-  // For each interior node:
-  //   lapX = divC2N(grad(Ex))       — from 3 center arrays
-  //   lapY = divC2N(grad(Ey))       — from 3 center arrays
-  //   lapZ = divC2N(grad(Ez))       — from 3 center arrays
-  //   gdivX/Y/Z = gradC2N(div(D))  — from 1 center array
-  //   im = delt²·(-lap - gdiv) + D + E
-  // Output is packed into Krylov space; the boundary rows follow.
-  gpuMaxwellLocalNodeFused(d_im, cp[0], cp[1], cp[2], cp[3], cp[4], cp[5],
-                           cp[6], cp[7], cp[8], cp[9], d_vectX.devPtr(),
-                           d_vectY.devPtr(), d_vectZ.devPtr(), d_Dx.devPtr(),
-                           d_Dy.devPtr(), d_Dz.devPtr(), nxn, nyn, nzn, _invdx,
-                           _invdy, _invdz, delt * delt, imageBoxes_.nodes,
-                           imageBoxes_.cellIndex, solverStream_);
-
-  // Boundary rows as in the full image, written into the Krylov image
-  gpuBoundaryRows(d_im);
-}
-
-void EMfields3D::operatorCells(cudaSolverType* cp[10]) {
-  GPUFieldArray3* const cell[10] = {
-      &d_tempXC,    &d_tempYC,   &d_tempZC,    &d_divC,  &d_poissonTemp,
-      &d_poissonIm, &d_divBwork, &d_divE_work, &d_tempC, &d_divD};
-  for (int a = 0; a < 10; a++)
-    cp[a] = cell[a]->devPtr();
-}
-
 void EMfields3D::gpuBoundaryRows(cudaSolverType* d_im) {
   const cudaSolverType* const v[3] = {d_vectX.devPtr(), d_vectY.devPtr(),
                                       d_vectZ.devPtr()};
   bc_.imageRows(d_im, v, solverStream_);
 }
 
-void EMfields3D::outflowGhostNodes(GPUFieldArray3* const a[3]) {
-  bc_.layers(LayerSet::OutflowNodes, a[0]->devPtr(), a[1]->devPtr(),
-             a[2]->devPtr(), solverStream_);
-}
-
 // =========================================================================
 //  GPU Chebyshev: estimate λ_max via power iteration (Rayleigh quotient)
 // =========================================================================
 
-cudaSolverType EMfields3D::gpuEstimateMaxEigenvalue(
-    void (EMfields3D::*GpuImage)(cudaSolverType*, cudaSolverType*), int n,
-    int nIter, MPI_Comm fieldcomm) {
-  const auto [d_chebY, d_chebW, d_chebZ, d_chebTmp] = reserveVectors(cheb_, n);
+cudaSolverType EMfields3D::gpuEstimateMaxEigenvalue(GpuImageFn GpuImage, int n,
+                                                    int nIter,
+                                                    MPI_Comm fieldcomm) {
+  const auto work = reserveVectors(cheb_, n);
+  auto* v = work[0];
+  auto* w = work[1];
 
   profiling::Range range(profiling::Region::EigenvalueEstimate);
-  // Initialize v = 1/sqrt(n) (uniform vector)
-  gpuEqValue(d_chebY, 1.0 / sqrt((double)n), n, solverStream_);
+  // Give each rank equal weight, including with unequal local row counts.
+  int ranks;
+  MPI_Comm_size(fieldcomm, &ranks);
+  gpuEqValue(v, 1.0 / sqrt(double(n) * ranks), n, solverStream_);
 
   double lambda = 0.0;
-  for (int iter = 0; iter < nIter; iter++) {
-    // w = A(v)
-    (this->*GpuImage)(d_chebTmp, d_chebY);
-
-    // Rayleigh quotient: λ = (v, w) / (v, v)
-    // Since v is normalized, (v,v) ≈ local_sum; need global via MPI
-    gpuDot_async(d_chebY, d_chebTmp, n, d_blasScratch, &h_gmresReduceLocal[0],
-                 solverStream_);
-    gpuNorm2_async(d_chebTmp, n, d_blasScratch, &h_gmresReduceLocal[1],
-                   solverStream_);
-    double globalBuf[2];
-    krylovSum(h_gmresReduceLocal, globalBuf, 2, solverStream_, fieldcomm);
-
-    double vw = globalBuf[0]; // (v, Av)
-    double ww = globalBuf[1]; // ||Av||²
-
-    if (ww < 1e-30)
+  for (int iter = 0; iter < nIter; ++iter) {
+    (this->*GpuImage)(w, v);
+    double global[2];
+    krylovDotNorm(w, v, n, 0, global, fieldcomm);
+    if (global[1] < 1e-30)
       break;
-    lambda = vw; // since v is normalized: (v,v) = 1 globally → λ = (v,Av)
-
-    // v = w / ||w||
-    gpuScaleCopy(d_chebY, d_chebTmp, 1.0 / sqrt(ww), n, solverStream_);
+    lambda = global[0]; // (v, A v), with (v, v) = 1 globally
+    if (iter + 1 < nIter)
+      gpuScaleCopy(v, w, 1.0 / sqrt(global[1]), n, solverStream_);
   }
-
   return lambda;
 }
 
@@ -939,91 +799,51 @@ cudaSolverType EMfields3D::gpuEstimateMaxEigenvalue(
 //  instead uses -L and negates its result.)
 // =========================================================================
 
-void EMfields3D::gpuChebyshevSolve(
-    cudaSolverType* d_x, int n, cudaSolverType* d_b,
-    void (EMfields3D::*GpuImage)(cudaSolverType*, cudaSolverType*), int maxIter,
-    cudaSolverType eigMin, cudaSolverType eigMax, MPI_Comm fieldcomm) {
+void EMfields3D::gpuChebyshevSolve(cudaSolverType* d_x, int n,
+                                   cudaSolverType* d_b, GpuImageFn image,
+                                   int maxIter, cudaSolverType eigMin,
+                                   cudaSolverType eigMax, MPI_Comm fieldcomm) {
+  // The upper bound may have just been estimated with the current fields.
+  const iPic3D::ChebyshevInterval interval(eigMin, eigMax);
+  if (maxIter < 1 || !(eigMin > 0) || !interval.usable()) {
+    if (get_vct().getCartesian_rank() == 0)
+      cerr << "ERROR: invalid Maxwell Chebyshev interval [" << eigMin << ", "
+           << eigMax << "] or step count " << maxIter << endl;
+    MPI_Abort(fieldcomm, EXIT_FAILURE);
+    std::abort();
+  }
+  auto [y, r0, z, tmp] = reserveVectors(cheb_, n);
+  const double initial_error =
+      trueResidual(r0, d_b, d_x, tmp, n, fieldcomm, image);
   const VirtualTopology3D* vct = &get_vct();
-
-  const auto [d_chebY, d_chebW, d_chebZ, d_chebTmp] = reserveVectors(cheb_, n);
-
-  // ---- Chebyshev parameters ----
-  double theta = (eigMin + eigMax) * 0.5;
-  double delta = (eigMax - eigMin) * 0.5;
-  double sigma = theta / delta;
-
-  double rhoOld = 1.0 / sigma;
-  double rho = 1.0 / (2.0 * sigma - rhoOld);
-
-  // ---- Compute residual r₀ = b - A·x₀ ----
-  // Store r₀ in d_chebW (temporary).  d_chebTmp is used for A·x₀.
-  (this->*GpuImage)(d_chebTmp, d_x);                    // tmp = A·x₀
-  gpuSubRes(d_chebW, d_b, d_chebTmp, n, solverStream_); // w = b - A·x₀ = r₀
-
-  // ---- Print the initial residual norm ----
-  gpuNorm2_async(d_chebW, n, d_blasScratch, &h_gmresReduceLocal[0],
-                 solverStream_);
-  double globalNorm;
-  krylovSum(h_gmresReduceLocal, &globalNorm, 1, solverStream_, fieldcomm);
-  double initial_error = sqrt(globalNorm);
   if (vct->getCartesian_rank() == 0)
     printf("  [Chebyshev] Initial residual: %g  (eigMin=%.4g, eigMax=%.4g, %d "
            "steps)\n",
            initial_error, eigMin, eigMax, maxIter);
 
-  // Pointer aliasing for the Chebyshev recurrence:
-  //   d_r0  = d_chebW   (residual, read-only after step 0)
-  //   pY/pZ = d_chebY/Z (current/previous iterate, rotated via std::swap)
-  //   pAy   = d_chebTmp (operator output A(y), always this buffer)
-  // stepN writes w into pZ in-place (element-wise kernel, safe aliasing),
-  // then swap(pZ, pY) rotates: new_z = old_y, new_y = w.
-
-  double* d_r0 = d_chebW;  // residual (read-only after this)
-  double* pY = d_chebY;    // current iterate
-  double* pZ = d_chebZ;    // previous iterate
-  double* pAy = d_chebTmp; // operator output A(.) — always this buffer
-
-  // ---- Step 0+1: z = r0/theta,  y = f(r0, A(r0)) ----
-  {
-    profiling::Range iteration(profiling::Region::KrylovIteration, 0);
-    (this->*GpuImage)(pAy, d_r0); // Ay = A(r0)
-    gpuChebyshevStep1(pY, pZ, d_r0, pAy, theta, delta, rho, n, solverStream_);
+  if (interval.single()) {
+    gpuAddscale(1.0 / interval.theta, d_x, r0, n, solverStream_);
+  } else {
+    ChebyshevIteration it(interval);
+    {
+      profiling::Range iteration(profiling::Region::KrylovIteration, 0);
+      (this->*image)(tmp, r0);
+      gpuChebyshevStep1(y, z, r0, tmp, interval.theta, interval.delta, it.rho,
+                        n, solverStream_);
+    }
+    for (int step = 1; step < maxIter; ++step) {
+      profiling::Range iteration(profiling::Region::KrylovIteration, step);
+      it.advance();
+      (this->*image)(tmp, y);
+      // Overwrite the previous iterate, then rotate the two buffers.
+      gpuChebyshevStepN(z, y, z, r0, tmp, interval.delta, it.sigma, it.rho,
+                        it.previous, n, solverStream_);
+      std::swap(z, y);
+    }
+    gpuAddscale(1.0, d_x, y, n, solverStream_);
   }
-  // Now: pY = y₁,  pZ = z₀ = r0/theta
-
-  // ---- Steps 2..maxIter ----
-  for (int step = 2; step <= maxIter; step++) {
-    profiling::Range iteration(profiling::Region::KrylovIteration, step - 1);
-    rhoOld = rho;
-    rho = 1.0 / (2.0 * sigma - rhoOld);
-
-    // Ay = A(y)
-    (this->*GpuImage)(pAy, pY);
-
-    // stepN overwrites pZ in-place (element-wise, safe) then swap rotates
-    gpuChebyshevStepN(pZ, // output: overwrite z in-place with w
-                      pY, pZ, d_r0, pAy, delta, sigma, rho, rhoOld, n,
-                      solverStream_);
-
-    // Rotate: old_z now holds w.  We need z←y, y←w.
-    // After writing w into pZ:  pZ has w, pY has old y.
-    // We want: new_z = old_y, new_y = w.
-    // So: swap(pZ, pY) → pZ = old_y, pY = w.  ✓
-    std::swap(pZ, pY);
-  }
-
-  // ---- Apply correction: x = x₀ + y  (y ≈ A⁻¹·r₀) ----
-  // The Chebyshev iteration solves A·y = r₀, giving y ≈ A⁻¹·r₀.
-  // x_new = x₀ + y = x₀ + A⁻¹·(b - A·x₀)
-  gpuAddscale(1.0, d_x, pY, n, solverStream_);
-
-  // ---- Print final residual ----
-  (this->*GpuImage)(pAy, d_x);
-  gpuSubRes(d_chebW, d_b, pAy, n, solverStream_);
-  gpuNorm2_async(d_chebW, n, d_blasScratch, &h_gmresReduceLocal[0],
-                 solverStream_);
-  krylovSum(h_gmresReduceLocal, &globalNorm, 1, solverStream_, fieldcomm);
-  double final_error = sqrt(globalNorm);
+  const double final_error =
+      trueResidual(r0, d_b, d_x, tmp, n, fieldcomm, image);
   if (vct->getCartesian_rank() == 0)
     printf("  [Chebyshev] Final residual: %g  (reduction: %.2e)\n", final_error,
            final_error / (initial_error + 1e-30));
@@ -1035,23 +855,19 @@ void EMfields3D::gpuChebyshevSolve(
 
 void EMfields3D::gpuMaxwellSource(cudaSolverType* d_bkrylov, int cycle) {
   profiling::Range range(profiling::Region::MaxwellSource);
-  const Collective* col = &get_col();
-  const VirtualTopology3D* vct = &get_vct();
   const Grid* grid = &get_grid();
-  double _invdx = grid->get_invdx();
-  double _invdy = grid->get_invdy();
-  double _invdz = grid->get_invdz();
+  const double _invdx = grid->get_invdx();
+  const double _invdy = grid->get_invdy();
+  const double _invdz = grid->get_invdz();
+  const size_t nodeSize = _grid.sizes().nodes();
 
-  size_t nodeSize = _grid.sizes().nodes();
-  size_t centSize = _grid.sizes().cells();
-
-  // Zero work arrays (batched) — tempC is centSize, others are nodeSize
-  d_tempC.setAll(0.0, solverStream_);
-  cudaSolverType* zptrs2[9] = {
-      d_tempX.devPtr(),  d_tempY.devPtr(),  d_tempZ.devPtr(),
-      d_tempXN.devPtr(), d_tempYN.devPtr(), d_tempZN.devPtr(),
-      d_temp2X.devPtr(), d_temp2Y.devPtr(), d_temp2Z.devPtr()};
-  gpuSetAll0_N(zptrs2, 9, nodeSize, solverStream_);
+  // Curl and gradient only write interior nodes. The current scale-copy
+  // overwrites all of temp2.
+  cudaSolverType* stencilFields[] = {d_tempX.devPtr(),  d_tempY.devPtr(),
+                                     d_tempZ.devPtr(),  d_tempXN.devPtr(),
+                                     d_tempYN.devPtr(), d_tempZN.devPtr()};
+  gpuSetAll0_N(stencilFields, std::size(stencilFields), nodeSize,
+               solverStream_);
 
   // No halo exchange of Bc: its ghost cells hold the neighbours' final values
   // (gpuCalculateB exchanges the treated cells, gpuSolverSyncH2D once at
@@ -1106,6 +922,7 @@ void EMfields3D::gpuMaxwellSource(cudaSolverType* d_bkrylov, int cycle) {
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
   if (gpuCycleDiagnosticsSourceCycle(cycle)) {
+    const auto* vct = &get_vct();
     // Only interior nodes enter the Krylov RHS.  Scratch ghost layers from
     // curl/grad stencils are intentionally excluded from this comparison.
     const GPUCycleDiagnosticRegion rhsRegion = {
@@ -1167,19 +984,6 @@ void EMfields3D::gpuMaxwellSource(cudaSolverType* d_bkrylov, int cycle) {
   gpuPhys2Solver3(d_bkrylov, d_tempX.devPtr(), d_tempY.devPtr(),
                   d_tempZ.devPtr(), nxn, nyn, nzn, solverStream_);
 }
-
-// =========================================================================
-//  GPU GMRES:  restarted GMRES(m) on device Krylov vectors
-//
-//  Performance-critical design choices:
-//    • All host-side small arrays (H, g, cs, sn, y, reduction buffers)
-//      are PINNED and PERSISTENT — allocated once in gpuSolverAllocate().
-//    • D→H reduction copies use async memcpy into pinned memory.
-//    • Stream syncs are batched: ONE sync per Arnoldi step (before
-//      MPI_Allreduce) plus ONE for the post-ortho norm.
-//    • Device workspace (V, w) is allocated persistently in
-//    gpuSolverAllocate().
-// =========================================================================
 
 // A NaN or Inf residual means the field or the operator is no longer finite:
 // stop instead of iterating to max_iter and applying the result.
@@ -1252,431 +1056,188 @@ void EMfields3D::stopForSolverFailure(const std::string& reason) const {
   std::abort(); // not reached
 }
 
-// Returns ||b|| and whether the true residual fell below tol * ||r0|| within
-// max_iter restarts.  A warm start with ||r0|| <= tol ||b|| is kept without
-// iterating, as in the CPU GMRES; without this exit an exact warm start (r0
-// at round-off) could never reach tol ||r0||.
-static EMfields3D::KrylovSolveStatus
-gpuGMRES_impl(EMfields3D* field,
-              void (EMfields3D::*GpuImage)(cudaSolverType*, cudaSolverType*),
-              cudaSolverType* d_x, int n, cudaSolverType* d_b, int m,
-              int max_iter, cudaSolverType tol, cudaSolverType* d_scratch,
-              cudaSolverType* const d_gmresV, cudaSolverType* const d_gmresW,
-              const size_t gmresVAlloc, MPI_Comm fieldcomm, cudaStream_t stream,
-              // Persistent PINNED host buffers (from EMfields3D members)
-              cudaSolverType* h_reduceLocal, cudaSolverType* h_reduceGlobal,
-              cudaSolverType* H,  // [mp1 * m]
-              cudaSolverType* g,  // [mp1]
-              cudaSolverType* cs, // [m]
-              cudaSolverType* sn, // [m]
-              cudaSolverType* y)  // [mp1]
-{
-  const int mp1 = m + 1;
-  const size_t requiredV = static_cast<size_t>(mp1) * n;
-
-  // GMRES workspace is allocated persistently in gpuSolverAllocate().
-  if (!d_gmresV || !d_gmresW || gmresVAlloc < requiredV) {
-    eprintf("Persistent GPU GMRES workspace too small: allocated %zu, required "
-            "%zu",
-            gmresVAlloc, requiredV);
-    abort();
-  }
-
-  // r = b - A*x  →  V[0]
-  (field->*GpuImage)(d_gmresW, d_x);     // w = A*x
-  gpuEq(d_gmresV, d_b, n, stream);       // V[0] = b
-  gpuSub(d_gmresV, d_gmresW, n, stream); // V[0] = b - A*x
-
-  // ||r||₂  (async D→H into pinned buffer, one sync)
-  gpuNorm2_async(d_gmresV, n, d_scratch, &h_reduceLocal[0], stream);
-  double initial_error;
-  krylovSum(&h_reduceLocal[0], &initial_error, 1, stream, fieldcomm);
-  initial_error = sqrt(initial_error);
-  gmresCheckFinite(initial_error, "GMRES", 0);
-
-  // ||b||: printed, and returned for the field-solver guard
-  gpuNorm2_async(d_b, n, d_scratch, &h_reduceLocal[0], stream);
-  double normb;
-  krylovSum(&h_reduceLocal[0], &normb, 1, stream, fieldcomm);
-  EMfields3D::KrylovSolveStatus status;
-  status.normB = sqrt(normb);
-  if (initial_error < 1e-30)
-    return status;
-
-  int gmresRank;
-  MPI_Comm_rank(fieldcomm, &gmresRank);
-  if (gmresRank == 0)
-    printf("Initial residual: %g norm b vector (source) = %g\n", initial_error,
-           status.normB);
-  if (initial_error <= tol * status.normB) {
-    if (gmresRank == 0)
-      printf("GMRES converged without iterations: initial residual / norm b "
-             "= %g\n",
-             initial_error / status.normB);
-    return status;
-  }
-
-  gpuScale(d_gmresV, 1.0 / initial_error, n, stream);
-  double error = initial_error;
-
-  for (int restart = 0; restart < max_iter; restart++) {
-    // Zero persistent host arrays
-    memset(H, 0, (size_t)mp1 * m * sizeof(cudaSolverType));
-    memset(g, 0, mp1 * sizeof(cudaSolverType));
-    memset(cs, 0, m * sizeof(cudaSolverType));
-    memset(sn, 0, m * sizeof(cudaSolverType));
-    g[0] = error;
-    int kEnd = m - 1;
-
-    for (int k = 0; k < m; k++) {
-      profiling::Range iteration(profiling::Region::KrylovIteration,
-                                 restart * m + k);
-      // w = A * V[k]
-      (field->*GpuImage)(d_gmresW, d_gmresV + (size_t)k * n);
-
-      // ---- Batched Arnoldi: fuse all k+1 dot products + norm² ----
-      // ONE kernel launch → ONE async D→H copy → ONE sync → ONE MPI_Allreduce
-      gpuBatchedDotNorm(d_gmresW, d_gmresV, (size_t)n, k, (size_t)n, d_scratch,
-                        stream);
-      cudaErrChk(cudaMemcpyAsync(h_reduceLocal, d_scratch,
-                                 (k + 2) * sizeof(cudaSolverType),
-                                 cudaMemcpyDeviceToHost, stream));
-      krylovSum(h_reduceLocal, h_reduceGlobal, k + 2, stream, fieldcomm);
-
-      // Store H[j][k]; w -= sum_j h_jk V[j] in one pass
-      for (int j = 0; j <= k; j++)
-        H[j * m + k] = h_reduceGlobal[j];
-      gpuSubCombination(d_gmresW, d_gmresV, (size_t)n, k + 1, (size_t)n,
-                        h_reduceGlobal, stream);
-
-      // H[k+1][k] = ||w_perp||  (post-orthogonalisation norm)
-      // Async D→H, single sync
-      gpuNorm2_async(d_gmresW, n, d_scratch, &h_reduceLocal[0], stream);
-      double global_wNorm;
-      krylovSum(&h_reduceLocal[0], &global_wNorm, 1, stream, fieldcomm);
-      H[(k + 1) * m + k] = sqrt(global_wNorm);
-
-      // Re-orthogonalise when the projections cancelled ||w|| down to
-      // round-off of its pre-orthogonalisation norm
-      double av = sqrt(h_reduceGlobal[k + 1]); // pre-ortho ||w||
-      const double delta = 0.001;
-      if (av + delta * H[(k + 1) * m + k] == av) {
-        for (int j = 0; j <= k; j++) {
-          gpuDot_async(d_gmresW, d_gmresV + (size_t)j * n, n, d_scratch,
-                       &h_reduceLocal[0], stream);
-          double htmp;
-          krylovSum(&h_reduceLocal[0], &htmp, 1, stream, fieldcomm);
-          H[j * m + k] += htmp;
-          gpuAddscale(-htmp, d_gmresW, d_gmresV + (size_t)j * n, n, stream);
-        }
-        gpuNorm2_async(d_gmresW, n, d_scratch, &h_reduceLocal[0], stream);
-        krylovSum(&h_reduceLocal[0], &global_wNorm, 1, stream, fieldcomm);
-        H[(k + 1) * m + k] = sqrt(global_wNorm);
-      }
-
-      // V[k+1] = w / H[k+1][k]
-      if (H[(k + 1) * m + k] > 1e-30)
-        gpuScaleCopy(d_gmresV + (size_t)(k + 1) * n, d_gmresW,
-                     1.0 / H[(k + 1) * m + k], n, stream);
-      else
-        gpuEq(d_gmresV + (size_t)(k + 1) * n, d_gmresW, n, stream);
-
-      // Apply previous Givens rotations
-      for (int j = 0; j < k; j++) {
-        double h0 = H[j * m + k];
-        double h1 = H[(j + 1) * m + k];
-        H[j * m + k] = cs[j] * h0 + sn[j] * h1;
-        H[(j + 1) * m + k] = -sn[j] * h0 + cs[j] * h1;
-      }
-
-      // Compute new Givens rotation
-      double h_kk = H[k * m + k];
-      double h_k1k = H[(k + 1) * m + k];
-      double r_val = sqrt(h_kk * h_kk + h_k1k * h_k1k);
-      cs[k] = h_kk / r_val;
-      sn[k] = h_k1k / r_val;
-      H[k * m + k] = r_val;
-      H[(k + 1) * m + k] = 0.0;
-
-      double g_k = g[k];
-      g[k] = cs[k] * g_k;
-      g[k + 1] = -sn[k] * g_k;
-
-      error = fabs(g[k + 1]);
-
-      if (error / initial_error < tol) {
-        kEnd = k;
-        break; // Givens suggests convergence — verify with true residual
-      }
-    } // end inner loop
-
-    // ---- Back-substitution and solution update ----
-    for (int i = kEnd; i >= 0; i--) {
-      y[i] = g[i];
-      for (int j = i + 1; j <= kEnd; j++)
-        y[i] -= H[i * m + j] * y[j];
-      y[i] /= H[i * m + i];
-    }
-    for (int j = 0; j <= kEnd; j++)
-      gpuAddscale(y[j], d_x, d_gmresV + (size_t)j * n, n, stream);
-
-    // ---- True residual check (the Arnoldi estimate can drift) ----
-    (field->*GpuImage)(d_gmresW, d_x);
-    gpuEq(d_gmresV, d_b, n, stream);
-    gpuSub(d_gmresV, d_gmresW, n, stream);
-
-    gpuNorm2_async(d_gmresV, n, d_scratch, &h_reduceLocal[0], stream);
-    krylovSum(&h_reduceLocal[0], &error, 1, stream, fieldcomm);
-    error = sqrt(error);
-    gmresCheckFinite(error, "GMRES", restart);
-
-    if (error / initial_error < tol) {
-      if (gmresRank == 0)
-        printf(
-            "GMRES converged at restart # %d; iteration #%d with error: %g\n",
-            restart, kEnd, error / initial_error);
-      return status;
-    }
-    gpuScale(d_gmresV, 1.0 / error, n, stream);
-  }
-  if (gmresRank == 0)
-    std::cout << "  [GMRES] WARNING: did not converge after " << max_iter
-              << " restarts, error: " << error / initial_error << std::endl;
-  status.converged = false;
-  return status;
-}
-
-// =========================================================================
-//  GPU FGMRES workspace: allocate Z only on first actual FGMRES use
-// =========================================================================
-
-void EMfields3D::gpuEnsureFGMRESWorkspace(int m, int n) {
-  if (m < 1 || m > krylov_.maxLength || n < 1 ||
+// Restarted GMRES, with optional right preconditioning (FGMRES).
+// Arnoldi always projects onto V. Only the image and solution update use Z.
+EMfields3D::KrylovSolveStatus
+EMfields3D::gpuKrylovSolve(cudaSolverType* x, int n, const cudaSolverType* b,
+                           const iPic3D::KrylovOptions& options, MPI_Comm comm,
+                           GpuImageFn image, PreconditionFn precondition,
+                           const char* label, const double* cleaningNorm) {
+  const int m = options.restartLength, maxRestarts = options.maxRestarts;
+  const double tol = options.tolerance;
+  if (!d_gmresV || !d_gmresW || m < 1 || m > krylov_.maxLength || n < 1 ||
       static_cast<size_t>(n) > krylov_.w ||
-      static_cast<size_t>(m) * n > krylov_.z) {
-    eprintf("Requested FGMRES workspace exceeds persistent sizing: requested "
-            "m=%d n=%d, at most m=%d and m*n=%zu",
-            m, n, krylov_.maxLength, krylov_.z);
+      static_cast<size_t>(m + 1) * n > krylov_.v ||
+      (precondition && static_cast<size_t>(m) * n > krylov_.z)) {
+    eprintf("Persistent GPU GMRES workspace too small for m=%d n=%d", m, n);
     abort();
   }
-  if (!d_fgmresZ)
-    cudaErrChk(cudaMalloc(&d_fgmresZ, krylov_.z * sizeof(cudaSolverType)));
-}
+  const bool cleaning = cleaningNorm != nullptr;
+  // Identity cleaning still uses the FGMRES tolerance and reporting rules.
+  const bool flexible = cleaning || precondition != nullptr;
+  const auto region = cleaning ? profiling::Region::CleaningIteration
+                               : profiling::Region::KrylovIteration;
+  const auto stream = solverStream_;
+  auto* V = d_gmresV;
+  auto* w = d_gmresW;
+  auto* local = h_gmresReduceLocal;
+  // Pack the active restart length into the persistent host workspace.
+  // The largest reduction writes m dot products and one squared norm.
+  auto* H = arnoldi_.data();
+  auto* g = H + m * m;
+  auto* cs = g + (m + 1);
+  auto* sn = cs + m;
+  auto* global = sn + m;
 
-// =========================================================================
-//  GPU FGMRES(m):  restarted right-preconditioned GMRES
-//
-//  Parameterised implementation shared by all FGMRES variants.
-//  Differs from gpuGMRES_impl by the Z basis (Z[k] = M⁻¹ V[k]); the
-//  solution update uses Z.
-// =========================================================================
-
-// Returns ||b|| and whether the true residual fell below tol * ||r0|| within
-// max_iter restarts; a warm start with ||r0|| <= tol ||b|| is kept, as in
-// gpuGMRES_impl.  zeroGuess: start from x = 0, without the image of x.
-static EMfields3D::KrylovSolveStatus
-gpuFGMRES_impl(EMfields3D* field,
-               void (EMfields3D::*GpuImage)(cudaSolverType*, cudaSolverType*),
-               void (EMfields3D::*GpuPrecond)(cudaSolverType*, cudaSolverType*),
-               cudaSolverType* d_x, int n, cudaSolverType* d_b, bool zeroGuess,
-               int m, int max_iter, cudaSolverType tol,
-               cudaSolverType* d_scratch, cudaSolverType* const d_gmresV,
-               cudaSolverType* const d_gmresW, const size_t gmresVAlloc,
-               cudaSolverType* const d_fgmresZ, const size_t fgmresZAlloc,
-               MPI_Comm fieldcomm, cudaStream_t stream,
-               cudaSolverType* h_reduceLocal, cudaSolverType* h_reduceGlobal,
-               cudaSolverType* H, cudaSolverType* g, cudaSolverType* cs,
-               cudaSolverType* sn, cudaSolverType* y, const char* label) {
-  // the iterations of the Maxwell solve (its block-Jacobi preconditioner)
-  // apart from those of the cleaning solves
-  const profiling::Region iterationRegion =
-      GpuPrecond == &EMfields3D::gpuBlockJacobiPrecond
-          ? profiling::Region::KrylovIteration
-          : profiling::Region::CleaningIteration;
-  const int mp1 = m + 1;
-  const size_t requiredV = static_cast<size_t>(mp1) * n;
-  const size_t requiredZ = static_cast<size_t>(m) * n;
-
-  // V[(m+1)*n] and w[n] are shared with GMRES and allocated persistently.
-  if (!d_gmresV || !d_gmresW || gmresVAlloc < requiredV) {
-    eprintf("Persistent GPU GMRES workspace too small: allocated %zu, required "
-            "%zu",
-            gmresVAlloc, requiredV);
-    abort();
-  }
-  if (!d_fgmresZ || fgmresZAlloc < requiredZ) {
-    eprintf("Persistent GPU FGMRES Z workspace too small: allocated %zu, "
-            "required %zu",
-            fgmresZAlloc, requiredZ);
-    abort();
-  }
-
-  // r = b - A*x → V[0]
-  if (zeroGuess) {
-    cudaErrChk(
-        cudaMemsetAsync(d_x, 0, (size_t)n * sizeof(cudaSolverType), stream));
-    gpuEq(d_gmresV, d_b, n, stream);
-  } else {
-    (field->*GpuImage)(d_gmresW, d_x);
-    gpuEq(d_gmresV, d_b, n, stream);
-    gpuSub(d_gmresV, d_gmresW, n, stream);
-  }
-
-  // ||r||₂
-  gpuNorm2_async(d_gmresV, n, d_scratch, &h_reduceLocal[0], stream);
-  double initial_error;
-  krylovSum(&h_reduceLocal[0], &initial_error, 1, stream, fieldcomm);
-  initial_error = sqrt(initial_error);
-  gmresCheckFinite(initial_error, label, 0);
-
-  // ||b||: printed, and returned for the field-solver guard (r0 = b with
-  // zeroGuess)
-  EMfields3D::KrylovSolveStatus status;
-  status.normB = initial_error;
-  if (!zeroGuess) {
-    gpuNorm2_async(d_b, n, d_scratch, &h_reduceLocal[0], stream);
-    double normb;
-    krylovSum(&h_reduceLocal[0], &normb, 1, stream, fieldcomm);
-    status.normB = sqrt(normb);
-  }
-  if (initial_error < 1e-30)
+  // Cleaning starts at zero. Its projected RHS was just measured by
+  // the round-off check, so r₀ = b needs neither an image nor a reduction.
+  if (cleaning)
+    cudaErrChk(cudaMemsetAsync(x, 0, n * sizeof(*x), stream));
+  const double initial =
+      cleaning ? *cleaningNorm : trueResidual(V, b, x, w, n, comm, image);
+  gmresCheckFinite(initial, label, 0);
+  KrylovSolveStatus status;
+  status.normB = cleaning ? initial : krylovNorm(b, n, comm);
+  if (initial < 1e-30)
     return status;
 
   int rank;
-  MPI_Comm_rank(fieldcomm, &rank);
-  if (rank == 0)
-    printf("  [%s] Initial residual: %g  norm(b) = %g\n", label, initial_error,
-           status.normB);
-  if (initial_error <= tol * status.normB) { // never with zeroGuess (r0 = b)
-    if (rank == 0)
-      printf("  [%s] Converged without iterations: initial residual / "
-             "norm(b) = %g\n",
-             label, initial_error / status.normB);
+  MPI_Comm_rank(comm, &rank);
+  if (rank == 0) {
+    if (flexible)
+      printf("  [%s] Initial residual: %g  norm(b) = %g\n", label, initial,
+             status.normB);
+    else
+      printf("Initial residual: %g norm b vector (source) = %g\n", initial,
+             status.normB);
+  }
+  // An accurate warm start need not improve on round-off.
+  if (initial <= tol * status.normB) {
+    if (rank == 0) {
+      if (flexible)
+        printf("  [%s] Converged without iterations: initial residual / "
+               "norm(b) = %g\n",
+               label, initial / status.normB);
+      else
+        printf("GMRES converged without iterations: initial residual / norm b "
+               "= %g\n",
+               initial / status.normB);
+    }
     return status;
   }
 
-  double rho_tol = initial_error * tol;
-  gpuScale(d_gmresV, 1.0 / initial_error, n, stream);
-  double error = initial_error;
+  // Warm starts can finish without a flexible basis or a Jacobi inverse.
+  if (precondition && !d_fgmresZ)
+    cudaErrChk(cudaMalloc(&d_fgmresZ, krylov_.z * sizeof(cudaSolverType)));
+  auto* basis = precondition ? d_fgmresZ : V;
+  if (precondition == &EMfields3D::applyBlockJacobi)
+    prepareBlockJacobi();
 
-  for (int restart = 0; restart < max_iter; restart++) {
-    memset(H, 0, (size_t)mp1 * m * sizeof(cudaSolverType));
-    memset(g, 0, mp1 * sizeof(cudaSolverType));
-    memset(cs, 0, m * sizeof(cudaSolverType));
-    memset(sn, 0, m * sizeof(cudaSolverType));
+  // Keep the original strict ratio and inclusive product tests, including
+  // their different rounding at the tolerance boundary.
+  auto converged = [&](double r) {
+    return flexible ? r <= initial * tol : r / initial < tol;
+  };
+
+  double error = initial;
+  for (int restart = 0; restart < maxRestarts; ++restart) {
+    if (cleaning && restart == 0)
+      gpuScaleCopy(V, b, 1.0 / error, n, stream);
+    else
+      gpuScale(V, 1.0 / error, n, stream);
+    // Each column of H and rotation is written before use. g grows by one
+    // entry per rotation, then holds the triangular solution in place.
     g[0] = error;
+    int last = m - 1;
+    for (int k = 0; k < m; ++k) {
+      profiling::Range iteration(region, restart * m + k);
+      const size_t offset = static_cast<size_t>(k) * n;
+      // Before A writes w and Arnoldi writes V[k+1], both are free for
+      // preconditioning. All three stages run in order on the solver stream.
+      auto* next = V + offset + n;
+      if (precondition)
+        (this->*precondition)(basis + offset, V + offset, w, next);
+      (this->*image)(w, basis + offset);
 
-    int kk = 0;
+      krylovDotNorm(w, V, n, k, global, comm);
+      for (int j = 0; j <= k; ++j)
+        H[j * m + k] = global[j];
+      gpuAccumulateBasis(BasisOp::Subtract, w, V, n, k + 1, n, global, stream);
+      double subdiag = krylovNorm(w, n, comm);
 
-    for (int k = 0; k < m && error > rho_tol; k++) {
-      profiling::Range iteration(iterationRegion, restart * m + k);
-      kk = k;
-
-      // Z[k] = M⁻¹ V[k]
-      (field->*GpuPrecond)(d_fgmresZ + (size_t)k * n, d_gmresV + (size_t)k * n);
-
-      // w = A * Z[k]
-      (field->*GpuImage)(d_gmresW, d_fgmresZ + (size_t)k * n);
-
-      // Batched Arnoldi: fuse k+1 dot products + ||w||²
-      gpuBatchedDotNorm(d_gmresW, d_gmresV, (size_t)n, k, (size_t)n, d_scratch,
-                        stream);
-      cudaErrChk(cudaMemcpyAsync(h_reduceLocal, d_scratch,
-                                 (k + 2) * sizeof(cudaSolverType),
-                                 cudaMemcpyDeviceToHost, stream));
-      krylovSum(h_reduceLocal, h_reduceGlobal, k + 2, stream, fieldcomm);
-
-      // w -= sum_j h_jk V[j] in one pass
-      for (int j = 0; j <= k; j++)
-        H[j * m + k] = h_reduceGlobal[j];
-      gpuSubCombination(d_gmresW, d_gmresV, (size_t)n, k + 1, (size_t)n,
-                        h_reduceGlobal, stream);
-
-      gpuNorm2_async(d_gmresW, n, d_scratch, &h_reduceLocal[0], stream);
-      double global_wNorm;
-      krylovSum(&h_reduceLocal[0], &global_wNorm, 1, stream, fieldcomm);
-      H[(k + 1) * m + k] = sqrt(global_wNorm);
-
-      // Re-orthogonalise if needed
-      double av = sqrt(h_reduceGlobal[k + 1]);
-      const double delta_reorth = 0.001;
-      if (av + delta_reorth * H[(k + 1) * m + k] == av) {
-        for (int j = 0; j <= k; j++) {
-          gpuDot_async(d_gmresW, d_gmresV + (size_t)j * n, n, d_scratch,
-                       &h_reduceLocal[0], stream);
-          double htmp;
-          krylovSum(&h_reduceLocal[0], &htmp, 1, stream, fieldcomm);
-          H[j * m + k] += htmp;
-          gpuAddscale(-htmp, d_gmresW, d_gmresV + (size_t)j * n, n, stream);
+      // Reorthogonalise in basis order when projection cancelled the norm.
+      const double av = sqrt(global[k + 1]);
+      if (av + 0.001 * subdiag == av) {
+        for (int j = 0; j <= k; ++j) {
+          auto* v = V + static_cast<size_t>(j) * n;
+          gpuDot_async(w, v, n, d_blasScratch, local, stream);
+          double correction;
+          krylovSum(local, &correction, 1, stream, comm);
+          H[j * m + k] += correction;
+          gpuAddscale(-correction, w, v, n, stream);
         }
-        gpuNorm2_async(d_gmresW, n, d_scratch, &h_reduceLocal[0], stream);
-        krylovSum(&h_reduceLocal[0], &global_wNorm, 1, stream, fieldcomm);
-        H[(k + 1) * m + k] = sqrt(global_wNorm);
+        subdiag = krylovNorm(w, n, comm);
       }
 
-      if (H[(k + 1) * m + k] > 1e-30)
-        gpuScaleCopy(d_gmresV + (size_t)(k + 1) * n, d_gmresW,
-                     1.0 / H[(k + 1) * m + k], n, stream);
+      // Apply previous Givens rotations, then eliminate the subdiagonal.
+      for (int j = 0; j < k; ++j) {
+        const double a = H[j * m + k], b0 = H[(j + 1) * m + k];
+        H[j * m + k] = cs[j] * a + sn[j] * b0;
+        H[(j + 1) * m + k] = -sn[j] * a + cs[j] * b0;
+      }
+      const double diag = H[k * m + k];
+      const double r = sqrt(diag * diag + subdiag * subdiag);
+      if (r == 0.0) {
+        // A singular projected column has no triangular solution. Keep
+        // the last verified iterate and let the normal solver guard decide.
+        if (rank == 0)
+          printf("  [%s] Arnoldi breakdown at restart %d, iteration %d\n",
+                 label, restart, k);
+        status.converged = false;
+        return status;
+      }
+      cs[k] = diag / r;
+      sn[k] = subdiag / r;
+      H[k * m + k] = r;
+      g[k + 1] = -sn[k] * g[k];
+      g[k] *= cs[k];
+      if (k + 1 == m || converged(fabs(g[k + 1]))) {
+        last = k;
+        break;
+      }
+      // Only a further Arnoldi step consumes the normalised vector.
+      if (subdiag > 1e-30)
+        gpuScaleCopy(next, w, 1.0 / subdiag, n, stream);
       else
-        gpuEq(d_gmresV + (size_t)(k + 1) * n, d_gmresW, n, stream);
-
-      for (int j = 0; j < k; j++) {
-        double h0 = H[j * m + k];
-        double h1 = H[(j + 1) * m + k];
-        H[j * m + k] = cs[j] * h0 + sn[j] * h1;
-        H[(j + 1) * m + k] = -sn[j] * h0 + cs[j] * h1;
-      }
-
-      double h_kk = H[k * m + k];
-      double h_k1k = H[(k + 1) * m + k];
-      double r_val = sqrt(h_kk * h_kk + h_k1k * h_k1k);
-      cs[k] = h_kk / r_val;
-      sn[k] = h_k1k / r_val;
-      H[k * m + k] = r_val;
-      H[(k + 1) * m + k] = 0.0;
-
-      double g_k = g[k];
-      g[k] = cs[k] * g_k;
-      g[k + 1] = -sn[k] * g_k;
-
-      error = fabs(g[k + 1]);
+        gpuEq(next, w, n, stream);
     }
 
-    // Back-substitution
-    {
-      int kEnd = (error <= rho_tol) ? kk : m - 1;
-      for (int i = kEnd; i >= 0; i--) {
-        y[i] = g[i];
-        for (int j = i + 1; j <= kEnd; j++)
-          y[i] -= H[i * m + j] * y[j];
-        y[i] /= H[i * m + i];
-      }
-      for (int j = 0; j <= kEnd; j++)
-        gpuAddscale(y[j], d_x, d_fgmresZ + (size_t)j * n, n, stream);
+    for (int i = last; i >= 0; --i) {
+      for (int j = i + 1; j <= last; ++j)
+        g[i] -= H[i * m + j] * g[j];
+      g[i] /= H[i * m + i];
     }
+    gpuAccumulateBasis(BasisOp::Add, x, basis, n, last + 1, n, g, stream);
 
-    // True residual check (mandatory for flexible preconditioning)
-    (field->*GpuImage)(d_gmresW, d_x);
-    gpuEq(d_gmresV, d_b, n, stream);
-    gpuSub(d_gmresV, d_gmresW, n, stream);
-
-    gpuNorm2_async(d_gmresV, n, d_scratch, &h_reduceLocal[0], stream);
-    krylovSum(&h_reduceLocal[0], &error, 1, stream, fieldcomm);
-    error = sqrt(error);
+    // Verify with the true residual even when the estimate passed.
+    error = trueResidual(V, b, x, w, n, comm, image);
     gmresCheckFinite(error, label, restart);
-
-    if (error <= rho_tol) {
-      if (rank == 0)
-        printf("  [%s] Converged at restart #%d, iteration #%d, error: %g\n",
-               label, restart, kk, error / initial_error);
+    if (converged(error)) {
+      if (rank == 0) {
+        if (flexible)
+          printf("  [%s] Converged at restart #%d, iteration #%d, error: %g\n",
+                 label, restart, last, error / initial);
+        else
+          printf(
+              "GMRES converged at restart # %d; iteration #%d with error: %g\n",
+              restart, last, error / initial);
+      }
       return status;
     }
-    gpuScale(d_gmresV, 1.0 / error, n, stream);
   }
-
   if (rank == 0)
     printf("  [%s] WARNING: did not converge after %d restarts, error: %g\n",
-           label, max_iter, error / initial_error);
+           label, maxRestarts, error / initial);
   status.converged = false;
   return status;
 }
@@ -1695,78 +1256,56 @@ gpuFGMRES_impl(EMfields3D* field,
 //  via a fused Krylov kernel (no pack/unpack overhead).
 // =========================================================================
 
-void EMfields3D::gpuBlockJacobiPrecond(cudaSolverType* d_x,
-                                       cudaSolverType* d_b) {
+static double jacobiDiagonal(const std::array<double, 3>& h, double delt) {
+  return 1.0 + delt * delt * 0.5 * (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+}
+
+void EMfields3D::prepareBlockJacobi() {
+  blockJacobiInverse_.reserveDiscard(kJacobiEntries * _grid.sizes().nodes());
+
+  const auto inv = inverseSpacing(get_grid());
+  const double diagScalar = jacobiDiagonal(inv, delt);
+  const double delt2h = delt * delt * 0.5;
+  const double wx = 1.0 + delt2h * inv[0] * inv[0];
+  const double wy = 1.0 + delt2h * inv[1] * inv[1];
+  const double wz = 1.0 + delt2h * inv[2] * inv[2];
+  gpuPrecomputeBlockJacobiInv(
+      blockJacobiInverse_.devPtr(), d_Bxn.devPtr(), d_Byn.devPtr(),
+      d_Bzn.devPtr(), d_Bx_ext.devPtr(), d_By_ext.devPtr(), d_Bz_ext.devPtr(),
+      d_rhons.devPtr(), d_qom, ns, dt, c, delt, FourPI, diagScalar, wx, wy, wz,
+      nxn, nyn, nzn, solverStream_);
+}
+
+// Outside FGMRES the fields may have changed since the last solve.
+void EMfields3D::gpuBlockJacobiPrecond(cudaSolverType* x, cudaSolverType* b) {
+  prepareBlockJacobi();
+  // Standalone calls have no active Maxwell solution or RHS.
+  applyBlockJacobi(x, b, d_xkrylovMaxwell.devPtr(), d_bkrylovMaxwell.devPtr());
+}
+
+void EMfields3D::applyBlockJacobi(cudaSolverType* x, const cudaSolverType* b,
+                                  cudaSolverType* correction,
+                                  cudaSolverType* residual) {
   profiling::Range range(profiling::Region::Preconditioner);
-  const Grid* grid = &get_grid();
+  const auto* inverse = blockJacobiInverse_.devPtr();
   const int n = _grid.sizes().maxwellRows();
-  double invdx = grid->get_invdx();
-  double invdy = grid->get_invdy();
-  double invdz = grid->get_invdz();
-
-  // Diagonal block coefficients
-  double cSigma = invdx * invdx + invdy * invdy + invdz * invdz;
-  double delt2h = delt * delt * 0.5;
-  double diagScalar = 1.0 + delt2h * cSigma;
-  double wx = 1.0 + delt2h * invdx * invdx;
-  double wy = 1.0 + delt2h * invdy * invdy;
-  double wz = 1.0 + delt2h * invdz * invdz;
-
-  blockJacobiInverse_.reserveDiscard(inverseEntries * _grid.sizes().nodes());
-  auto* d_blockJacobiDinv = blockJacobiInverse_.devPtr();
-
-  // ---- Precompute D^{-1} once per solver invocation ----
-  if (blockJacobiDinvStale) {
-    gpuPrecomputeBlockJacobiInv(
-        d_blockJacobiDinv, d_Bxn.devPtr(), d_Byn.devPtr(), d_Bzn.devPtr(),
-        d_Bx_ext.devPtr(), d_By_ext.devPtr(), d_Bz_ext.devPtr(),
-        d_rhons.devPtr(), d_qom, ns, dt, c, delt, FourPI, diagScalar, wx, wy,
-        wz, nxn, nyn, nzn, solverStream_);
-    blockJacobiDinvStale = false;
-  }
-
-  double omega = solver_.blockJacobiOmega;
-  int nSweeps = solver_.blockJacobiSweeps;
-
-  // ---- Step 0: z = D⁻¹ b  (fused Krylov kernel, no pack/unpack) ----
-  gpuApplyBlockJacobiInvKrylov(d_x, d_b, d_blockJacobiDinv, nxn, nyn, nzn,
-                               solverStream_);
-
-  if (nSweeps <= 1) {
-    // Single sweep: scale by ω (damped Jacobi)
-    if (omega != 1.0) {
-      gpuScale(d_x, omega, (size_t)n, solverStream_);
-    }
+  const double omega = solver_.blockJacobiOmega;
+  const int sweeps = solver_.blockJacobiSweeps;
+  gpuApplyBlockJacobiInvKrylov(x, b, inverse, nxn, nyn, nzn, solverStream_);
+  if (sweeps == 1) {
+    if (omega != 1.0)
+      gpuScale(x, omega, n, solverStream_);
     return;
   }
 
-  // ==================================================================
-  //  Richardson (weighted Jacobi) refinement  (nSweeps > 1)
-  //
-  //  x = D⁻¹ b  (already computed above)
-  //  for s = 2 .. nSweeps:
-  //      r = b − A_local(x)
-  //      x += ω · D⁻¹ r
-  //
-  //  The convergence factor per sweep
-  //  is max|1 − ω·λ| over eigenvalues λ of D⁻¹A_local, which stays
-  //  ≤ 1 for ω ∈ (0, 2/λ_max) — no divergence even when some λ ≈ 0.
-  // ==================================================================
-
-  const auto [d_bjScratch1, d_bjScratch2] = reserveVectors(bjScratch_, n);
-
-  for (int step = 1; step < nSweeps; step++) {
-    // r = b − A_local(x)
-    gpuMaxwellImageLocal(d_bjScratch1, d_x); // s1 = A_local(x)
-    gpuSubRes(d_bjScratch2, d_b, d_bjScratch1, (size_t)n,
-              solverStream_); // s2 = b − s1
-
-    // x += ω · D⁻¹ r
-    gpuApplyBlockJacobiInvKrylov(d_bjScratch1, d_bjScratch2, d_blockJacobiDinv,
-                                 nxn, nyn, nzn,
-                                 solverStream_); // s1 = D⁻¹ r
-    gpuAddscale(omega, d_x, d_bjScratch1, (size_t)n,
-                solverStream_); // x += ω·s1
+  if (omega == 0.0)
+    return;
+  for (int step = 1; step < sweeps; ++step) {
+    gpuMaxwellImageLocal(correction, x);
+    gpuSubRes(residual, b, correction, n, solverStream_);
+    gpuApplyBlockJacobiInvKrylov(correction, residual, inverse, nxn, nyn, nzn,
+                                 solverStream_);
+    gpuAddscale(omega, x, correction, n, solverStream_);
   }
 }
 
@@ -1777,30 +1316,24 @@ void EMfields3D::gpuBlockJacobiPrecond(cudaSolverType* d_x,
 EMfields3D::KrylovSolveStatus EMfields3D::gpuFGMRES_BlockJacobiPrecond(
     cudaSolverType* d_x, int n, cudaSolverType* d_b, int m, int max_iter,
     cudaSolverType tol, MPI_Comm fieldcomm) {
+  if (n != _grid.sizes().maxwellRows()) {
+    eprintf("Block-Jacobi requires one Maxwell vector, got %d entries", n);
+    abort();
+  }
   // Diagnostic: print diagScalar so user can evaluate regime
   {
-    const Grid* grid = &get_grid();
-    double _invdx = grid->get_invdx(), _invdy = grid->get_invdy(),
-           _invdz = grid->get_invdz();
-    double _cSigma = _invdx * _invdx + _invdy * _invdy + _invdz * _invdz;
-    double _diagScalar = 1.0 + delt * delt * 0.5 * _cSigma;
     int rank;
     MPI_Comm_rank(fieldcomm, &rank);
     if (rank == 0)
       printf("  [BlockJacobi] diagScalar=%.2f  sweeps=%d  (preconditioner "
              "helps when diagScalar >> 10)\n",
-             _diagScalar, solver_.blockJacobiSweeps);
+             jacobiDiagonal(inverseSpacing(get_grid()), delt),
+             solver_.blockJacobiSweeps);
   }
 
-  blockJacobiDinvStale = true;
-  gpuEnsureFGMRESWorkspace(m, n);
-
-  return gpuFGMRES_impl(
-      this, gpuMaxwellImageFn(), &EMfields3D::gpuBlockJacobiPrecond, d_x, n,
-      d_b, false, m, max_iter, tol, d_blasScratch, d_gmresV, d_gmresW,
-      krylov_.v, d_fgmresZ, krylov_.z, fieldcomm, solverStream_,
-      h_gmresReduceLocal, h_gmresReduceGlobal, h_gmresH, h_gmresG, h_gmresCS,
-      h_gmresSN, h_gmresY, "FGMRES+BlockJacobi");
+  return gpuKrylovSolve(d_x, n, d_b, {m, max_iter, tol}, fieldcomm,
+                        gpuMaxwellImageFn(), &EMfields3D::applyBlockJacobi,
+                        "FGMRES+BlockJacobi");
 }
 
 // =========================================================================
@@ -1899,7 +1432,7 @@ template <EMfields3D::HaloMode M> void EMfields3D::gpuCalculateE(int cycle) {
     const auto& gmres = solver_.maxwell;
     if (solver_.method == iPic3D::MaxwellSolver::Chebyshev) {
       // Chebyshev semi-iterative solver
-      double eigMin = (solver_.chebEigMin > 0.0) ? solver_.chebEigMin : 1.0;
+      const double eigMin = solver_.maxwellEigMin();
       double eigMax = solver_.chebEigMax;
       if (eigMax <= 0.0) {
         eigMax = gpuEstimateMaxEigenvalue(gpuMaxwellImageFn(), nMaxwell,
@@ -1917,12 +1450,9 @@ template <EMfields3D::HaloMode M> void EMfields3D::gpuCalculateE(int cycle) {
           gmres.restartLength, gmres.maxRestarts, gmres.tolerance, fieldcomm);
       solve = "Maxwell FGMRES+BlockJacobi";
     } else {
-      status = gpuGMRES_impl(
-          this, gpuMaxwellImageFn(), d_xkrylovMaxwell.devPtr(), nMaxwell,
-          d_bkrylovMaxwell.devPtr(), gmres.restartLength, gmres.maxRestarts,
-          gmres.tolerance, d_blasScratch, d_gmresV, d_gmresW, krylov_.v,
-          fieldcomm, solverStream_, h_gmresReduceLocal, h_gmresReduceGlobal,
-          h_gmresH, h_gmresG, h_gmresCS, h_gmresSN, h_gmresY);
+      status = gpuKrylovSolve(d_xkrylovMaxwell.devPtr(), nMaxwell,
+                              d_bkrylovMaxwell.devPtr(), gmres, fieldcomm,
+                              gpuMaxwellImageFn(), nullptr, "GMRES");
     }
   }
   // Before the solution is unpacked: a ||b|| jump explains a failed solve,
@@ -1964,11 +1494,15 @@ template <EMfields3D::HaloMode M> void EMfields3D::gpuCalculateE(int cycle) {
   // smoothed into ExthSmooth when smoothing is on, Exth itself otherwise.
   // Faraday's law uses the unsmoothed Exth.  E (d_Ex) stays E^n until
   // gpuAdvanceE.
-  GPUFieldArray3* const solved[3] = {&d_Exth, &d_Eyth, &d_Ezth};
   if (smoothingOn()) {
-    GPUFieldArray3* const smoothed[3] = {&d_ExthSmooth, &d_EythSmooth,
-                                         &d_EzthSmooth};
-    gpuSmoothE<M>(solved, smoothed);
+    {
+      profiling::Range range(profiling::Region::SmoothE);
+      GPUFieldArray3* const solved[] = {&d_Exth, &d_Eyth, &d_Ezth};
+      GPUFieldArray3* const smoothed[] = {&d_ExthSmooth, &d_EythSmooth,
+                                          &d_EzthSmooth};
+      GPUFieldArray3* const scratch[] = {&d_tempX, &d_tempY, &d_tempZ};
+      gpuSmoothPasses<M, GhostSet::ENodeSmooth>(solved, smoothed, scratch);
+    }
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
     reportElectricField("Eth_after_smoothing", false);
@@ -2150,15 +1684,16 @@ void EMfields3D::gpuCalculateHatFunctions(int cycle) {
   size_t nodeSize = _grid.sizes().nodes();
   size_t centSize = _grid.sizes().cells();
 
-  // Smooth rhoc, the charge of the field solve: odd on the conductors
-  {
-    GPUFieldArray3* const rhoc[1] = {&d_rhoc};
-    gpuSmoothInPlace<M, 1>(rhoc, GhostSet::CellChargeP);
+  // Smooth rhoc, the charge of the field solve: odd on the conductors.
+  if (smoothingOn()) {
+    GPUFieldArray3* const rhoc[] = {&d_rhoc};
+    GPUFieldArray3* const scratch[] = {&d_tempXC};
+    gpuSmoothPasses<M, GhostSet::CellChargeP>(rhoc, rhoc, scratch);
   }
 
   // Initialise Jxh/Jyh/Jzh = 0
-  cudaSolverType* jptrs[3] = {d_Jxh.devPtr(), d_Jyh.devPtr(), d_Jzh.devPtr()};
-  gpuSetAll0_N(jptrs, 3, nodeSize, solverStream_);
+  cudaSolverType* jptrs[] = {d_Jxh.devPtr(), d_Jyh.devPtr(), d_Jzh.devPtr()};
+  gpuSetAll0_N(jptrs, std::size(jptrs), nodeSize, solverStream_);
 
   for (int is = 0; is < ns; is++) {
     // divSymmTensorN2C for this species
@@ -2247,10 +1782,12 @@ void EMfields3D::gpuCalculateHatFunctions(int cycle) {
   // Jhat_t), and div(Jhat) below reads it.
   bc_.zeroTangential(jptrs, solverStream_);
 
-  // Smooth Jhat (batched: 3 fields in 1 MPI round per iteration)
-  {
-    GPUFieldArray3* const jh[3] = {&d_Jxh, &d_Jyh, &d_Jzh};
-    gpuSmoothInPlace<M, 3>(jh, GhostSet::NodeCurrentP);
+  // Smooth Jhat together, one MPI round per pass. Do not reuse jptrs
+  // after this point: an odd pass swaps the three current arrays.
+  if (smoothingOn()) {
+    GPUFieldArray3* const jh[] = {&d_Jxh, &d_Jyh, &d_Jzh};
+    GPUFieldArray3* const scratch[] = {&d_temp2X, &d_temp2Y, &d_temp2Z};
+    gpuSmoothPasses<M, GhostSet::NodeCurrentP>(jh, jh, scratch);
   }
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
@@ -2260,19 +1797,19 @@ void EMfields3D::gpuCalculateHatFunctions(int cycle) {
   // rhohat = rhoc - dt*theta*div(Jhat): with the conductor image of rhoc
   // and Jhat, the face current is the image current (the change of the
   // induced wall charge)
-  gpuDivN2C(d_tempXC.devPtr(), d_Jxh.devPtr(), d_Jyh.devPtr(), d_Jzh.devPtr(),
-            nxc, nyc, nzc, _invdx, _invdy, _invdz, solverStream_);
-  gpuScale(d_tempXC.devPtr(), -dt * th, centSize, solverStream_);
-  gpuSum(d_tempXC.devPtr(), d_rhoc.devPtr(), centSize, solverStream_);
-  gpuEq(d_rhoh.devPtr(), d_tempXC.devPtr(), centSize, solverStream_);
+  auto* rhohat = d_rhoh.devPtr();
+  gpuDivN2C(rhohat, d_Jxh.devPtr(), d_Jyh.devPtr(), d_Jzh.devPtr(), nxc, nyc,
+            nzc, _invdx, _invdy, _invdz, solverStream_);
+  gpuScale(rhohat, -dt * th, centSize, solverStream_);
+  gpuSum(rhohat, d_rhoc.devPtr(), centSize, solverStream_);
 
   // Outflow faces: no predicted charge beyond the reference node
-  bc_.zeroOutflowCharge(d_rhoh.devPtr(), solverStream_);
+  bc_.zeroOutflowCharge(rhohat, solverStream_);
 
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
   if (gpuCycleDiagnosticsStateCycle(cycle)) {
     static const char* const rhohatName[1] = {"rhohat"};
-    const cudaSolverType* rhohatArray[1] = {d_rhoh.devPtr()};
+    const cudaSolverType* rhohatArray[1] = {rhohat};
     const double scale[1] = {1.0};
     const GPUCycleDiagnosticRegion activeCenters = {
         nxc,
@@ -2394,16 +1931,10 @@ void EMfields3D::gpuCommunicateGhostP2G_AllSpecies(int cycle) {
 
 void EMfields3D::gpuSetZeroDerivedMoments() {
   // gpuSumOverSpeciesJ() clears the total current when output requests it.
-  // d_Jxh/y/zh: gpuCalculateHatFunctions() calls gpuSetAll0_N() on these
-  //             before any accumulation.  No pre-zero needed here.
-  // d_rhoc:    gpuSmoothInPlace() exchanges the ghosts before the stencil
-  //            reads ghost cells; even when Smooth==1.0 the stale ghost cells
-  //            only flow into d_rhoh ghost cells which are overwritten by
-  //            the exchange of rhoh.  No pre-zero needed here.
-  // d_rhoh:    gpuEq(centSize) overwrites all elements, then
-  //            its exchange overwrites the ghost cells.  No pre-zero
-  //            needed.
-  // d_rhon:    gpuSumOverSpecies() accumulates with +=, so must be pre-zeroed.
+  // Jhat is cleared before accumulation. Interpolation and divergence
+  // overwrite the interiors of rhoc and rhohat. Their exchanges refresh
+  // the ghosts before smoothing and the Maxwell gradient, respectively.
+  // Only rhon needs clearing before gpuSumOverSpecies accumulates it.
   d_rhon.setAll(0.0, solverStream_);
 }
 
@@ -2611,12 +2142,12 @@ void EMfields3D::gpuCleaningImage(cudaSolverType* d_im, cudaSolverType* d_vec) {
   }
 }
 
-void EMfields3D::gpuCleaningPrecond(cudaSolverType* d_x, cudaSolverType* d_b) {
+void EMfields3D::gpuCleaningPrecond(cudaSolverType* x, const cudaSolverType* b,
+                                    cudaSolverType* y, cudaSolverType* z) {
   profiling::Range range(profiling::Region::Preconditioner);
   const CleaningSolve& s = *cleaning_;
-  gpuChebyshevCleaning(d_x, d_b, s.op, s.cheb.min, s.cheb.max,
-                       solver_.poissonChebMaxIter, d_cleanCheb_,
-                       d_cleanCheb_ + cleanChebLength_, solverStream_);
+  gpuChebyshevCleaning(x, b, s.op, s.cheb.min, s.cheb.max,
+                       solver_.poissonChebMaxIter, y, z, solverStream_);
 }
 
 // The interval of the preconditioner (gpuChebyshevCleaning): the exact bounds
@@ -2631,16 +2162,17 @@ EMfields3D::ChebBounds EMfields3D::cleaningChebBounds(const Lap27Op& op,
                                                       const char* label) {
   const Lap27Eig e = lap27EigBounds(op);
   double eigMin = e.min;
-  if (solver_.poissonChebEigRatio > 0.0 &&
-      e.max / solver_.poissonChebEigRatio > eigMin)
-    eigMin = e.max / solver_.poissonChebEigRatio;
+  if (solver_.poissonChebEigRatio > 0.0)
+    eigMin = std::max(eigMin, e.max / solver_.poissonChebEigRatio);
   ChebBounds cb;
   cb.min = eigMin * solver_.poissonChebRescaleEigMin;
   cb.max = e.max * solver_.poissonChebRescaleEigMax;
-  if (!(cb.min <= cb.max)) {
+  if (!(cb.min <= cb.max) ||
+      (solver_.cleaningPreconditioned() && e.max > 0 &&
+       (cb.min < 0 || !iPic3D::ChebyshevInterval(cb.min, cb.max).usable()))) {
     cerr << "ERROR: the " << label << " Chebyshev interval [" << cb.min << ", "
-         << cb.max << "] is inverted: lower PoissonChebRescaleEigMin "
-         << "or raise PoissonChebRescaleEigMax" << endl;
+         << cb.max << "] is invalid, check PoissonChebRescaleEigMin "
+         << "and PoissonChebRescaleEigMax" << endl;
     MPI_Abort(get_vct().getFieldComm(), EXIT_FAILURE);
     std::abort();
   }
@@ -2661,37 +2193,34 @@ EMfields3D::ChebBounds EMfields3D::cleaningChebBounds(const Lap27Op& op,
 }
 
 bool EMfields3D::gpuCleaningSolve(CleaningSolve& s,
-                                  const std::vector<RoundOffTerm>& scale,
-                                  int cycle) {
+                                  cudaSolverType* const fields[3], int cycle) {
   const int n = (int)s.b.size();
   cudaSolverType* b = s.b.devPtr();
   gpuRemoveCleaningNullSpace(b, s.null);
   const bool master = get_vct().getCartesian_rank() == 0;
-  if (cleaningAtRoundOff(b, n, scale)) {
+  const double norm = cleaningRhsNorm(s, fields);
+  if (norm == 0.0) {
     if (master)
       cout << "*** DIVERGENCE CLEANING " << s.name
            << ": at round-off, skipped ***" << endl;
     return false;
   }
+  const auto precondition = solver_.cleaningPreconditioned()
+                                ? &EMfields3D::gpuCleaningPrecond
+                                : nullptr;
   if (master)
-    cout << "*** DIVERGENCE CLEANING " << s.name
-         << " using FGMRES+Chebyshev [GPU] ***" << endl;
+    cout << "*** DIVERGENCE CLEANING " << s.name << " using FGMRES+"
+         << (precondition ? "Chebyshev" : "identity") << " [GPU] ***" << endl;
   cleaning_ = &s;
-  const auto& gmres = solver_.cleaning;
-  gpuEnsureFGMRESWorkspace(gmres.restartLength, n);
-  const KrylovSolveStatus status = gpuFGMRES_impl(
-      this,
-      s.rows.split ? &EMfields3D::gpuCleaningImage<HaloMode::Overlap>
-                   : &EMfields3D::gpuCleaningImage<HaloMode::Blocking>,
-      &EMfields3D::gpuCleaningPrecond, s.x.devPtr(), n, b, true,
-      gmres.restartLength, gmres.maxRestarts, gmres.tolerance, d_blasScratch,
-      d_gmresV, d_gmresW, krylov_.v, d_fgmresZ, krylov_.z,
-      get_vct().getFieldComm(), solverStream_, h_gmresReduceLocal,
-      h_gmresReduceGlobal, h_gmresH, h_gmresG, h_gmresCS, h_gmresSN, h_gmresY,
-      s.label);
-  checkSolverConverged(status.converged,
-                       (std::string(s.name) + " cleaning FGMRES").c_str(),
-                       cycle);
+  const auto image = s.rows.split
+                         ? &EMfields3D::gpuCleaningImage<HaloMode::Overlap>
+                         : &EMfields3D::gpuCleaningImage<HaloMode::Blocking>;
+  const auto status = gpuKrylovSolve(s.x.devPtr(), n, b, solver_.cleaning,
+                                     get_vct().getFieldComm(), image,
+                                     precondition, s.label, &norm);
+  if (!status.converged)
+    checkSolverConverged(
+        false, (std::string(s.name) + " cleaning FGMRES").c_str(), cycle);
   return true;
 }
 
@@ -2703,41 +2232,55 @@ void EMfields3D::gpuRemoveCleaningNullSpace(cudaSolverType* d_b,
                                             const CleaningNullSpace& ns) {
   if (ns.nSums == 0)
     return;
-  std::vector<cudaSolverType> global;
+  auto* lines = d_cleanLines_.devPtr();
+  auto* host = h_cleanLines_.data();
+  auto* global = cleanGlobal_.data();
   for (int pass = 0; pass < 2; pass++) {
-    gpuCleaningNullSums(d_b, ns, d_cleanLines_, h_cleanLines_.data(), global,
-                        solverStream_);
-    MPI_Allreduce(MPI_IN_PLACE, global.data(), ns.globalSize,
+    gpuCleaningNullSums(d_b, ns, lines, host, global, solverStream_);
+    MPI_Allreduce(MPI_IN_PLACE, global, ns.globalSize,
                   mpiTypeOf<cudaSolverType>(), MPI_SUM,
                   get_vct().getFieldComm());
-    gpuCleaningNullSubtract(
-        d_b, ns, global, d_cleanLines_ + _grid.sizes().cleanLinesSlots(),
-        h_cleanLines_.data() + _grid.sizes().cleanLinesSlots(), solverStream_);
+    // The next sums (or the final RHS norm) wait on this same stream
+    // before the CPU can reuse the pinned coefficient slots.
+    gpuCleaningNullSubtract_async(d_b, ns, global, lines, host, solverStream_);
   }
 }
 
-bool EMfields3D::cleaningAtRoundOff(const cudaSolverType* d_b, int n,
-                                    const std::vector<RoundOffTerm>& fields) {
-  // the squared norms in one batch: slot 0 of the scratch and pinned buffers
-  // for b, slot 1 + f for field f
-  if (fields.size() + 1 > krylov_.reductionSlots) {
-    cerr << "ERROR: cleaningAtRoundOff takes at most "
+double EMfields3D::cleaningRhsNorm(const CleaningSolve& s,
+                                   cudaSolverType* const fields[3]) {
+  const bool electric = s.ghosts == GhostSet::Phi;
+  const size_t length =
+      electric ? _grid.sizes().nodes() : _grid.sizes().cells();
+  const size_t count = 3 + (electric ? ns : 0);
+  if (count + 1 > krylov_.reductionSlots) {
+    cerr << "ERROR: cleaningRhsNorm takes at most "
          << krylov_.reductionSlots - 1 << " fields" << endl;
     MPI_Abort(get_vct().getFieldComm(), EXIT_FAILURE);
     std::abort();
   }
-  gpuNorm2_async(d_b, n, d_blasScratch, h_gmresReduceLocal, solverStream_);
-  for (size_t f = 0; f < fields.size(); f++)
-    gpuNorm2_async(fields[f].data, fields[f].n, d_blasScratch + 1 + f,
-                   h_gmresReduceLocal + 1 + f, solverStream_);
+  // Slot 0 holds the projected RHS, then the three current field components
+  // and, for Gauss' law, each species charge. Never cache swappable pointers.
+  const size_t bytes = (count + 1) * sizeof(*d_blasScratch);
+  cudaErrChk(cudaMemsetAsync(d_blasScratch, 0, bytes, solverStream_));
+  gpuAddNorm2(s.b.devPtr(), s.b.size(), d_blasScratch, solverStream_);
+  for (size_t f = 0; f < count; ++f) {
+    const auto* data = f < 3 ? fields[f] : d_rhons.speciesPtr(f - 3);
+    gpuAddNorm2(data, length, d_blasScratch + 1 + f, solverStream_);
+  }
+  auto* sums = h_gmresReduceLocal;
+  cudaErrChk(cudaMemcpyAsync(sums, d_blasScratch, bytes, cudaMemcpyDeviceToHost,
+                             solverStream_));
   cudaErrChk(cudaStreamSynchronize(solverStream_));
-  double norm2[2] = {h_gmresReduceLocal[0], 0.0};
-  for (size_t f = 0; f < fields.size(); f++)
-    norm2[1] += fields[f].weight * h_gmresReduceLocal[1 + f];
+  const double invh2 = s.op.invh2[0] + s.op.invh2[1] + s.op.invh2[2];
+  double norm2[2] = {sums[0], 0.0};
+  for (size_t f = 0; f < count; ++f)
+    norm2[1] += (f < 3 ? invh2 : FourPI * FourPI) * sums[1 + f];
   MPI_Allreduce(MPI_IN_PLACE, norm2, 2, MPI_DOUBLE, MPI_SUM,
                 get_vct().getFieldComm());
   const double floor = 1e3 * std::numeric_limits<cudaSolverType>::epsilon();
-  return norm2[0] <= floor * floor * norm2[1];
+  if (std::isfinite(norm2[0]) && norm2[0] <= floor * floor * norm2[1])
+    return 0.0;
+  return sqrt(norm2[0]);
 }
 
 void EMfields3D::gpuGaussResidual(cudaSolverType* residual,
@@ -2789,15 +2332,8 @@ void EMfields3D::gpuPoissonCorrection(int cycle) {
   // Omit these source terms before the null-space projection.
   gpuSetNodesKernel(divE_.b.devPtr(), d_correctionMaskRows_.devPtr(),
                     d_correctionMaskRows_.size(), 0.0, solverStream_);
-  const size_t nodes = _grid.sizes().nodes();
-  const double invh2 =
-      invd[0] * invd[0] + invd[1] * invd[1] + invd[2] * invd[2];
-  std::vector<RoundOffTerm> scale;
-  for (const GPUFieldArray3* e : {&d_Ex, &d_Ey, &d_Ez})
-    scale.push_back({e->devPtr(), nodes, invh2});
-  for (int is = 0; is < ns; is++)
-    scale.push_back({d_rhons.speciesPtr(is), nodes, FourPI * FourPI});
-  if (!gpuCleaningSolve(divE_, scale, cycle)) {
+  cudaSolverType* const E[3] = {d_Ex.devPtr(), d_Ey.devPtr(), d_Ez.devPtr()};
+  if (!gpuCleaningSolve(divE_, E, cycle)) {
     d_PHI.setAll(0.0, solverStream_); // no correction (phi is written out)
     return;
   }
@@ -2815,7 +2351,6 @@ void EMfields3D::gpuPoissonCorrection(int cycle) {
   // rounding of their sum), on an inflow face it changes E0.  Then the
   // boundary of E^n as after a solve (ghost nodes, open-face layers), which
   // gpuAdvanceE combines into that of E(n+1) (th < 1).
-  cudaSolverType* const E[3] = {d_Ex.devPtr(), d_Ey.devPtr(), d_Ez.devPtr()};
   bc_.rowValues(E, solverStream_);
   finishE(E, 3);
 }
@@ -2843,14 +2378,9 @@ void EMfields3D::gpuApplyDivBCleaning(int cycle) {
   gpuDivC2NToKrylov(divB_.b.devPtr(), d_Bxc.devPtr(), d_Byc.devPtr(),
                     d_Bzc.devPtr(), nyc, nzc, invd.data(), divB_.op,
                     solverStream_);
-  const size_t cells = _grid.sizes().cells();
-  const double invh2 =
-      invd[0] * invd[0] + invd[1] * invd[1] + invd[2] * invd[2];
-  if (!gpuCleaningSolve(divB_,
-                        {{d_Bxc.devPtr(), cells, invh2},
-                         {d_Byc.devPtr(), cells, invh2},
-                         {d_Bzc.devPtr(), cells, invh2}},
-                        cycle))
+  cudaSolverType* const Bc[3] = {d_Bxc.devPtr(), d_Byc.devPtr(),
+                                 d_Bzc.devPtr()};
+  if (!gpuCleaningSolve(divB_, Bc, cycle))
     return;
 
   // psi on the nodes with the face rules (Bc -= gradN2C psi reads no ghost
@@ -2864,8 +2394,6 @@ void EMfields3D::gpuApplyDivBCleaning(int cycle) {
   // (GhostSet::BCell, and BCellWall with a case wall; the cleaning keeps B_n
   // of the wall cells, zero normal gradient of psi on a conductor, so the
   // conductor ghosts keep the wall value)
-  cudaSolverType* const Bc[3] = {d_Bxc.devPtr(), d_Byc.devPtr(),
-                                 d_Bzc.devPtr()};
   exchangeAndFill(GhostSet::BCell, Bc, 3);
   bc_.fill(GhostSet::BCellWall, Bc, 3, solverStream_);
 }

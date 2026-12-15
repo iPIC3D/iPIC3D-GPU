@@ -157,6 +157,19 @@ pcNotConverged(cudaParticleType uavg, cudaParticleType vavg,
              (uavg_old * uavg_old + vavg_old * vavg_old + wavg_old * wavg_old);
 }
 
+// The pushers supply their own electric kick and Lorentz factor.
+__host__ __device__ __forceinline__ void
+rotateVelocity(const cudaParticleType& ut, const cudaParticleType& vt,
+               const cudaParticleType& wt, const cudaParticleType& Omx,
+               const cudaParticleType& Omy, const cudaParticleType& Omz,
+               const cudaParticleType& denom, cudaParticleType& uavg,
+               cudaParticleType& vavg, cudaParticleType& wavg) {
+  const cudaParticleType udotOm = ut * Omx + vt * Omy + wt * Omz;
+  uavg = (ut + (vt * Omz - wt * Omy + udotOm * Omx)) * denom;
+  vavg = (vt + (wt * Omx - ut * Omz + udotOm * Omy)) * denom;
+  wavg = (wt + (ut * Omy - vt * Omx + udotOm * Omz)) * denom;
+}
+
 /**
  * @brief One implicit push of duration h from s (non-relativistic).
  *
@@ -205,11 +218,7 @@ implicitPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
     const cudaParticleType ut = uorig + qdto2m * f[PackedField::Ex];
     const cudaParticleType vt = vorig + qdto2m * f[PackedField::Ey];
     const cudaParticleType wt = worig + qdto2m * f[PackedField::Ez];
-    const cudaParticleType udotOm = ut * Omx + vt * Omy + wt * Omz;
-    // solve the velocity equation
-    uavg = (ut + (vt * Omz - wt * Omy + udotOm * Omx)) * denom;
-    vavg = (vt + (wt * Omx - ut * Omz + udotOm * Omy)) * denom;
-    wavg = (wt + (ut * Omy - vt * Omx + udotOm * Omz)) * denom;
+    rotateVelocity(ut, vt, wt, Omx, Omy, Omz, denom, uavg, vavg, wavg);
     // update average position
     xavg = xorig + uavg * dto2;
     yavg = yorig + vavg * dto2;
@@ -285,11 +294,7 @@ relativisticPush(const MoverState& s, cudaParticleType h, cudaParticleType qom,
     // beta_bar = alpha(w / gamma~) u~ / gamma~
     const cudaParticleType denom = invGamma1 / (1.0 + omsq);
 
-    const cudaParticleType udotOm = ut * Omx + vt * Omy + wt * Omz;
-    // solve the velocity equation
-    uavg = (ut + (vt * Omz - wt * Omy + udotOm * Omx)) * denom;
-    vavg = (vt + (wt * Omx - ut * Omz + udotOm * Omy)) * denom;
-    wavg = (wt + (ut * Omy - vt * Omx + udotOm * Omz)) * denom;
+    rotateVelocity(ut, vt, wt, Omx, Omy, Omz, denom, uavg, vavg, wavg);
     if (!pcNotConverged(uavg, vavg, wavg, uavg_old, vavg_old, wavg_old))
       break;
     // update average position

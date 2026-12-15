@@ -538,17 +538,17 @@ void FieldBoundary::buildPlan() {
       return kKeep;
     const int n = faceAxis(f);
     if (conductor(f))
-      return imageCell(a == 9
+      return imageCell(a == MaxwellCells::divergence
                            ? imageOdd(Image::Scalar, 0, n)
                            : imageOdd(Image::Polar, a / 3, n) != (a % 3 == n));
-    return ruleOf(a == 9 ? GHOST_EVEN_CELL : GHOST_ZERO);
+    return ruleOf(a == MaxwellCells::divergence ? GHOST_EVEN_CELL : GHOST_ZERO);
   };
-  define(GhostSet::OpCells, true, false, 10,
+  define(GhostSet::OpCells, true, false, MaxwellCells::count,
          [&](int a, int f) { return physical(f) ? opCode(a, f) : kKeep; });
   // The local operator: no exchange, every ghost cell 0 (the neighbours'
   // too), then the conductor faces as in OpCells
   define(
-      GhostSet::OpCellsLocal, true, false, 10,
+      GhostSet::OpCellsLocal, true, false, MaxwellCells::count,
       [&](int, int f) { return S.outflow(f) ? kKeep : ruleOf(GHOST_ZERO); },
       [&](int a, int f) { return conductor(f) ? opCode(a, f) : kKeep; });
 

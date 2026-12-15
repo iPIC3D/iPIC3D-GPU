@@ -220,9 +220,6 @@ private:
   /** invol = inverse of volume*/
   double invVOL;
   /** node coordinate */
-  pfloat* pfloat_node_xcoord;
-  pfloat* pfloat_node_ycoord;
-  pfloat* pfloat_node_zcoord;
   double* node_xcoord;
   double* node_ycoord;
   double* node_zcoord;
@@ -256,13 +253,10 @@ public: // accessors (inline)
   //
   // coordinate accessors
   //
-  // calculated equivalents (not used)
+  // Local coordinates used to initialise the node arrays.
   double calcXN(int X) const { return xStart + (X - 1) * dx; }
   double calcYN(int Y) const { return yStart + (Y - 1) * dy; }
   double calcZN(int Z) const { return zStart + (Z - 1) * dz; }
-  // const pfloat &get_pfloat_XN(int X)const{ return pfloat_node_xcoord[X];}
-  // const pfloat &get_pfloat_YN(int Y)const{ return pfloat_node_ycoord[Y];}
-  // const pfloat &get_pfloat_ZN(int Z)const{ return pfloat_node_zcoord[Z];}
   const double& getXN(int X) const { return node_xcoord[X]; }
   const double& getYN(int Y) const { return node_ycoord[Y]; }
   const double& getZN(int Z) const { return node_zcoord[Z]; }
@@ -270,17 +264,13 @@ public: // accessors (inline)
   const double& getYC(int Y) const { return center_ycoord[Y]; }
   const double& getZC(int Z) const { return center_zcoord[Z]; }
   //
-  // The following could be eliminated in favor of the previous
-  // unless we truly anticipate generalizing to a deformed
-  // logically cartesian mesh.  See issue #40.
-  //
-  const double& getXN(int X, int Y, int Z) const { return node_xcoord[X]; }
-  const double& getYN(int X, int Y, int Z) const { return node_ycoord[Y]; }
-  const double& getZN(int X, int Y, int Z) const { return node_zcoord[Z]; }
-  const double& getXC(int X, int Y, int Z) const { return center_xcoord[X]; }
-  const double& getYC(int X, int Y, int Z) const { return center_ycoord[Y]; }
-  const double& getZC(int X, int Y, int Z) const { return center_zcoord[Z]; }
-  //
+  // Cartesian coordinates depend only on the index along their axis.
+  const double& getXN(int X, int Y, int Z) const { return getXN(X); }
+  const double& getYN(int X, int Y, int Z) const { return getYN(Y); }
+  const double& getZN(int X, int Y, int Z) const { return getZN(Z); }
+  const double& getXC(int X, int Y, int Z) const { return getXC(X); }
+  const double& getYC(int X, int Y, int Z) const { return getYC(Y); }
+  const double& getZC(int X, int Y, int Z) const { return getZC(Z); }
   double getXstart() const { return (xStart); }
   /** global cell index of local cell 1 in x, y, z */
   int getCellOffsetX() const { return cellOffX; }

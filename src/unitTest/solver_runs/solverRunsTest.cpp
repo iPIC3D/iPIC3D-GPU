@@ -996,6 +996,30 @@ std::map<int, std::vector<long long>> particleCounts(const fs::path& dir) {
   return counts;
 }
 
+// Short restarts exercise the triangular solve and reuse of the basis.
+// The flexible run also exercises the local image between Jacobi sweeps.
+void testKrylov(const Build& build) {
+  const auto gmres = build.work / "restarted_gmres";
+  const auto flexible = build.work / "restarted_fgmres";
+  const Keys keys = gemKeys(2, 2, 3) + kQuiet +
+                    Keys{{"GMRESRestartLength", "2"}, {"GMREStol", "1e-10"}};
+  if (!runSolver(build, gmres, kGem2D,
+                 keys + Keys{{"SolverType", "GMRES"}, {"HaloOverlap", "0"}},
+                 kRanks) ||
+      !runSolver(build, flexible, kGem2D,
+                 keys + Keys{{"SolverType", "FGMRESBlockJacobi"},
+                             {"BlockJacobiSweeps", "3"},
+                             {"BlockJacobiOmega", "0.8"},
+                             {"HaloOverlap", "1"}},
+                 kRanks))
+    return;
+  const auto a = readConserved(gmres), b = readConserved(flexible);
+  const double diff =
+      energyDifference(a, b, 2, {"Eenergy", "Benergy", "Kenergy"});
+  check(a.finite() && b.finite() && diff < 2e-6,
+        "restarted GMRES and FGMRES agree at cycle 2: " + sci(diff));
+}
+
 void testDecomposition(const Build& build) {
   std::cout << "decomposition\n";
   const fs::path one = build.work / "decomposition_1";
@@ -1879,7 +1903,7 @@ const struct {
   std::initializer_list<void (*)(const Build&)> tests;
 } groups[] = {
     {"reconnection",
-     {testReconnection, testRestart, testAnalysisSort, testDeposit,
+     {testReconnection, testRestart, testAnalysisSort, testDeposit, testKrylov,
       testDecomposition}},
     {"sheath", {testOpenFaceSheath}},
     {"outflow", {testOutflowZeroCurrent, testMagnetosphere}},

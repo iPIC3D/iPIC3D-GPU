@@ -12,7 +12,7 @@
  * exchange and the face BCs, and the communication-free operator
  * (EMfields3D::gpuMaxwellImageLocal, the Richardson sweeps of the
  * block-Jacobi preconditioner, BlockJacobiSweeps > 1), whose ghost cells are
- * zero apart from the ghost cell planes of the outflow faces.  Each
+ * zero except for outflow planes and conductor images. Each
  * launch covers a PointBox (3D launch) or a PointList (1D launch);
  * the images launch the PointLists of maxwellImageBoxes, built once.
  *
@@ -21,7 +21,7 @@
  *
  * Pipeline:
  *   1. gpuSolver2Phys3          — unpack Krylov → vectX/Y/Z
- *   2. gpuMUdot                 — D = μ̂·E  (all species, one kernel)
+ *   2. gpuMUdot                 — D = μ̂·E  (one launch per species batch)
  *   3. gpuMaxwellLocalCenterOps — fused: 3×gradN2C + divN2C → 10 center arrays
  *      (full image: halo exchange and face BCs of the 10 arrays)
  *   4. gpuMaxwellLocalNodeFused — fused: 3×divC2N + gradC2N + arithmetic
@@ -33,6 +33,7 @@
 
 #include "FieldBoundary.h" // ImageWalls
 #include "GPUPointLaunch.cuh"
+#include "GPUStencils.cuh"
 #include "cudaTypeDef.cuh"
 
 // =========================================================================
@@ -119,6 +120,17 @@ MaxwellImageBoxes maxwellImageBoxes(const int nCell[3], const int cellStart[3],
 //  Fused center-level operations
 // =========================================================================
 
+/** One by-value view for both fused kernels. The halo exchange sees the
+ *  same cell slots as the stencils, grad_d E_c in 3*c + d, then div D.
+ *  Cell extents are one smaller than the node extents. */
+struct MaxwellImageFields {
+  cudaSolverType* cells[MaxwellCells::count];
+  cudaSolverType* E[3];
+  cudaSolverType* D[3];
+  int nyn, nzn;
+  DiffScale<cudaSolverType> q;
+};
+
 /**
  * @brief Fused gradN2C(Ex,Ey,Ez) + divN2C(Dx,Dy,Dz) in a single kernel.
  *
@@ -131,27 +143,16 @@ MaxwellImageBoxes maxwellImageBoxes(const int nCell[3], const int cellStart[3],
  *
  * The other cells are not written.
  *
- * @param gExX..gEzZ  9 center-sized output arrays for ∇(Ex), ∇(Ey), ∇(Ez).
- * @param divD        1 center-sized output for ∇·D.
- * @param vX,vY,vZ    Node-based input E-field components.
- * @param dX,dY,dZ    Node-based input D = μ̂·E components.
- * @param nxc,nyc,nzc Center grid dimensions (including ghost cells).
- * @param invdx,invdy,invdz  Inverse grid spacings.
+ * @param fields     Node inputs, cell outputs and stencil geometry.
  * @param walls       The conductor walls of div D (FieldBoundary::imageWalls).
  * @param points      Cells to compute: a PointBox (3D launch) or a
  *                    PointList (1D launch).
  * @param stream      CUDA stream.
  */
 template <typename Points>
-void gpuMaxwellLocalCenterOps(
-    cudaSolverType* gExX, cudaSolverType* gExY, cudaSolverType* gExZ,
-    cudaSolverType* gEyX, cudaSolverType* gEyY, cudaSolverType* gEyZ,
-    cudaSolverType* gEzX, cudaSolverType* gEzY, cudaSolverType* gEzZ,
-    cudaSolverType* divD, const cudaSolverType* vX, const cudaSolverType* vY,
-    const cudaSolverType* vZ, const cudaSolverType* dX,
-    const cudaSolverType* dY, const cudaSolverType* dZ, int nxc, int nyc,
-    int nzc, cudaSolverType invdx, cudaSolverType invdy, cudaSolverType invdz,
-    const ImageWalls& walls, const Points& points, cudaStream_t stream = 0);
+void gpuMaxwellLocalCenterOps(const MaxwellImageFields& fields,
+                              const ImageWalls& walls, const Points& points,
+                              cudaStream_t stream = 0);
 
 // =========================================================================
 //  Fused node-level operations + Krylov packing
@@ -170,12 +171,7 @@ void gpuMaxwellLocalCenterOps(
  *   - Packs the 3 components directly into the Krylov output vector
  *
  * @param d_im        Output Krylov vector (length 3·(nxn-2)·(nyn-2)·(nzn-2)).
- * @param gExX..gEzZ  9 center-sized arrays (∇E components from center kernel).
- * @param divD        1 center-sized array (∇·D from center kernel).
- * @param vX,vY,vZ    Node-based E-field components.
- * @param dX,dY,dZ    Node-based D = μ̂·E components.
- * @param nxn,nyn,nzn Node grid dimensions (including ghost cells).
- * @param invdx,invdy,invdz  Inverse grid spacings.
+ * @param fields     Node and cell inputs and stencil geometry.
  * @param dt2         = delt * delt  (squared time-step factor).
  * @param points      Interior nodes to compute: a PointBox (3D launch) or a
  *                    PointList (1D launch).
@@ -183,17 +179,9 @@ void gpuMaxwellLocalCenterOps(
  * @param stream      CUDA stream.
  */
 template <typename Points>
-void gpuMaxwellLocalNodeFused(
-    cudaSolverType* d_im, const cudaSolverType* gExX,
-    const cudaSolverType* gExY, const cudaSolverType* gExZ,
-    const cudaSolverType* gEyX, const cudaSolverType* gEyY,
-    const cudaSolverType* gEyZ, const cudaSolverType* gEzX,
-    const cudaSolverType* gEzY, const cudaSolverType* gEzZ,
-    const cudaSolverType* divD, const cudaSolverType* vX,
-    const cudaSolverType* vY, const cudaSolverType* vZ,
-    const cudaSolverType* dX, const cudaSolverType* dY,
-    const cudaSolverType* dZ, int nxn, int nyn, int nzn, cudaSolverType invdx,
-    cudaSolverType invdy, cudaSolverType invdz, cudaSolverType dt2,
-    const Points& points, const CellIndex& cell, cudaStream_t stream = 0);
+void gpuMaxwellLocalNodeFused(cudaSolverType* d_im,
+                              const MaxwellImageFields& fields,
+                              cudaSolverType dt2, const Points& points,
+                              const CellIndex& cell, cudaStream_t stream = 0);
 
 #endif // GPU_MAXWELL_LOCAL_CUH

@@ -18,6 +18,10 @@
 #include <fstream>
 #include <unistd.h>
 
+static_assert(stencilIdx(2, 3, 4, 4, 5) == 59);
+static_assert(stencilIdx(32767, 255, 255, 256, 256) == INT_MAX);
+static_assert(stencilIdx(65535u, 255u, 255u, 256u, 256u) == UINT32_MAX);
+
 void check(bool ok, const char* message) {
   if (!ok) {
     std::fprintf(stderr, "solver_config failed: %s\n", message);
@@ -173,9 +177,9 @@ void testGridStorage() {
   check(base.device == words * sizeof(cudaSolverType) && base.lazy == 0,
         "persistent field storage");
   const size_t m = k.maxLength;
-  const size_t host = (16 + 20) * 192 + 4 * 105 + 2 + k.reductionSlots +
-                      m * (m + 1) + 3 * (m + 1) + 2 * m;
-  check(base.host == host * sizeof(double),
+  const size_t host = (16 + 20) * 192 + 4 * 105 + 2 + k.reductionSlots + m * m +
+                      2 * (m + 1) + 2 * m;
+  check(base.host == host * sizeof(double) + sizeof(MUdotSets::value_type),
         "host fields and pinned reductions");
   config.smoothing.alpha = 0.5;
   check(storage().device - base.device == 3 * 192 * sizeof(cudaSolverType),
@@ -189,13 +193,13 @@ void testGridStorage() {
                            sizeof(cudaSolverType),
         "Jacobi inverse and FGMRES basis");
   config.blockJacobiSweeps = 2;
-  check(storage().lazy - single.lazy == 2 * 144 * sizeof(cudaSolverType),
-        "additional Jacobi sweeps");
+  check(storage().lazy == single.lazy,
+        "additional Jacobi sweeps reuse idle Arnoldi vectors");
   config.divB.enabled = config.divE.enabled = true;
   const auto cleaning = config.workspace(144, 15, 24, 2);
-  const size_t delta = 192 + 2 * (24 + 15) + 2 * (1 + 8 + 6 + 4) + 2 * 24 +
-                       cleaning.v - k.v + cleaning.w - k.w +
-                       cleaning.reductionSlots - k.reductionSlots;
+  const size_t delta = 192 + 2 * (24 + 15) + (1 + 8 + 6 + 4) + cleaning.v -
+                       k.v + cleaning.w - k.w + cleaning.reductionSlots -
+                       k.reductionSlots;
   check(storage().device - single.device == delta * sizeof(cudaSolverType),
         "flat cleaning storage, shared basis and scratch");
 }
@@ -373,6 +377,17 @@ void testConversions() {
 }
 
 void testFieldOptions(ConfigFile input) {
+  using iPic3D::ChebyshevInterval;
+  const ChebyshevInterval almost(1, std::nextafter(1., 2.));
+  check(almost.usable() && almost.single() && !ChebyshevInterval(1, 3).single(),
+        "single eigenvalue threshold");
+  check(ChebyshevInterval(1e308, 1e308).usable(),
+        "a representable midpoint even when the sum overflows");
+  check(!ChebyshevInterval(2, 1).usable() &&
+            !ChebyshevInterval(1e-160, 1.6e-154).usable() &&
+            !ChebyshevInterval(1e-200, 2e-200).usable() &&
+            !ChebyshevInterval(1e200, 2e200).usable(),
+        "inverted and unrepresentable Chebyshev denominators");
   for (const auto* key :
        {"Smooth", "SmoothNiter", "PoissonCorrection", "divBCorrection",
         "PoissonCorrectionCycle", "divBCorrectionCycle", "TrackParticleID"})
@@ -476,6 +491,18 @@ void testConfig(ConfigFile input) {
   work = cfg.workspace(300, 0, 0, 4);
   check(work.v == 600 && work.z == 300 && work.maxLength == 1,
         "single-step flexible Maxwell without cleaning");
+
+  for (int steps : {0, -1}) {
+    auto identity = cfg;
+    identity.poissonChebMaxIter = steps;
+    work = identity.workspace(300, 72, 100, 4);
+    check(work.v == (limit + 1) * 100 && work.z == 300,
+          "identity cleaning leaves Z sized for Block-Jacobi alone");
+    identity.method = iPic3D::MaxwellSolver::GMRES;
+    work = identity.workspace(300, 72, 100, 4);
+    check(work.v == (limit + 1) * 100 && work.z == 0,
+          "identity cleaning and GMRES share V without Z");
+  }
 
   input.add("GMRESRestartLength", limit);
   input.add("DivCleaningRestartLength", 1);

@@ -31,7 +31,7 @@ __global__ void gpuPackFieldForPclsToCenter(
     const int j = (cell / nzn) % (nyn - 1);
     const int i = cell / (nzn * (nyn - 1));
     // grid points (i, j, k), (i+1, j, k), (i+1, j+1, k), (i, j+1, k)
-    const int s0 = (i * nyn + j) * nzn + k;
+    const int s0 = stencilIdx(i, j, k, nyn, nzn);
     const int s[PackedField::Corners] = {s0, s0 + nyn * nzn,
                                          s0 + (nyn + 1) * nzn, s0 + nzn};
     cudaFieldType* const row = tile + threadIdx.x * P;

@@ -230,8 +230,9 @@ void gpuSmoothFields(const SmoothFields<N>& fields, int nx, int ny, int nz,
 //  difference along an axis is averaged over the 4 pairs of the other two.
 // =========================================================================
 
-/** The factors q = 0.25 / h of the three axes, computed once on the host
- *  (0.25 * invd is exact): an averaged difference is q * (sum of the 4). */
+/** The factors q = 0.25 / h of the three axes, shared by the directional
+ * differences (0.25 * invd is exact): an averaged difference is q * (sum of the
+ * 4). */
 template <typename T> struct DiffScale {
   T x, y, z;
 };
@@ -240,31 +241,79 @@ template <typename T> inline DiffScale<T> diffScale(T invdx, T invdy, T invdz) {
 }
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
-/** gradC2N at node (i, j, k) of the cell array C: the centres (i-1..i,
- *  j-1..j, k-1..k). */
+// Packed row for a physical Maxwell node, excluding one ghost plane per side.
+__device__ __forceinline__ int krylovNode(int i, int j, int k, int nyn,
+                                          int nzn) {
+  return stencilIdx(i - 1, j - 1, k - 1, nyn - 2, nzn - 2);
+}
+
+// Cell indices around one node. Zero strides select the same plane on a
+// flat Maxwell axis. Ordinary stencils include the neighbouring ghost cells.
+enum class ZOrder { CurlDiv, Gradient };
+
+struct NodeCells {
+  int c000, c001, c010, c011, c100, c101, c110, c111;
+
+  __device__ __forceinline__ NodeCells(int high, int si, int sj, int sk)
+      : c000(high - si - sj - sk), c001(high - si - sj), c010(high - si - sk),
+        c011(high - si), c100(high - sj - sk), c101(high - sj), c110(high - sk),
+        c111(high) {}
+
+  __device__ __forceinline__ NodeCells(int i, int j, int k, int ny, int nz)
+      : NodeCells(stencilIdx(i, j, k, ny, nz), ny * nz, nz, 1) {}
+
+  template <typename T> __device__ __forceinline__ T dx(const T* a) const {
+    return (a[c111] - a[c011]) + (a[c110] - a[c010]) + (a[c101] - a[c001]) +
+           (a[c100] - a[c000]);
+  }
+  template <typename T> __device__ __forceinline__ T dy(const T* a) const {
+    return (a[c111] - a[c101]) + (a[c110] - a[c100]) + (a[c011] - a[c001]) +
+           (a[c010] - a[c000]);
+  }
+
+  // Gradient and fused Maxwell historically add the middle edges in the
+  // opposite order to curl and standalone divergence. Keep both roundings.
+  template <ZOrder order, typename T>
+  __device__ __forceinline__ T dz(const T* a) const {
+    const T first = a[c111] - a[c110], last = a[c001] - a[c000];
+    const T left = a[c011] - a[c010], right = a[c101] - a[c100];
+    if constexpr (order == ZOrder::Gradient)
+      return first + right + left + last;
+    else
+      return first + left + right + last;
+  }
+
+  template <ZOrder order, typename T>
+  __device__ __forceinline__ T divergence(const T* x, const T* y, const T* z,
+                                          const DiffScale<T>& q) const {
+    return q.x * dx(x) + q.y * dy(y) + q.z * dz<order>(z);
+  }
+
+  template <typename T>
+  __device__ __forceinline__ void gradient(const T* a, const DiffScale<T>& q,
+                                           T& gx, T& gy, T& gz) const {
+    gx = q.x * dx(a);
+    gy = q.y * dy(a);
+    gz = q.z * dz<ZOrder::Gradient>(a);
+  }
+};
+
 template <typename T>
 __device__ __forceinline__ void
 gradC2NAt(const T* __restrict__ C, int i, int j, int k, int nyc, int nzc,
           const DiffScale<T>& q, T& gx, T& gy, T& gz) {
-  const auto c = [&](int ii, int jj, int kk) {
-    return C[stencilIdx(ii, jj, kk, nyc, nzc)];
-  };
-  const T c000 = c(i - 1, j - 1, k - 1), c001 = c(i - 1, j - 1, k);
-  const T c010 = c(i - 1, j, k - 1), c011 = c(i - 1, j, k);
-  const T c100 = c(i, j - 1, k - 1), c101 = c(i, j - 1, k);
-  const T c110 = c(i, j, k - 1), c111 = c(i, j, k);
-  gx = q.x * ((c111 - c011) + (c110 - c010) + (c101 - c001) + (c100 - c000));
-  gy = q.y * ((c111 - c101) + (c110 - c100) + (c011 - c001) + (c010 - c000));
-  gz = q.z * ((c111 - c110) + (c101 - c100) + (c011 - c010) + (c001 - c000));
+  NodeCells(i, j, k, nyc, nzc).gradient(C, q, gx, gy, gz);
 }
 
+// All N2C kernels read immutable node fields and write separate arrays.
+// Explicit read-only loads retain that fact through MaxwellImageFields.
 /** gradN2C at centre (i, j, k): the nodes (i..i+1, j..j+1, k..k+1). */
 template <typename T>
 __device__ __forceinline__ void
 gradN2CAt(const T* __restrict__ N, int i, int j, int k, int nyn, int nzn,
           const DiffScale<T>& q, T& gx, T& gy, T& gz) {
   const auto n = [&](int ii, int jj, int kk) {
-    return N[stencilIdx(ii, jj, kk, nyn, nzn)];
+    return ::__ldg(N + stencilIdx(ii, jj, kk, nyn, nzn));
   };
   const T n000 = n(i, j, k), n001 = n(i, j, k + 1);
   const T n010 = n(i, j + 1, k), n011 = n(i, j + 1, k + 1);
@@ -303,7 +352,7 @@ __device__ __forceinline__ T divN2CAt(const T* __restrict__ X,
   const bool (&y)[2] = p.on[1];
   const bool (&z)[2] = p.on[2];
   const auto n = [&](const T* a, int ii, int jj, int kk) {
-    return a[stencilIdx(ii, jj, kk, nyn, nzn)];
+    return ::__ldg(a + stencilIdx(ii, jj, kk, nyn, nzn));
   };
   const auto d = [](bool inWall, T hi, T lo) {
     return inWall ? T(0) : hi - lo;
@@ -326,30 +375,13 @@ __device__ __forceinline__ T divN2CAt(const T* __restrict__ X,
   return cx + cy + cz;
 }
 
-/** divC2N at node (i, j, k): the centres (i-1..i, j-1..j, k-1..k).  Not
- *  built on gradC2NAt: its z sum is in another order. */
 template <typename T>
 __device__ __forceinline__ T divC2NAt(const T* __restrict__ X,
                                       const T* __restrict__ Y,
                                       const T* __restrict__ Z, int i, int j,
                                       int k, int nyc, int nzc,
                                       const DiffScale<T>& q) {
-  const auto c = [&](const T* a, int ii, int jj, int kk) {
-    return a[stencilIdx(ii, jj, kk, nyc, nzc)];
-  };
-  const T cx = q.x * ((c(X, i, j, k) - c(X, i - 1, j, k)) +
-                      (c(X, i, j, k - 1) - c(X, i - 1, j, k - 1)) +
-                      (c(X, i, j - 1, k) - c(X, i - 1, j - 1, k)) +
-                      (c(X, i, j - 1, k - 1) - c(X, i - 1, j - 1, k - 1)));
-  const T cy = q.y * ((c(Y, i, j, k) - c(Y, i, j - 1, k)) +
-                      (c(Y, i, j, k - 1) - c(Y, i, j - 1, k - 1)) +
-                      (c(Y, i - 1, j, k) - c(Y, i - 1, j - 1, k)) +
-                      (c(Y, i - 1, j, k - 1) - c(Y, i - 1, j - 1, k - 1)));
-  const T cz = q.z * ((c(Z, i, j, k) - c(Z, i, j, k - 1)) +
-                      (c(Z, i - 1, j, k) - c(Z, i - 1, j, k - 1)) +
-                      (c(Z, i, j - 1, k) - c(Z, i, j - 1, k - 1)) +
-                      (c(Z, i - 1, j - 1, k) - c(Z, i - 1, j - 1, k - 1)));
-  return cx + cy + cz;
+  return NodeCells(i, j, k, nyc, nzc).divergence<ZOrder::CurlDiv>(X, Y, Z, q);
 }
 #endif
 

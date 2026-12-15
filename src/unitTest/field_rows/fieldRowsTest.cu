@@ -354,9 +354,10 @@ static void testMUdot() {
 
       const PointBox interior = {pointRange(1, nx - 2), pointRange(1, ny - 2),
                                  pointRange(1, nz - 2)};
+      const auto sets = makeMUdotSets(qom.data(), ns, kDt, kC, kFourPI, kDelt);
       gpuMUdot(out[0].p, out[1].p, out[2].p, dv[0].p, dv[1].p, dv[2].p, db[0].p,
-               db[1].p, db[2].p, dbe[0].p, dbe[1].p, dbe[2].p, drho.p,
-               qom.data(), ns, kDt, kC, kFourPI, kDelt, nx, ny, nz, interior);
+               db[1].p, db[2].p, dbe[0].p, dbe[1].p, dbe[2].p, drho.p, sets, nx,
+               ny, nz, interior);
       // the boundary layers {1, 2, nx-3, nx-2} along x (as a split image
       // launches them), one run along y and z
       const PointBox layers = {pointRuns(1, 2, nx - 3, nx - 2),
@@ -372,12 +373,10 @@ static void testMUdot() {
       if (nx >= 6) {
         gpuMUdot(part[0].p, part[1].p, part[2].p, dv[0].p, dv[1].p, dv[2].p,
                  db[0].p, db[1].p, db[2].p, dbe[0].p, dbe[1].p, dbe[2].p,
-                 drho.p, qom.data(), ns, kDt, kC, kFourPI, kDelt, nx, ny, nz,
-                 layers);
+                 drho.p, sets, nx, ny, nz, layers);
         gpuMUdot(listed[0].p, listed[1].p, listed[2].p, dv[0].p, dv[1].p,
                  dv[2].p, db[0].p, db[1].p, db[2].p, dbe[0].p, dbe[1].p,
-                 dbe[2].p, drho.p, qom.data(), ns, kDt, kC, kFourPI, kDelt, nx,
-                 ny, nz, list);
+                 dbe[2].p, drho.p, sets, nx, ny, nz, list);
       }
       for (int s = 0; s < ns; s++)
         gpuMUdotSpecies(ref[0].p, ref[1].p, ref[2].p, dv[0].p, dv[1].p, dv[2].p,
@@ -804,10 +803,11 @@ static void testImageKernels() {
     Dev mWhole[3] = {Dev(fillN), Dev(fillN), Dev(fillN)};
     Dev mList[3] = {Dev(fillN), Dev(fillN), Dev(fillN)};
     Dev mSplit[3] = {Dev(fillN), Dev(fillN), Dev(fillN)};
+    const auto sets = makeMUdotSets(qom.data(), ns, kDt, kC, kFourPI, kDelt);
     auto mudot = [&](Dev* out, const auto& box) {
       gpuMUdot(out[0].p, out[1].p, out[2].p, dv[0].p, dv[1].p, dv[2].p, db[0].p,
-               db[1].p, db[2].p, dbe[0].p, dbe[1].p, dbe[2].p, drho.p,
-               qom.data(), ns, kDt, kC, kFourPI, kDelt, nxn, nyn, nzn, box);
+               db[1].p, db[2].p, dbe[0].p, dbe[1].p, dbe[2].p, drho.p, sets,
+               nxn, nyn, nzn, box);
     };
     mudot(mWhole, b.mudot.box[0]); // reference: 3D launch of the whole box
     mudot(mList, b.mudot);
@@ -831,11 +831,19 @@ static void testImageKernels() {
     ImageWalls walls;
     walls.lo[1] = 1;
     walls.hi[2] = nzc - 2;
+    auto imageFields = [&](std::deque<Dev>& cells) {
+      MaxwellImageFields fields{{},
+                                {dv[0].p, dv[1].p, dv[2].p},
+                                {mWhole[0].p, mWhole[1].p, mWhole[2].p},
+                                nyn,
+                                nzn,
+                                diffScale(ix, iy, iz)};
+      for (size_t a = 0; a < std::size(fields.cells); ++a)
+        fields.cells[a] = cells[a].p;
+      return fields;
+    };
     auto cellOps = [&](std::deque<Dev>& o, const auto& box) {
-      gpuMaxwellLocalCenterOps(o[0].p, o[1].p, o[2].p, o[3].p, o[4].p, o[5].p,
-                               o[6].p, o[7].p, o[8].p, o[9].p, dv[0].p, dv[1].p,
-                               dv[2].p, mWhole[0].p, mWhole[1].p, mWhole[2].p,
-                               nxc, nyc, nzc, ix, iy, iz, walls, box);
+      gpuMaxwellLocalCenterOps(imageFields(o), walls, box);
     };
     cellOps(cWhole, b.cells.box[0]);
     cellOps(cList, b.cells);
@@ -867,11 +875,7 @@ static void testImageKernels() {
     const Vec fillK(nK, sentinel);
     Dev kWhole(fillK), kList(fillK), kSplit(fillK);
     auto nodeOps = [&](Dev& out, const auto& box, const CellIndex& ci) {
-      gpuMaxwellLocalNodeFused(
-          out.p, dcell[0].p, dcell[1].p, dcell[2].p, dcell[3].p, dcell[4].p,
-          dcell[5].p, dcell[6].p, dcell[7].p, dcell[8].p, dcell[9].p, dv[0].p,
-          dv[1].p, dv[2].p, mWhole[0].p, mWhole[1].p, mWhole[2].p, nxn, nyn,
-          nzn, ix, iy, iz, dt2, box, ci);
+      gpuMaxwellLocalNodeFused(out.p, imageFields(dcell), dt2, box, ci);
     };
     nodeOps(kWhole, b.nodes.box[0], b.cellIndex);
     nodeOps(kList, b.nodes, b.cellIndex);

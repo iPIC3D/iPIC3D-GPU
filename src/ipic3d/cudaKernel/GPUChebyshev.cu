@@ -19,6 +19,22 @@
 #include <type_traits>
 #include <utility>
 
+namespace {
+struct FirstStep {
+  double invTheta, b, Ab;
+};
+struct NextStep {
+  double y, b, z;
+};
+
+FirstStep firstStep(double theta, double delta, double rho) {
+  return {1.0 / theta, 4.0 * rho / delta, -2.0 * rho / (delta * theta)};
+}
+NextStep nextStep(double delta, double sigma, double rho, double previous) {
+  return {rho * 2.0 * sigma, rho * 2.0 / delta, -rho * previous};
+}
+} // namespace
+
 // =========================================================================
 //  Step 1 kernel:  z = b/theta,  y = coeff_b*b + coeff_Ab*Ab
 // =========================================================================
@@ -40,14 +56,10 @@ void gpuChebyshevStep1(cudaSolverType* d_y, cudaSolverType* d_z,
                        const cudaSolverType* d_b, const cudaSolverType* d_Ab,
                        cudaSolverType theta, cudaSolverType delta,
                        cudaSolverType rho, int n, cudaStream_t stream) {
-  constexpr int BLK = 256;
-  int nblk = (n + BLK - 1) / BLK;
-  cudaSolverType invTheta = 1.0 / theta;
-  cudaSolverType coeff_b = 4.0 * rho / delta; // 2*rho/delta * 2
-  cudaSolverType coeff_Ab =
-      -2.0 * rho / (delta * theta); // 2*rho/delta * (-1/theta)
-  k_chebyshevStep1<<<nblk, BLK, 0, stream>>>(d_y, d_z, d_b, d_Ab, invTheta,
-                                             coeff_b, coeff_Ab, n);
+  const auto a = firstStep(theta, delta, rho);
+  const int blocks = getGridSize(n, DEFAULT_BLOCK_SIZE);
+  k_chebyshevStep1<<<blocks, DEFAULT_BLOCK_SIZE, 0, stream>>>(
+      d_y, d_z, d_b, d_Ab, a.invTheta, a.b, a.Ab, n);
   cudaErrChk(cudaGetLastError());
 }
 
@@ -55,10 +67,10 @@ void gpuChebyshevStep1(cudaSolverType* d_y, cudaSolverType* d_z,
 //  Step N kernel:  w = fY*y + fB*b + fAy*Ay + fZ*z
 // =========================================================================
 template <typename T>
-__global__ void
-k_chebyshevStepN(T* __restrict__ d_w, const T* __restrict__ d_y,
-                 const T* __restrict__ d_z, const T* __restrict__ d_b,
-                 const T* __restrict__ d_Ay, T fY, T fB, T fAy, T fZ, int n) {
+__global__ void k_chebyshevStepN(T* d_w, const T* __restrict__ d_y,
+                                 const T* d_z, const T* __restrict__ d_b,
+                                 const T* __restrict__ d_Ay, T fY, T fB, T fAy,
+                                 T fZ, int n) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= n)
     return;
@@ -70,14 +82,10 @@ void gpuChebyshevStepN(cudaSolverType* d_w, const cudaSolverType* d_y,
                        const cudaSolverType* d_Ay, cudaSolverType delta,
                        cudaSolverType sigma, cudaSolverType rho,
                        cudaSolverType rhoOld, int n, cudaStream_t stream) {
-  constexpr int BLK = 256;
-  int nblk = (n + BLK - 1) / BLK;
-  cudaSolverType fY = rho * 2.0 * sigma;
-  cudaSolverType fB = rho * 2.0 / delta;
-  cudaSolverType fAy = -rho * 2.0 / delta; // from  b - A(y)
-  cudaSolverType fZ = -rho * rhoOld;
-  k_chebyshevStepN<<<nblk, BLK, 0, stream>>>(d_w, d_y, d_z, d_b, d_Ay, fY, fB,
-                                             fAy, fZ, n);
+  const auto a = nextStep(delta, sigma, rho, rhoOld);
+  const int blocks = getGridSize(n, DEFAULT_BLOCK_SIZE);
+  k_chebyshevStepN<<<blocks, DEFAULT_BLOCK_SIZE, 0, stream>>>(
+      d_w, d_y, d_z, d_b, d_Ay, a.y, a.b, -a.b, a.z, n);
   cudaErrChk(cudaGetLastError());
 }
 
@@ -394,19 +402,19 @@ void gpuChebyshevPoissonStep1(cudaSolverType* out, cudaSolverType* z,
                               cudaSolverType theta, cudaSolverType delta,
                               cudaSolverType rho, cudaSolverType outScale,
                               cudaStream_t stream) {
+  const auto a = firstStep(theta, delta, rho);
+  // Lap27 evaluates L directly. The polynomial acts on -L.
   if constexpr (std::is_same_v<Op, Lap27Op>) {
     const Lap27Step s = lap27Step(op);
     const int neg = lap27StepNeg(outScale);
     lap27StepDispatch(op, [&](auto flat, auto faces) {
       k_chebyshevLap27Step1<decltype(flat)::value, decltype(faces)::value>
-          <<<rowBlocks(op), kRowBlock, 0, stream>>>(
-              out, z, b, s, 1.0 / theta, 4.0 * rho / delta,
-              2.0 * rho / (delta * theta), neg);
+          <<<rowBlocks(op), kRowBlock, 0, stream>>>(out, z, b, s, a.invTheta,
+                                                    a.b, -a.Ab, neg);
     });
   } else {
     k_chebyshevPoissonStep1<<<rowBlocks(op), kRowBlock, 0, stream>>>(
-        out, z, b, op, 1.0 / theta, 4.0 * rho / delta,
-        -2.0 * rho / (delta * theta), outScale);
+        out, z, b, op, a.invTheta, a.b, a.Ab, outScale);
   }
   cudaErrChk(cudaGetLastError());
 }
@@ -418,19 +426,19 @@ void gpuChebyshevPoissonStepN(cudaSolverType* out, const cudaSolverType* y,
                               cudaSolverType sigma, cudaSolverType rho,
                               cudaSolverType rhoOld, cudaSolverType outScale,
                               cudaStream_t stream) {
+  const auto a = nextStep(delta, sigma, rho, rhoOld);
+  // Lap27 evaluates L directly. The polynomial acts on -L.
   if constexpr (std::is_same_v<Op, Lap27Op>) {
     const Lap27Step s = lap27Step(op);
     const int neg = lap27StepNeg(outScale);
     lap27StepDispatch(op, [&](auto flat, auto faces) {
       k_chebyshevLap27StepN<decltype(flat)::value, decltype(faces)::value>
-          <<<rowBlocks(op), kRowBlock, 0, stream>>>(
-              out, y, z, b, s, rho * 2.0 * sigma, rho * 2.0 / delta,
-              rho * 2.0 / delta, -rho * rhoOld, neg);
+          <<<rowBlocks(op), kRowBlock, 0, stream>>>(out, y, z, b, s, a.y, a.b,
+                                                    a.b, a.z, neg);
     });
   } else {
     k_chebyshevPoissonStepN<<<rowBlocks(op), kRowBlock, 0, stream>>>(
-        out, y, z, b, op, rho * 2.0 * sigma, rho * 2.0 / delta,
-        -rho * 2.0 / delta, -rho * rhoOld, outScale);
+        out, y, z, b, op, a.y, a.b, -a.b, a.z, outScale);
   }
   cudaErrChk(cudaGetLastError());
 }
@@ -457,28 +465,26 @@ void gpuChebyshevCleaning(cudaSolverType* x, const cudaSolverType* b,
     gpuEq(x, b, n, stream);
     return;
   }
-  const double theta = 0.5 * (eigMin + eigMax), delta = 0.5 * (eigMax - eigMin);
   if (!(eigMax > 0.0)) {
     gpuScaleCopy(x, b, -1.0, n, stream);
     return;
   }
-  if (delta <= 1e-12 * theta) {
-    gpuScaleCopy(x, b, -1.0 / theta, n, stream);
+  const iPic3D::ChebyshevInterval interval(eigMin, eigMax);
+  if (interval.single()) {
+    gpuScaleCopy(x, b, -1.0 / interval.theta, n, stream);
     return;
   }
-  const double sigma = theta / delta;
-  double rhoOld = 1.0 / sigma;
-  double rho = 1.0 / (2.0 * sigma - rhoOld);
-  // x₀ = 0, so r₀ = b.  Steps 0 and 1: z = b/θ, y = f(b, (-L) b)
-  gpuChebyshevPoissonStep1(steps == 1 ? x : y, z, b, op, theta, delta, rho,
-                           steps == 1 ? -1.0 : 1.0, stream);
-  // Steps 2..steps: z ← f(y, z, b, (-L) y) in place, then swap y and z
-  for (int step = 2; step <= steps; step++) {
-    rhoOld = rho;
-    rho = 1.0 / (2.0 * sigma - rhoOld);
-    const bool last = step == steps;
-    gpuChebyshevPoissonStepN(last ? x : z, y, z, b, op, delta, sigma, rho,
-                             rhoOld, last ? -1.0 : 1.0, stream);
+  ChebyshevIteration it(interval);
+  gpuChebyshevPoissonStep1(steps == 1 ? x : y, z, b, op, interval.theta,
+                           interval.delta, it.rho, steps == 1 ? -1.0 : 1.0,
+                           stream);
+  // Overwrite the previous iterate, negating only the final result.
+  for (int step = 1; step < steps; ++step) {
+    it.advance();
+    const bool last = step == steps - 1;
+    gpuChebyshevPoissonStepN(last ? x : z, y, z, b, op, interval.delta,
+                             it.sigma, it.rho, it.previous, last ? -1.0 : 1.0,
+                             stream);
     std::swap(y, z);
   }
 }

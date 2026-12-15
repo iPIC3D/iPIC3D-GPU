@@ -36,6 +36,17 @@ struct ParticleSoADevice {
     return trackParticleID;
   }
 
+  // Compaction and splitting transfer charge and identity differently.
+  __device__ __forceinline__ void copyPhaseSpace(uint32_t dst,
+                                                 uint32_t src) const {
+    x[dst] = x[src];
+    y[dst] = y[src];
+    z[dst] = z[src];
+    u[dst] = u[src];
+    v[dst] = v[src];
+    w[dst] = w[src];
+  }
+
   __host__ __device__ __forceinline__ cudaPclType_U* getU() const { return u; }
   __host__ __device__ __forceinline__ cudaPclType_V* getV() const { return v; }
   __host__ __device__ __forceinline__ cudaPclType_W* getW() const { return w; }

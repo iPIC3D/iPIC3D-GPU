@@ -1165,7 +1165,34 @@ void runManufacturedCase(EMfields3D& fields, Grid3DCU& grid,
       "manufactured MUdot is zero; density/B setup is not exercising the "
       "full Maxwell operator");
 
+  // Check the first power step against (v, A v) / (v, v) over all ranks.
+  const auto comm = fields.get_vct().getFieldComm();
+  const double v = 1.0 / std::sqrt(double(nMaxwell));
+  gpuEqValue(sourceOnly.devPtr(), v, nMaxwell, stream);
+  fields.gpuMaxwellImage(rhs.devPtr(), sourceOnly.devPtr());
+  double dot[2] = {0, nMaxwell * v * v};
+  for (double av : toHost(rhs.devPtr(), nMaxwell, stream))
+    dot[0] += v * av;
+  MPI_Allreduce(MPI_IN_PLACE, dot, 2, MPI_DOUBLE, MPI_SUM, comm);
+  const auto image = fields.gpuMaxwellImageFn();
+  check.near("global Rayleigh quotient",
+             fields.gpuEstimateMaxEigenvalue(image, nMaxwell, 1, comm),
+             dot[0] / dot[1], 0, 0, 0);
+
   fields.gpuMaxwellImage(rhs.devPtr(), exact.devPtr());
+
+  // A collapsed Chebyshev interval gives x = x0 + (b - A*x0)/theta.
+  // Reuse the temporary vector before building the physical source below.
+  sourceOnly.setZero(stream);
+  fields.gpuChebyshevSolve(sourceOnly.devPtr(), nMaxwell, rhs.devPtr(), image,
+                           3, 2.0, 2.0, comm);
+  PinnedVector<cudaSolverType> correction(nMaxwell), b(nMaxwell);
+  sourceOnly.copyToHost(correction.data(), stream);
+  rhs.copyToHost(b.data(), stream);
+  cudaErrChk(cudaStreamSynchronize(stream));
+  for (int i = 0; i < nMaxwell; ++i)
+    check.near("single eigenvalue correction", correction[i], b[i] / 2, i, 0,
+               0);
 
   zeroGpuFields(gpuElectricFields(fields), stream);
   fields.gpuMaxwellSource(sourceOnly.devPtr());
@@ -3603,12 +3630,13 @@ int checkParticleFaces(TestInput input) {
 // Compare the cleaning potential against an ordinary solve with the buffer
 // charge removed explicitly. Xright spans two ranks (5 cells split 3+2);
 // Yleft meets it at a corner. Zleft's outflow code is on a periodic axis.
-int checkOpenLayerCleaning(TestInput input, int rank) {
+int checkOpenLayerCleaning(TestInput input, int rank, int steps) {
   input.Lx = input.nxc = 5;
   input.Ly = input.nyc = 22;
   input.Lz = input.nzc = 6;
   ConfigFile config = input.config(TestCase::Manufactured);
   config.add("PoissonCorrection", "yes");
+  config.add("PoissonChebMaxIter", steps);
   config.add("PERIODICX_P", 0);
   config.add("bcPfaceXright", BCparticles::OPEN_OUTFLOW);
   config.add("PERIODICY", 0);
@@ -3724,7 +3752,8 @@ int runCase(TestCase testCase, int rank, int nprocs, const TestInput& input) {
 int runCaseInModes(TestCase testCase, int rank, int nprocs, TestInput input) {
   int failures = 0;
   if (testCase == TestCase::InflowLayers)
-    failures += checkOpenLayerCleaning(input, rank);
+    for (int steps : {iPic3D::kDefaultSolverConfig.poissonChebMaxIter, 0})
+      failures += checkOpenLayerCleaning(input, rank, steps);
   if (testCase == TestCase::ObliqueWave) {
     const int local = runInterpolationRangeComplementRegression(rank);
     MPI_Allreduce(&local, &failures, 1, MPI_INT, MPI_SUM,

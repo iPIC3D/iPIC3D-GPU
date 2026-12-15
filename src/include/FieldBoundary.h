@@ -35,8 +35,16 @@
 
 #include <algorithm>
 
-/** Most arrays filled by one launch. */
-inline constexpr int kGhostBatchMax = 10;
+// The Maxwell cell batch is the largest ghost set. The nine derivatives
+// are in component-major order, followed by div(mu E).
+namespace MaxwellCells {
+__host__ __device__ constexpr int gradient(int component, int axis) {
+  return 3 * component + axis;
+}
+inline constexpr int divergence = 3 * 3;
+inline constexpr int count = divergence + 1;
+} // namespace MaxwellCells
+inline constexpr int kGhostBatchMax = MaxwellCells::count;
 /** Most reads of one ghost value: a point on three faces, two reads per
  *  face rule. */
 inline constexpr int kGhostLeaves = 1 << 3;

@@ -3,11 +3,6 @@
 
 #include "cudaTypeDef.cuh"
 
-/** Row-major [i][j][k] index of an array with extents (., ny, nz). */
-__host__ __device__ inline int stencilIdx(int i, int j, int k, int ny, int nz) {
-  return (i * ny + j) * nz + k;
-}
-
 /** The conductor face planes among the node planes of cell (i, j, k):
  *  on[e][s] for its low (s = 0) and high (s = 1) node plane along axis e.
  *  The default has none: the stencils below are then the plain ones (the

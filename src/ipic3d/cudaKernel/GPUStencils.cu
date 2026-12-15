@@ -99,57 +99,19 @@ template <typename T>
 __global__ void k_curlC2N(T* __restrict__ curlXN, T* __restrict__ curlYN,
                           T* __restrict__ curlZN, const T* __restrict__ vecXC,
                           const T* __restrict__ vecYC,
-                          const T* __restrict__ vecZC, int nxn, int nyn,
-                          int nzn, int nyc, int nzc, DiffScale<T> q) {
+                          const T* __restrict__ vecZC, int nxc, int nyc,
+                          int nzc, DiffScale<T> q) {
   int i = blockIdx.z * blockDim.z + threadIdx.z + 1;
   int j = blockIdx.y * blockDim.y + threadIdx.y + 1;
   int k = blockIdx.x * blockDim.x + threadIdx.x + 1;
-  if (i > nxn - 2 || j > nyn - 2 || k > nzn - 2)
+  if (i >= nxc || j >= nyc || k >= nzc)
     return;
 
-  const auto C_ = [&](const T* a, int ii, int jj, int kk) {
-    return a[stencilIdx(ii, jj, kk, nyc, nzc)];
-  };
-  // curl_X = dZdy - dYdz
-  T compZDY =
-      q.y * ((C_(vecZC, i, j, k) - C_(vecZC, i, j - 1, k)) +
-             (C_(vecZC, i, j, k - 1) - C_(vecZC, i, j - 1, k - 1)) +
-             (C_(vecZC, i - 1, j, k) - C_(vecZC, i - 1, j - 1, k)) +
-             (C_(vecZC, i - 1, j, k - 1) - C_(vecZC, i - 1, j - 1, k - 1)));
-  T compYDZ =
-      q.z * ((C_(vecYC, i, j, k) - C_(vecYC, i, j, k - 1)) +
-             (C_(vecYC, i - 1, j, k) - C_(vecYC, i - 1, j, k - 1)) +
-             (C_(vecYC, i, j - 1, k) - C_(vecYC, i, j - 1, k - 1)) +
-             (C_(vecYC, i - 1, j - 1, k) - C_(vecYC, i - 1, j - 1, k - 1)));
-
-  // curl_Y = dXdz - dZdx
-  T compXDZ =
-      q.z * ((C_(vecXC, i, j, k) - C_(vecXC, i, j, k - 1)) +
-             (C_(vecXC, i - 1, j, k) - C_(vecXC, i - 1, j, k - 1)) +
-             (C_(vecXC, i, j - 1, k) - C_(vecXC, i, j - 1, k - 1)) +
-             (C_(vecXC, i - 1, j - 1, k) - C_(vecXC, i - 1, j - 1, k - 1)));
-  T compZDX =
-      q.x * ((C_(vecZC, i, j, k) - C_(vecZC, i - 1, j, k)) +
-             (C_(vecZC, i, j, k - 1) - C_(vecZC, i - 1, j, k - 1)) +
-             (C_(vecZC, i, j - 1, k) - C_(vecZC, i - 1, j - 1, k)) +
-             (C_(vecZC, i, j - 1, k - 1) - C_(vecZC, i - 1, j - 1, k - 1)));
-
-  // curl_Z = dYdx - dXdy
-  T compYDX =
-      q.x * ((C_(vecYC, i, j, k) - C_(vecYC, i - 1, j, k)) +
-             (C_(vecYC, i, j, k - 1) - C_(vecYC, i - 1, j, k - 1)) +
-             (C_(vecYC, i, j - 1, k) - C_(vecYC, i - 1, j - 1, k)) +
-             (C_(vecYC, i, j - 1, k - 1) - C_(vecYC, i - 1, j - 1, k - 1)));
-  T compXDY =
-      q.y * ((C_(vecXC, i, j, k) - C_(vecXC, i, j - 1, k)) +
-             (C_(vecXC, i, j, k - 1) - C_(vecXC, i, j - 1, k - 1)) +
-             (C_(vecXC, i - 1, j, k) - C_(vecXC, i - 1, j - 1, k)) +
-             (C_(vecXC, i - 1, j, k - 1) - C_(vecXC, i - 1, j - 1, k - 1)));
-
-  int nidx = stencilIdx(i, j, k, nyn, nzn);
-  curlXN[nidx] = compZDY - compYDZ;
-  curlYN[nidx] = compXDZ - compZDX;
-  curlZN[nidx] = compYDX - compXDY;
+  const NodeCells cells(i, j, k, nyc, nzc);
+  const int nidx = stencilIdx(i, j, k, nyc + 1, nzc + 1);
+  curlXN[nidx] = q.y * cells.dy(vecZC) - q.z * cells.dz<ZOrder::CurlDiv>(vecYC);
+  curlYN[nidx] = q.z * cells.dz<ZOrder::CurlDiv>(vecXC) - q.x * cells.dx(vecZC);
+  curlZN[nidx] = q.x * cells.dx(vecYC) - q.y * cells.dy(vecXC);
 }
 
 template <typename T>
@@ -316,10 +278,9 @@ void gpuCurlC2N(cudaSolverType* curlXN, cudaSolverType* curlYN,
                 int nxn, int nyn, int nzn, cudaSolverType invdx,
                 cudaSolverType invdy, cudaSolverType invdz,
                 cudaStream_t stream) {
-  int nyc = nyn - 1, nzc = nzn - 1;
   const PointLaunch L = pointLaunch(nxn - 2, nyn - 2, nzn - 2);
   k_curlC2N<<<L.grid, L.block, 0, stream>>>(
-      curlXN, curlYN, curlZN, vecXC, vecYC, vecZC, nxn, nyn, nzn, nyc, nzc,
+      curlXN, curlYN, curlZN, vecXC, vecYC, vecZC, nxn - 1, nyn - 1, nzn - 1,
       diffScale(invdx, invdy, invdz));
   cudaErrChk(cudaGetLastError());
 }

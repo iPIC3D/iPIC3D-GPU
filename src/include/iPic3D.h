@@ -154,8 +154,6 @@ public:
   bool MoverAwaitAndPclExchange(int cycle);
   void processPlanetParticles(int cycle);
   void injectExosphereParticles();
-  /** Ensure the selected species are sorted by cell on the GPU (synchronous). */
-  void sortSpecies(const std::vector<int>& mask);
   /**
    * @brief Advance the magnetic field for one cycle.
    *
@@ -282,11 +280,9 @@ private:
    */
   void refreshFieldForPclsDeviceBuffer(bool synchronize);
   void initCellSorter(int species);
-  /**
-   * @brief Ensure full cell order on the species stream. Before a new sort,
-   * callers must protect buffer reallocation and wait for other readers.
-   */
-  void ensureSpeciesSorted(int species);
+  /** Ensure cell order on the species stream. Analysis sorts publish the
+   *  new particle descriptor to readers on other streams via cycleEndEvent. */
+  void ensureSpeciesSorted(int species, bool forAnalysis = false);
   // Particle count control (inputs ParticleSplitting, ParticleMerging)
   /** @brief Reference counts and split geometry of the species. */
   void initParticleControl();
@@ -454,17 +450,9 @@ private:
                                       ///< heatFluxStream D2D reads of
                                       ///< d_rhons/d_Jxs/d_Jys/d_Jzs. Heat
                                       ///< flux only.
-  // Per-species end-of-cycle event, recorded on streams[i] right after the
-  // moment scatter (gpuScatterMomentsD2D) at the end of
-  // MoverAwaitAndPclExchange. Captures both: (a) all in-place SoA writes for
-  // cycle i are complete, and (b) the species' moments are in the field
-  // solver's arrays. Used by:
-  //   - MomentsAwait()        (host-side cudaEventSynchronize)
-  //   - outputCopyAsync()     (cudaStreamWaitEvent on outputStream)
-  //   - ScheduleHeatFlux() and the data analysis (startAnalysis):
-  //     cudaStreamWaitEvent on their streams (outputCopyAsync records it
-  //     again after the sort of a checkpoint or of a capped particle output
-  //     and after the count of the particles a species writes)
+  // Recorded on streams[i] after moment scatter for MomentsAwait, then
+  // again after output preparation or a new analysis sort. Heat flux and
+  // analysis wait for the latest particle layout and device descriptor.
   cudaEvent_t* cycleEndEvent; // [ns]
   // Per-species events of cudaLauncherAsync, created once in initCUDA.
   cudaEvent_t* moverHashedReadyEvt; // [ns] : recorded on streams[i]   after

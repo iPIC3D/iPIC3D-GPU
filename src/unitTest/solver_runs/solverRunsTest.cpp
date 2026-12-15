@@ -9,6 +9,7 @@
  *   restart         a run cut in two by a restart against the same run
  *                   without one, at the cycle of the restart: the same E and
  *                   particle energies, B within what its rebuild changes.
+ *   analysis sort   cycle-zero histograms with startup and on-demand sorting.
  *   deposit         a cold drifting plasma, sorted by cell and not: the bulk
  *                   energy of the deposited moments is the kinetic energy of
  *                   the particles, and the two deposits give the same run.
@@ -895,6 +896,33 @@ void testRestart(const Build& build) {
           std::string("the ") + set +
               " probe at the restart cycle: " + sci(probes));
   }
+}
+
+void testAnalysisSort(const Build& build) {
+  // At cycle zero the same particles reach analysis in both runs. Disable
+  // spectra so field packing cannot hide a missing sort dependency.
+  const Keys keys = gemKeys(1, 1, 1) + kQuiet +
+                    Keys{{"DataAnalysisCycle", "1"},
+                         {"VelocityHistogram", "1"},
+                         {"VelocityHistogramMacrocells", "1"},
+                         {"VelocityHistGMMSpecies", "0 1 0 1"},
+                         {"VelocitySpectra", "0"},
+                         {"MacrocellNx", "4"},
+                         {"MacrocellNy", "4"},
+                         {"MacrocellNz", "1"}};
+  const auto early = build.work / "sort_startup";
+  const auto late = build.work / "sort_analysis";
+  if (!runSolver(build, early, kGem2D, keys + Keys{{"SortingCycle", "1"}}, 1) ||
+      !runSolver(build, late, kGem2D, keys + Keys{{"SortingCycle", "0"}}, 1))
+    return;
+
+  const auto file = "velocityHistogram/subDomain0_histograms.bin";
+  std::ifstream a(early / file, std::ios::binary);
+  std::ifstream b(late / file, std::ios::binary);
+  using Bytes = std::istreambuf_iterator<char>;
+  check(a && b && a.peek() != std::char_traits<char>::eof() &&
+            std::equal(Bytes(a), Bytes{}, Bytes(b), Bytes{}),
+        "macrocell histograms agree for reused and on-demand sorts");
 }
 
 void testDeposit(const Build& build) {
@@ -1851,7 +1879,8 @@ const struct {
   std::initializer_list<void (*)(const Build&)> tests;
 } groups[] = {
     {"reconnection",
-     {testReconnection, testRestart, testDeposit, testDecomposition}},
+     {testReconnection, testRestart, testAnalysisSort, testDeposit,
+      testDecomposition}},
     {"sheath", {testOpenFaceSheath}},
     {"outflow", {testOutflowZeroCurrent, testMagnetosphere}},
     {"cases_2d", {testCases2D}},

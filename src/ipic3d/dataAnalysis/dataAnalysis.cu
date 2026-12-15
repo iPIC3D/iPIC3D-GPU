@@ -151,7 +151,7 @@ public:
 private:
   c_Solver& solver;
   const DataAnalysisInput input;
-  std::vector<int> sortMask;
+  std::vector<int> speciesToSort;
   // the GPU work of the analyses, below the field solve it overlaps; null
   // when no analysis is on
   OwnedStream stream;
@@ -307,9 +307,10 @@ void dataAnalysisPipelineImpl::initAnalyses() {
                   sizeof(macrocellSpectra::macrocellHistType));
   }
   if (macrocellHistogram || macrocellHist) {
-    sortMask.resize(solver.ns);
+    speciesToSort.reserve(solver.ns);
     for (int s = 0; s < solver.ns; ++s)
-      sortMask[s] = input.sortsSpecies(s);
+      if (input.sortsSpecies(s))
+        speciesToSort.push_back(s);
   }
 }
 
@@ -536,11 +537,10 @@ void dataAnalysisPipelineImpl::writeFits(int cycle, int species) {
 /**
  * @brief The analyses of one cycle, species by species to save GPU memory.
  * @details Runs on the pipeline's thread and on its stream, while the main
- * thread solves the field on the solver stream (of higher priority). It reads
- * the particles (the stream waits for their last sort, see startAnalysis),
- * and for the macrocell analyses the cell offsets of prepareAnalysis (and
- * for the spectra its field), synchronised before; the main thread changes none
- * of them until waitForAnalysis() returns. Every species ends with the stream
+ * thread solves the field on the solver stream (of higher priority).
+ * startAnalysis orders reads of particles and cell ranges after their last
+ * sort. The main thread keeps them and the packed field unchanged until
+ * waitForAnalysis() returns. Every species ends with the stream
  * drained: the next one rewrites the host buffers of the copies, and the
  * mover changes the particles after waitForAnalysis().
  * @param cycle Simulation cycle being analysed.
@@ -597,14 +597,13 @@ void dataAnalysisPipelineImpl::analysisEntry(int cycle) {
   }
 }
 
-/** The macrocell analyses read the particles sorted by cell: sort the
- *  species of the spectra and of the macrocell histograms. The spectra read B
- *  from the mover's field buffer: pack the current field (the buffer holds
- *  the B of before the last CalculateB). */
+/** Prepare cell ranges before scheduling heat flux and analysis. Spectra
+ *  also need the magnetic field updated by the last CalculateB. */
 void dataAnalysisPipelineImpl::prepareAnalysis(int cycle) {
-  if (!input.runsAt(cycle) || sortMask.empty())
+  if (!input.runsAt(cycle))
     return;
-  solver.sortSpecies(sortMask);
+  for (int s : speciesToSort)
+    solver.ensureSpeciesSorted(s, /*forAnalysis=*/true);
   if (macrocellHist)
     solver.refreshFieldForPclsDeviceBuffer(true);
 }
@@ -622,9 +621,7 @@ void dataAnalysisPipelineImpl::startAnalysis(int cycle) {
            input.velocityHistogram ? "histogram " : "", input.gmm ? "GMM " : "",
            input.velocitySpectra ? "macrocellSpectra" : "");
 
-  // the particles are final after the last work on their streams: the sort
-  // of a checkpoint or of a capped particle output (outputCopyAsync) runs
-  // there with no host wait
+  // Rank histograms also need to wait for any sort requested by output.
   for (int i = 0; i < solver.ns; i++)
     cudaErrChk(cudaStreamWaitEvent(stream.get(), solver.cycleEndEvent[i], 0));
   analysisCycle = cycle;

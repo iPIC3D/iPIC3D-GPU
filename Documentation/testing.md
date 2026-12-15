@@ -98,7 +98,7 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `probes` | 8 | Stationary and moving probes on the GPU with arrays of the test, their messages (none for stationary ones without averaging) and their check, their files on a restart, and their weights against those of the mover |
 | `solver_config` | 1 | Numeric conversion, flag and mask policies, independent cleaning schedules, smoothing, Maxwell settings, Krylov workspaces, loading profiles, lattice indexing, IDs, interpolation, pitch and velocity rejection, checkpoint selection with malformed manifests, unsupported layouts or missing and empty rank files, and uneven restart remapping (CPU only, `BENCHMARK_MODE=0`) |
 | `solver_input` | 2 | Invalid scalars, lists, switches and intervals, one diagnostic per failure, legacy warnings and the effective zero-pass setting (CPU only, `BENCHMARK_MODE=0`) |
-| `solver_runs_reconnection` | 1, 4 | GEM energy, cleaning, analysis, serial HDF5 tensor totals, particle control, restart continuity, deposits, conservation and rank-layout comparisons |
+| `solver_runs_reconnection` | 1, 4 | GEM energy, cleaning, analysis, macrocell histograms with reused and on-demand sorts, serial HDF5 tensor totals, particle control, restart continuity, deposits, conservation and rank-layout comparisons |
 | `solver_runs_sheath` | 2, 4 | Open-face sheaths, rejection of corrupt particle counts and checkpoint remapping across rank layouts |
 | `solver_runs_outflow` | 1, 2, 4 | Zero-current control, invalid outflow settings, planet charge balance, injection and diagnostics across restarts |
 | `solver_runs_cases_2d` | 4 | 2D initial conditions, particle loading, invalid drift and stationary, moving and orbiting probes |

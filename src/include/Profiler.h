@@ -200,7 +200,7 @@ enum class Region : std::uint8_t {
   MomentDeposit,     ///< moment kernels of one species (in ParticleAppend)
   MomentScatter,     ///< moments into the field-solver arrays
   ParticleSort,      ///< cell sort outside the mover pipeline
-  SortWait,          ///< wait for the cell sorts of the analysis or moments
+  SortWait,          ///< wait before rotating a cell sort's particle pointers
   // ---- output (iPIC3Dlib.cu, IOManager.cpp, AsyncOutput.cpp)
   OutputPoll,         ///< completion of deferred output jobs
   FieldCopyD2H,       ///< field arrays to the host

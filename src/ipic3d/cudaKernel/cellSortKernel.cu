@@ -11,11 +11,12 @@
 // Host-side execution is split into:
 //   prepareBuffers()   -> resize reusable temporary storage
 //   enqueueSortAsync() -> launch GPU stages 1-3
-//   finishSort()       -> wait, then launch/complete GPU stage 4
+//   finishSort()       -> wait, then enqueue GPU stage 4 and rotate pointers
 //
 // Partial sort: only particles[0 .. num_to_sort) are sorted; the tail
 // [num_to_sort .. nop) is copied as-is by the scatter kernel.
 
+#include "Profiler.h"
 #include "cellSortBuffers.cuh"
 #include <cstdio>
 
@@ -761,10 +762,12 @@ __host__ void CellSorter::finishSort(cudaStream_t s) {
   const uint32_t nop = pending_nop;
   ParticleSoADevice* soa = pending_hostPtr;
 
-  // ======= Required barrier =======
-  // Stages 1-3 must complete on the GPU before we scatter.
-  // Also protects against host-pinned DMA races.
-  cudaErrChk(cudaStreamSynchronize(s));
+  // Finish earlier copies from the pinned descriptor before rotating its
+  // pointers on the host. The subsequent scatters stay on the same stream.
+  {
+    profiling::Range wait(profiling::Region::SortWait);
+    cudaErrChk(cudaStreamSynchronize(s));
+  }
 
   const unsigned int* idx = buffers.sorted_indices.devPtr();
 

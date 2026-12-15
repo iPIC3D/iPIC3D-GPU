@@ -1035,11 +1035,8 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
     // waits correctly observe the latest cycle's moments.
     cudaErrChk(cudaEventRecord(cycleEndEvent[i], streams[i]));
   }
-  // Pre-record eventOutputCopy on outputStream once, so that the very first
-  // cycle's cudaStreamWaitEvent on it (in cudaLauncherAsync / sortSpecies)
-  // is well-defined and resolves immediately. This eliminates the need for a
-  // "first-cycle" guard flag; Init() schedules and drains an explicit first-
-  // cycle copy later when configured outputs need host particle data.
+  // Seed the event so the first mover or analysis sort can wait on it
+  // even when no initial output was requested.
   cudaErrChk(cudaEventRecord(eventOutputCopy, outputStream));
 
   initParticleControl();
@@ -1262,13 +1259,11 @@ void c_Solver::clearMoments(int s) {
 void c_Solver::CalculateMoments() {
   profiling::Range range(profiling::Region::InitialMoments);
 
-  // With sorting enabled, cell-sort first and use the cell-aware moment
-  // kernel
-  const bool useSortedMoments = (sortingCycle_ >= 1);
-  if (useSortedMoments)
-    sortSpecies(std::vector<int>(ns, 1));
-
+  // The sort and deposit share a stream. MomentsAwait joins the species.
+  const bool useSortedMoments = sortingCycle_ > 0;
   for (int i = 0; i < ns; i++) {
+    if (useSortedMoments)
+      ensureSpeciesSorted(i);
     clearMoments(i);
     const uint32_t nop = pclsArrayHostPtr[i]->getNOP();
     if (useSortedMoments)
@@ -1332,8 +1327,7 @@ void c_Solver::ScheduleHeatFlux(int cycle) {
   cudaErrChk(cudaStreamWaitEvent(heatFluxStream, momentsPipelineDoneEvt, 0));
 
   for (int s = 0; s < ns; ++s) {
-    // the particles too: the sort of a checkpoint or of a capped particle
-    // output (outputCopyAsync) runs on their stream with no host wait
+    // Include any sort requested by output or analysis after MomentsAwait.
     cudaErrChk(cudaStreamWaitEvent(heatFluxStream, cycleEndEvent[s], 0));
     const auto moments = EMf->speciesMoments(s);
     for (int c = 0; c < Moments::BulkCount; ++c)
@@ -1540,6 +1534,9 @@ void c_Solver::splitParticles(int species, int cycle) {
       *pcls, count, (uint32_t)cycle * SPLIT_PARENT_STRIDE,
       splitGeometry_[species],
       particlesHost[species]->getParticleIDGenerator());
+  // A stream wait orders kernels, but the CPU is about to overwrite the
+  // pinned descriptor that the last sort may still be copying to the GPU.
+  cudaErrChk(cudaEventSynchronize(cycleEndEvent[species]));
   pcls->setNOP(nop + count);
   pcls->copyToDeviceAsync(pclsArrayCUDAPtr[species], streams[species]);
 }
@@ -1554,9 +1551,9 @@ void c_Solver::scheduleMerging() {
   for (int i = 0; i < ns; i++) {
     cyclesSinceMerge_[i]++;
     const uint32_t reference = pclControlReference_[i];
-    if (reference > 0 &&
-        pclsArrayHostPtr[i]->getNOP() >
-            col->getParticleMergingThreshold() * reference &&
+    const uint32_t nop = pclsArrayHostPtr[i]->getNOP();
+    if (reference > 0 && nop > 0 &&
+        nop > col->getParticleMergingThreshold() * reference &&
         (mergeSpecies_ < 0 ||
          cyclesSinceMerge_[i] > cyclesSinceMerge_[mergeSpecies_]))
       mergeSpecies_ = i;
@@ -2268,16 +2265,7 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
       EMf->gpuDiagnosticReportSpeciesMoments("moments_after_d2d_scatter", cycle,
                                              i, streams[i]);
 #endif
-    // Cycle-end marker on streams[i]. Happens-after every in-place SoA write
-    // of this cycle (compactParticles2 / scatterAoSToSoAKernel) and after the
-    // moment kernels and the moment scatter on the same stream. Consumers:
-    //   - MomentsAwait()    : per-species cudaEventSynchronize (host)
-    //   - outputCopyAsync() : cudaStreamWaitEvent on outputStream
-    //   - cudaLauncherAsync (next cycle, indirectly via eventOutputCopy)
-    //   - ScheduleHeatFlux() and the data analysis (startAnalysis):
-    //     cudaStreamWaitEvent on their streams, also after the sort of a
-    //     checkpoint or of a capped particle output (outputCopyAsync), which
-    //     records the event again
+    // Publish the particle updates and moment scatter for MomentsAwait.
     cudaErrChk(cudaEventRecord(cycleEndEvent[i], streams[i]));
   }
 
@@ -2846,7 +2834,7 @@ bool c_Solver::outputCopyAsync(int cycle, bool finalCheckpoint) {
       cudaErrChk(cudaStreamWaitEvent(streams[s], cycleEndEvent[s], 0));
       cudaErrChk(cudaStreamWaitEvent(streams[s], eventOutputCopy, 0));
 
-      if ((restartSync || capped) && pclsArrayHostPtr[s]->getNOP() > 0)
+      if (restartSync || capped)
         ensureSpeciesSorted(s);
 
       if (restartSync)
@@ -3369,47 +3357,29 @@ void c_Solver::sortParticles() {
 /**
  * @brief Reuse a full sort from periodic moments, output or analysis when safe.
  */
-void c_Solver::ensureSpeciesSorted(int species) {
+void c_Solver::ensureSpeciesSorted(int species, bool forAnalysis) {
   particleArrayCUDA* pcls = pclsArrayHostPtr[species];
   CellSorter& sorter = cellSorters[species];
   const uint32_t nop = pcls->getNOP();
   // The sort is unstable within a cell. Preserve the sort sequence for
   // controlled species because splitting and merging select by particle index.
-  if (sorter.fullySorted(nop) && pclControlReference_[species] == 0)
+  if (!nop || (sorter.fullySorted(nop) && pclControlReference_[species] == 0))
     return;
 
   profiling::Range range(profiling::Region::ParticleSort, species);
+  const auto stream = streams[species];
+  // Analysis can read alongside output. Only a new sort writes the arrays
+  // and scratch still in use by the output stream.
+  if (forAnalysis)
+    cudaErrChk(cudaStreamWaitEvent(stream, eventOutputCopy, 0));
   if (!sorter.initialized)
     initCellSorter(species);
-  sorter.sort(pcls, gridCUDA, nop, streams[species]);
-  // the sort swapped the SoA pointers on the host
-  pcls->copyToDeviceAsync(pclsArrayCUDAPtr[species], streams[species]);
-}
-
-/**
- * @brief Sort by cell the species with a nonzero entry in mask, on the GPU,
- * independently of the mover's periodic sorting (CalculateMoments and the
- * macrocell analyses of the data analysis, spectra and histograms, need
- * it).
- */
-void c_Solver::sortSpecies(const std::vector<int>& mask) {
-  for (int i = 0; i < ns; i++) {
-    if (!mask[i])
-      continue;
-    // Ensure no kernels are in flight on this species' stream
-    cudaErrChk(cudaStreamSynchronize(streams[i]));
-    // Explicit edge: also wait for the previous cycle's output D->H drain
-    // before sort kernels mutate the SoA. The host sync above only waits for
-    // streams[i]; outputStream is independent.
-    cudaErrChk(cudaStreamWaitEvent(streams[i], eventOutputCopy, 0));
-    ensureSpeciesSorted(i);
-  }
-
-  // Wait until every species has completed its full sort pipeline.
-  profiling::Range wait(profiling::Region::SortWait);
-  for (int i = 0; i < ns; i++)
-    if (mask[i])
-      cudaErrChk(cudaStreamSynchronize(streams[i]));
+  sorter.sort(pcls, gridCUDA, nop, stream);
+  // The scatters rotated the SoA pointers. Both analysis and heat flux
+  // must see the updated descriptor before reading the reordered particles.
+  pcls->copyToDeviceAsync(pclsArrayCUDAPtr[species], stream);
+  if (forAnalysis)
+    cudaErrChk(cudaEventRecord(cycleEndEvent[species], stream));
 }
 
 /**

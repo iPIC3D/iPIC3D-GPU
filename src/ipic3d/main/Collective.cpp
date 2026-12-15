@@ -1434,19 +1434,18 @@ bool Collective::checkpointInRun() const {
 Collective::SortDemand Collective::sortDemand(int s) const {
   if (SortingCycle > 0)
     return SortDemand::Eager;
-  if (BenchmarkConfig::DIAGNOSTIC_CALCULATIONS_ENABLED &&
-      dueInRun(dataAnalysis_.cycle) && dataAnalysis_.sortsSpecies(s))
-    return SortDemand::Scheduled;
-
+  const bool analysis = BenchmarkConfig::DIAGNOSTIC_CALCULATIONS_ENABLED &&
+                        dueInRun(dataAnalysis_.cycle) &&
+                        dataAnalysis_.sortsSpecies(s);
   const bool capped =
       BenchmarkConfig::DISK_OUTPUT_ENABLED && defaultFileBackend() &&
       Parameters::get_doWriteOutput() && dueInRun(ParticlesOutputCycle) &&
       particleOutputMaxPerCell(s) > 0 && particleOutputArrays(s).any() &&
       std::binary_search(ParticlesOutputSpecies.begin(),
                          ParticlesOutputSpecies.end(), s);
-  if (checkpointInRun() || capped) {
-    // Fresh runs output at cycle zero. Empty species may fill later, and
-    // restart populations are not known until the particle data are read.
+  if (analysis || checkpointInRun() || capped) {
+    // On-demand sorts skip empty species. They may fill later, and restart
+    // populations are unknown until the particle data are read.
     if (!restart_ && getNpcel(s) > 0)
       return SortDemand::Scheduled;
     return SortDemand::Conditional;

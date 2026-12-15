@@ -202,6 +202,8 @@ Keep normal calls such as `MPI_Allreduce` and `cudaStreamSynchronize` in solver 
 | Output | `OutputPoll`, `FieldCopyD2H`, `HeatFluxHalo`, `Catalyst`, `Diagnostics`, `OutputCopyWait` (wait for the copies of `OutputCopy`), `WriteRestart`, `WriteFields`, `WriteParticles`, `WriteTestParticles`, `OutputWait`, `OutputJob` on the writer threads, `OutputFinish` (blocking completion, such as the wait for every rank's checkpoint), `ParticleCopyD2H` with `SampleCountWait` *(species)* |
 | Data analysis | `AnalysisInit`; on the analysis thread `AnalysisRun` *(cycle)* with `VelocityHistogram` *(species)*, `GMMFit` *(species)* with `GMMIteration` *(step)*, `MacrocellSpectra` *(species)*, `AnalysisSync` *(species)* and `AnalysisWrite`; `AnalysisFinalize`. An analysis region includes the staging of its records, whose copy is the first wait for its kernels |
 
+`SortWait` measures the host wait in `CellSorter::finishSort` before rotating the particle pointers. It appears inside `SortFinish` or `ParticleSort` only when a sort runs. The scatters and descriptor upload follow this wait.
+
 The cycle timer opens `Cycle`, the cycle stages in loop order inside it, and `SteadyState`. A new region is an entry of `profiling::Region` with its name at the same place in `kRegionNames`, opened where it starts by
 
 ```cpp

@@ -25,9 +25,8 @@ public:
    *  or kept aside); collective (MPI), every rank constructs it. */
   dataAnalysisPipeline(iPic3D::c_Solver& KCode);
 
-  /** On an analysis cycle with the macrocell spectra or histograms, sort by
-   *  cell the particles of their species and, for the spectra, pack B
-   *  (synchronous); called before startAnalysis. */
+  /** Queue any required cell sorts before heat flux and startAnalysis.
+   *  For spectra, also finish packing B before the field solve. */
   void prepareAnalysis(int cycle);
 
   /** Start the analyses of the cycle, if it is an analysis cycle, on the

@@ -144,9 +144,8 @@ struct ParticleDestination {
               "ParticleSoAHost size");
     const int count = static_cast<int>(total);
     ParticleOutputArrays::all().forEach(
-        *this, trackIDs, [&](const char*, const char*, auto& column) {
-          column.resize(count);
-        });
+        *this, trackIDs,
+        [&](const char*, const char*, auto& column) { column.resize(count); });
     if (!trackIDs)
       id.clear();
   }

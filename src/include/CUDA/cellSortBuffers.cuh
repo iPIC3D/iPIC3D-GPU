@@ -21,7 +21,6 @@
 //   enqueueSortAsync() -> launch GPU stages 1-3 asynchronously
 //   finishSort()       -> wait, then execute stage 4 and swap SoA pointers
 
-
 #if defined(IPIC3D_GPU_CYCLE_DIAGNOSTICS)
 
 /** Maximum number of bounded reduction blocks used by sorter diagnostics. */

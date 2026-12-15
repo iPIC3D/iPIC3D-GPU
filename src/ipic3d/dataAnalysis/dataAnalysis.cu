@@ -295,8 +295,8 @@ void dataAnalysisPipelineImpl::initAnalyses() {
     if (input.gmm) {
       gmm = std::make_unique<GMMModel>(stream.get());
       if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT)
-        gmmWriter = std::make_unique<GMMRecordWriter>(
-            histograms->numRegions(), input.gmmComponents);
+        gmmWriter = std::make_unique<GMMRecordWriter>(histograms->numRegions(),
+                                                      input.gmmComponents);
       if (input.gmmWarmStart)
         lastFit.resize(solver.ns);
       fitted.reserve(histograms->numRegions());
@@ -499,7 +499,8 @@ void dataAnalysisPipelineImpl::fitGMM(int cycle, int species) {
       batch.scale[local] = scale;
       const int slot = local * components;
       initialComponents(species, history ? history[region].get() : nullptr,
-                        bins, gen, batch.weight + slot, batch.mean + slot * kDim,
+                        bins, gen, batch.weight + slot,
+                        batch.mean + slot * kDim,
                         batch.coVariance + slot * kDim * kDim);
     }
     gmm->initGMM();
@@ -511,8 +512,8 @@ void dataAnalysisPipelineImpl::fitGMM(int cycle, int species) {
       gmm->storeResult(*fit, f - first);
       if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT)
         gmmWriter->append({region, fit->convergeStep, fit->logLikelihoodFinal,
-                           fit->active.get(), fit->weight.get(), fit->mean.get(),
-                           fit->coVariance.get()});
+                           fit->active.get(), fit->weight.get(),
+                           fit->mean.get(), fit->coVariance.get()});
     }
   }
   if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT)

@@ -45,8 +45,8 @@ __global__ void scanBinBlocksKernel(int* blockCount, int numBlocks,
   const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
   const auto inclusive = [lane](int value) {
     for (int d = 1; d < WARP_SIZE; d *= 2) {
-      const int prev = __shfl_sync(WARP_FULL_MASK, value,
-                                   (lane - d) & (WARP_SIZE - 1));
+      const int prev =
+          __shfl_sync(WARP_FULL_MASK, value, (lane - d) & (WARP_SIZE - 1));
       if (lane >= d)
         value += prev;
     }

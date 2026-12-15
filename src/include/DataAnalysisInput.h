@@ -104,10 +104,17 @@ struct DataAnalysisInput {
   /** VelocitySpectraSpecies: per-species mask, nonzero = on. */
   std::vector<int> spectraSpecies;
 
-  /** A full cell sort is shared by the two macrocell analyses. */
-  bool sortsSpecies(int s) const {
-    return (velocityHistogram && histogramMacrocells && histogramSpecies[s]) ||
-           (velocitySpectra && spectraSpecies[s]);
+  /** The worker and the solver's sort allocation use the same species masks.
+   *  Both macrocell analyses share a single cell sort. */
+  struct Species {
+    int index;
+    bool histogram, spectra, requiresSort;
+  };
+  Species forSpecies(int s) const {
+    const bool histogram = velocityHistogram && histogramSpecies[s];
+    const bool spectra = velocitySpectra && spectraSpecies[s];
+    return {s, histogram, spectra,
+            (histogram && histogramMacrocells) || spectra};
   }
 
   /** True when an analysis runs at some cycle. */

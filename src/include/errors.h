@@ -40,7 +40,12 @@ fprintf_fileLine(FILE* fptr, const char* type, const char* func,
   fprintf_fileLine(stdout, "WARNING", __func__, __FILE__, __LINE__, __VA_ARGS__)
 
 namespace diagnostics {
-// Keep exception construction out of the inlined capacity checks.
+// Keep exception construction out of inlined checks.
+[[noreturn, gnu::cold, gnu::noinline]] inline void
+throwInvalidArgument(const char* message) {
+  throw std::invalid_argument(message);
+}
+
 [[noreturn, gnu::cold, gnu::noinline]] inline void
 throwLengthError(const char* message) {
   throw std::length_error(message);

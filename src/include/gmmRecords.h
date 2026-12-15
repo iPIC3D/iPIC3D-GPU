@@ -42,7 +42,7 @@ inline constexpr long long kGMMMaxSlots =
     (long long)std::numeric_limits<GMMSlot>::max() + 1;
 
 /** The header of a record (RecordFile), followed by the arrays of
- *  writeGMMRecord. */
+ *  GMMRecordWriter. */
 struct GMMRecordHeader {
   std::uint32_t magic; // kGMMRecordMagic
   std::int32_t cycle;
@@ -69,11 +69,23 @@ struct GMMFitView {
  *  the JSON members of the rank and of its regions. */
 std::string describeGMMRecords(const std::string& members);
 
-/** Append to file the record of the fits of a species at a cycle: at least
- *  one, of increasing regions in [0, regions), each of `components`
- *  components (GMMComponents); another call throws invalid_argument. */
-void writeGMMRecord(RecordFile& file, int cycle, int species, int regions,
-                    int components, const std::vector<GMMFitView>& fits);
+/** Build one record across all batches of a species. The columns retain
+ *  their storage after write() copies them into the file. */
+class GMMRecordWriter {
+public:
+  GMMRecordWriter(int regions, int components);
+  void append(const GMMFitView& fit);
+  void write(RecordFile& file, int cycle, int species);
+
+private:
+  const int regions, components;
+  std::vector<double> logLikelihood;
+  std::vector<std::int32_t> steps;
+  std::vector<GMMRegionIndex> region;
+  std::vector<GMMComponentCount> counts;
+  std::vector<GMMSlot> slot;
+  std::vector<GMMRecordValue> weight, mean, coVariance;
+};
 
 } // namespace dataAnalysis
 

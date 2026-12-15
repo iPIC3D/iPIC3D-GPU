@@ -2,12 +2,14 @@
 #define VELOCITY_HISTOGRAM_CUH
 
 #include "ParticleSoADevice.cuh"
+#include "arrayCUDA.cuh"
 #include "cudaTypeDef.cuh"
 #include "dataAnalysisConfig.cuh"
 #include "macrocellPartition.cuh"
 #include "outputPrepare.h"
 #include "sparseBins.cuh"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -320,7 +322,7 @@ public:
    *  rank (macrocell::regionsDescription). */
   histogramRegions(int regions, const int bins[3], bool fixedRange,
                    const std::string& regionsText);
-  virtual ~histogramRegions();
+  virtual ~histogramRegions() = default;
   histogramRegions(const histogramRegions&) = delete;
   histogramRegions& operator=(const histogramRegions&) = delete;
 
@@ -331,23 +333,25 @@ public:
 
   /** The bins of the last init() on the device, region after region (u
    *  fastest in a region), ready when its stream is. */
-  const histogramTypeOut* deviceBins() const { return binsCUDA; }
+  const histogramTypeOut* deviceBins() const { return binsCUDA.devPtr(); }
 
   /**
    * @brief Gather the non-empty bins of the last init() (SparseBins): those
    * of region r are [getRegionOffsets()[r], getRegionOffsets()[r + 1]), their
-   * contents getNonEmptyWeights(). Synchronises the stream; once per init().
+   * contents getNonEmptyWeights(). Host offsets are ready on return.
+   * Compacts once per init(). Use the same stream for all device consumers
+   * of this histogram, or explicitly order other streams after it.
    * @return the number of non-empty bins
    */
   int compactNonEmpty(cudaStream_t stream);
   /** The centres of the non-empty bins, u, v, w (device), on the grids of
    *  their regions, computed at each call (the GMM scales them in place);
-   *  compacts if needed. Synchronises the stream. */
-  histogramTypeIn* const* getNonEmptyCenters(cudaStream_t stream);
+   *  compacts if needed. Centres are ready in stream order. */
+  std::array<histogramTypeIn*, 3> getNonEmptyCenters(cudaStream_t stream);
   histogramTypeOut* getNonEmptyWeights() { return sparse.weights(); }
   /** The offsets of the regions in the non-empty bins of the last
    *  compactNonEmpty(): numRegions() + 1 values. */
-  const std::vector<int>& getRegionOffsets() const { return sparse.offsets(); }
+  const PinnedVector<int>& getRegionOffsets() const { return sparse.offsets(); }
 
   /** The description of the records file of the histograms
    *  (SparseBins::describe) after rank, the JSON members of the rank, and
@@ -370,12 +374,15 @@ protected:
   const int regionBins;
   const int bins[3];
   const bool fixedRange;
-  double* weightScaleCUDA = nullptr; // per region: to fixed point, to output
+  DeviceArray<double> weightScaleCUDA; // per region: to fixed point, to output
 
   // the bins of the last init(), region after region; and the grids
-  histogramTypeOut* binsCUDA = nullptr;
-  BinGrid* gridCUDA = nullptr;
+  DeviceArray<histogramTypeOut> binsCUDA;
+  DeviceArray<BinGrid> gridCUDA;
   PinnedVector<BinGrid> gridHost; // page-locked: copied from the device
+
+  /** Make the grids produced on stream available to getGrid(). */
+  void downloadGrids(cudaStream_t stream);
 
   /** The bins of all the regions. */
   size_t totalBins() const { return (size_t)regions * regionBins; }
@@ -386,10 +393,10 @@ protected:
 private:
   const std::string regionsText;
   sparseBins::SparseBins sparse;
-  bool compacted = false; // since the last init()
+  std::vector<double> ranges; // output only
+  bool compacted = false;     // since the last init()
   // the centres of the non-empty bins (GMM points), grown on demand
-  histogramTypeIn* nonEmptyCenter[3] = {};
-  int centerCapacity = 0;
+  DeviceArray<histogramTypeIn> nonEmptyCenter[3];
 };
 
 /**
@@ -410,13 +417,12 @@ private:
   int* tileChunkStartCUDA = nullptr;  // first chunk of each tile
   int* tileChunkCountCUDA = nullptr;  // chunks of each tile
   int* numChunksCUDA = nullptr;
-  // scratch for a batch of scratchParticles, grown on demand
-  int scratchParticles = 0;
-  unsigned* keyCUDA = nullptr;                   // per particle: tile and bin
-  unsigned short* tileBinCUDA = nullptr;         // per slot: bin in its tile
-  unsigned long long* fixedWeightCUDA = nullptr; // per slot: fixed point
-  HistogramChunk* chunksCUDA = nullptr;
-  unsigned long long* partialTileCUDA = nullptr; // per chunk: its tile
+  // The key array tracks the particle capacity of this batch scratch.
+  DeviceArray<unsigned> keyCUDA;
+  DeviceArray<unsigned short> tileBinCUDA;
+  DeviceArray<unsigned long long> fixedWeightCUDA;
+  DeviceArray<HistogramChunk> chunksCUDA;
+  DeviceArray<unsigned long long> partialTileCUDA;
 
   /** Chunks of a batch at most: a tile of c particles makes at most
    *  c / kChunkParticles + 1 chunks. */
@@ -427,7 +433,6 @@ private:
   /** Grow the scratch to a batch of particles, with a margin (no-op if large
    *  enough). */
   void reserveScratch(int particles);
-  void freeScratch();
 
   /** The histogram of the particles over the grid into the float histogram:
    *  fixed-point weights, tiles summed in shared memory, no global

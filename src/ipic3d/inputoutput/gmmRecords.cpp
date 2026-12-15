@@ -1,8 +1,7 @@
 #include "gmmRecords.h"
 
-#include <stdexcept>
-
 #include "DataAnalysisInput.h"
+#include "errors.h"
 
 namespace dataAnalysis {
 
@@ -45,47 +44,43 @@ std::string describeGMMRecords(const std::string& members) {
       "velocities");
 }
 
-void writeGMMRecord(RecordFile& file, int cycle, int species, int regions,
-                    int components, const std::vector<GMMFitView>& fits) {
-  auto refuse = [&](const std::string& why) {
-    throw std::invalid_argument("writeGMMRecord: " + why);
-  };
-  if (fits.empty() || regions > kGMMMaxRegions || components < 1 ||
+GMMRecordWriter::GMMRecordWriter(int regions, int components)
+    : regions(regions), components(components) {
+  if (regions < 1 || regions > kGMMMaxRegions || components < 1 ||
       components > kGMMMaxComponents)
-    refuse(std::to_string(fits.size()) + " fits of " + std::to_string(regions) +
-           " regions, " + std::to_string(components) + " components each");
-  std::vector<double> logLikelihood;
-  std::vector<std::int32_t> steps;
-  std::vector<GMMRegionIndex> region;
-  std::vector<GMMComponentCount> counts;
-  std::vector<GMMSlot> slot;
-  std::vector<GMMRecordValue> weight, mean, coVariance;
-  for (const GMMFitView& fit : fits) {
-    // the reader finds a fit by bisection on the regions
-    if (fit.region < 0 || fit.region >= regions ||
-        (!region.empty() && fit.region <= region.back()))
-      refuse("region " + std::to_string(fit.region) +
-             " out of range or not increasing");
-    logLikelihood.push_back(fit.logLikelihood);
-    steps.push_back(fit.steps);
-    region.push_back((GMMRegionIndex)fit.region);
-    const size_t first = slot.size();
-    for (int k = 0; k < components; k++) {
-      if (!fit.active[k])
-        continue;
-      slot.push_back((GMMSlot)k);
-      weight.push_back((GMMRecordValue)fit.weight[k]);
-      const double* m = fit.mean + k * kGMMRecordDim;
-      mean.insert(mean.end(), m, m + kGMMRecordDim);
-      const double* c = fit.coVariance + k * kGMMRecordDim * kGMMRecordDim;
-      for (int i = 0; i < kGMMRecordDim; i++)
-        for (int j = i; j < kGMMRecordDim; j++)
-          coVariance.push_back((GMMRecordValue)c[i * kGMMRecordDim + j]);
-    }
-    counts.push_back((GMMComponentCount)(slot.size() - first));
+    diagnostics::throwInvalidArgument("GMM record: invalid dimensions");
+}
+
+void GMMRecordWriter::append(const GMMFitView& fit) {
+  // The reader finds a fit by bisection on the regions.
+  if (fit.region < 0 || fit.region >= regions ||
+      (!region.empty() && fit.region <= region.back()))
+    diagnostics::throwInvalidArgument(
+        "GMM record: region out of range or not increasing");
+  logLikelihood.push_back(fit.logLikelihood);
+  steps.push_back(fit.steps);
+  region.push_back((GMMRegionIndex)fit.region);
+  const size_t first = slot.size();
+  for (int k = 0; k < components; k++) {
+    if (!fit.active[k])
+      continue;
+    slot.push_back((GMMSlot)k);
+    weight.push_back((GMMRecordValue)fit.weight[k]);
+    const double* m = fit.mean + k * kGMMRecordDim;
+    mean.insert(mean.end(), m, m + kGMMRecordDim);
+    const double* c = fit.coVariance + k * kGMMRecordDim * kGMMRecordDim;
+    for (int i = 0; i < kGMMRecordDim; i++)
+      for (int j = i; j < kGMMRecordDim; j++)
+        coVariance.push_back((GMMRecordValue)c[i * kGMMRecordDim + j]);
   }
+  counts.push_back((GMMComponentCount)(slot.size() - first));
+}
+
+void GMMRecordWriter::write(RecordFile& file, int cycle, int species) {
+  if (region.empty())
+    diagnostics::throwInvalidArgument("GMM record: no fit");
   file.begin(GMMRecordHeader{0, cycle, species, (std::uint32_t)regions,
-                             (std::uint32_t)fits.size(),
+                             (std::uint32_t)region.size(),
                              (std::uint32_t)slot.size(), 0});
   file.put(logLikelihood.data(), logLikelihood.size());
   file.put(weight.data(), weight.size());
@@ -96,6 +91,14 @@ void writeGMMRecord(RecordFile& file, int cycle, int species, int regions,
   file.put(counts.data(), counts.size());
   file.put(slot.data(), slot.size());
   file.end();
+  logLikelihood.clear();
+  steps.clear();
+  region.clear();
+  counts.clear();
+  slot.clear();
+  weight.clear();
+  mean.clear();
+  coVariance.clear();
 }
 
 } // namespace dataAnalysis

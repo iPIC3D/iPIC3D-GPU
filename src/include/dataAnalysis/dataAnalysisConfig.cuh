@@ -4,7 +4,11 @@
 #include "BenchmarkMode.h"
 #include "cudaTypeDef.cuh"
 
+#include "errors.h"
+
+#include <algorithm>
 #include <climits>
+#include <limits>
 
 /**
  * @file dataAnalysisConfig.cuh
@@ -19,6 +23,15 @@ namespace DAConfig {
 /** The analyses write their results (BENCHMARK_MODE == 0). */
 inline constexpr bool DATA_ANALYSIS_OUTPUT =
     BenchmarkConfig::DISK_OUTPUT_ENABLED;
+
+/** Only on growth, leave a quarter extra up to the logical limit. The
+ *  allocation owner checks the byte count for its element type. */
+inline size_t grownCapacity(size_t required,
+                            size_t limit = std::numeric_limits<size_t>::max()) {
+  if (required > limit)
+    diagnostics::throwLengthError("Analysis buffer exceeds its size limit");
+  return required + std::min(required / 4, limit - required);
+}
 
 /** Output subfolders, inside DataAnalysisOutputDir. */
 inline constexpr const char* HISTOGRAM_SUBDIR = "velocityHistogram/";

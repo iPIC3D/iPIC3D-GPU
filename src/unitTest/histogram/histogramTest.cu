@@ -330,22 +330,22 @@ bool checkCompaction(histogramRegions& h,
                      const std::vector<Range>& ranges, const int* bins) {
   const int regionBins = bins[0] * bins[1] * bins[2];
   const int total = h.compactNonEmpty(stream);
-  const std::vector<int>& offsets = h.getRegionOffsets();
+  const auto& offsets = h.getRegionOffsets();
   PinnedVector<cudaCommonType> center[3];
   PinnedVector<histogramTypeOut> weight(total);
-  histogramTypeIn* const* centers =
-      total > 0 ? h.getNonEmptyCenters(stream) : nullptr;
-  for (int d = 0; d < 3; d++) {
-    center[d].resize(total);
-    if (total > 0)
-      cudaErrChk(cudaMemcpy(center[d].data(), centers[d],
-                            total * sizeof(cudaCommonType),
-                            cudaMemcpyDeviceToHost));
+  if (total > 0) {
+    const auto centers = h.getNonEmptyCenters(stream);
+    for (int d = 0; d < 3; d++) {
+      center[d].resize(total);
+      cudaErrChk(cudaMemcpyAsync(center[d].data(), centers[d],
+                                 total * sizeof(cudaCommonType),
+                                 cudaMemcpyDeviceToHost, stream));
+    }
+    cudaErrChk(cudaMemcpyAsync(weight.data(), h.getNonEmptyWeights(),
+                               total * sizeof(histogramTypeOut),
+                               cudaMemcpyDeviceToHost, stream));
+    cudaErrChk(cudaStreamSynchronize(stream));
   }
-  if (total > 0)
-    cudaErrChk(cudaMemcpy(weight.data(), h.getNonEmptyWeights(),
-                          total * sizeof(histogramTypeOut),
-                          cudaMemcpyDeviceToHost));
   bool ok = (int)offsets.size() == h.numRegions() + 1 && offsets[0] == 0;
   int next = 0;
   for (int m = 0; ok && m < h.numRegions(); m++) {
@@ -590,6 +590,17 @@ Particles shuffle(const Particles& p, unsigned seed) {
 int runTest() {
   velocityHistogram3D histogram(true);
   bool pass = true;
+
+  const size_t maxSize = std::numeric_limits<size_t>::max();
+  pass &= report(grownCapacity(0) == 0 && grownCapacity(11) == 13 &&
+                     grownCapacity(11, 12) == 12 &&
+                     grownCapacity(maxSize - 1) == maxSize,
+                 "scratch headroom is bounded even at the size limit");
+  try {
+    grownCapacity(12, 11);
+    pass &= report(false, "oversized scratch request accepted");
+  } catch (const std::length_error&) {
+  }
 
   // a small set first: the scratch and compaction buffers grow after it
   const Particles random = twoGaussians(12345);
@@ -1084,11 +1095,14 @@ bool checkShapes(std::mt19937& gen) {
          << ")";
     for (bool fixedRange : {true, false}) {
       macrocellHistogram3D h(rank.part, fixedRange);
-      pass &= sameBits(gpuMacrocellHistograms(h, rank),
-                       cpuMacrocellHistograms(rank, fixedRange).bins,
+      const auto gpu = gpuMacrocellHistograms(h, rank);
+      const auto ref = cpuMacrocellHistograms(rank, fixedRange);
+      pass &= sameBits(gpu, ref.bins,
                        name.str() +
                            (fixedRange ? ", fixed range" : ", own ranges") +
                            ": the bits of the CPU");
+      // Includes more region boundaries than threads in the sparse scan.
+      pass &= checkCompaction(h, gpu, ref.range, kMacrocellBins3);
     }
   }
   return pass;

@@ -77,46 +77,45 @@ histogramRegions::histogramRegions(int regions, const int bins[3],
     : regions(regions), regionBins(bins[0] * bins[1] * bins[2]),
       bins{bins[0], bins[1], bins[2]}, fixedRange(fixedRange),
       gridHost(regions), regionsText(regionsText), sparse(regions, regionBins) {
-  cudaErrChk(cudaMalloc(&weightScaleCUDA, sizeof(double) * 2 * regions));
-  cudaErrChk(cudaMalloc(&binsCUDA, sizeof(histogramTypeOut) * totalBins()));
-  cudaErrChk(cudaMalloc(&gridCUDA, sizeof(BinGrid) * regions));
+  weightScaleCUDA.reserveDiscard(2 * (size_t)regions);
+  binsCUDA.reserveDiscard(totalBins());
+  // Whole-grid copies include alignment padding after BinGrid::bins.
+  // Initialize it once, before the first use on the analysis stream.
+  gridCUDA = DeviceArray<BinGrid>::zeroed(regions);
 }
 
-histogramRegions::~histogramRegions() {
-  for (void* buffer : {(void*)nonEmptyCenter[0], (void*)nonEmptyCenter[1],
-                       (void*)nonEmptyCenter[2], (void*)gridCUDA,
-                       (void*)binsCUDA, (void*)weightScaleCUDA})
-    cudaErrChk(cudaFree(buffer)); // null for the unused ones
+void histogramRegions::downloadGrids(cudaStream_t stream) {
+  cudaErrChk(cudaGetLastError());
+  gridCUDA.copyToHostAsync(gridHost.data(), stream);
+  cudaErrChk(cudaStreamSynchronize(stream));
 }
 
 int histogramRegions::compactNonEmpty(cudaStream_t stream) {
   if (!compacted)
-    sparse.compact(binsCUDA, stream);
+    sparse.compact(binsCUDA.devPtr(), stream);
   compacted = true;
   return sparse.count();
 }
 
-histogramTypeIn* const*
+std::array<histogramTypeIn*, 3>
 histogramRegions::getNonEmptyCenters(cudaStream_t stream) {
-  const int count = compactNonEmpty(stream);
-  if (count > centerCapacity) { // grow only, with a margin
-    centerCapacity = (int)std::min((size_t)count + count / 4, totalBins());
-    for (auto*& center : nonEmptyCenter) {
-      cudaErrChk(cudaFree(center));
-      center = nullptr;
-      cudaErrChk(cudaMalloc(&center, sizeof(histogramTypeIn) * centerCapacity));
-    }
+  const size_t count = compactNonEmpty(stream);
+  if (!count)
+    return {};
+  if (count > nonEmptyCenter[0].size()) {
+    const size_t capacity = DAConfig::grownCapacity(count, totalBins());
+    for (auto& center : nonEmptyCenter)
+      center.reserveDiscard(capacity);
   }
-  if (count > 0) {
-    binCentersKernel<<<regions * sparse.blocksPerRegion(), kCenterThreads, 0,
-                       stream>>>(gridCUDA, sparse.indices(),
-                                 sparse.deviceOffsets(),
-                                 sparse.blocksPerRegion(), nonEmptyCenter[0],
-                                 nonEmptyCenter[1], nonEmptyCenter[2]);
-    cudaErrChk(cudaGetLastError());
-    cudaErrChk(cudaStreamSynchronize(stream));
-  }
-  return nonEmptyCenter;
+  std::array<histogramTypeIn*, 3> centers{nonEmptyCenter[0].devPtr(),
+                                          nonEmptyCenter[1].devPtr(),
+                                          nonEmptyCenter[2].devPtr()};
+  binCentersKernel<<<regions * sparse.blocksPerRegion(), kCenterThreads, 0,
+                     stream>>>(gridCUDA.devPtr(), sparse.indices(),
+                               sparse.deviceOffsets(), sparse.blocksPerRegion(),
+                               centers[0], centers[1], centers[2]);
+  cudaErrChk(cudaGetLastError());
+  return centers;
 }
 
 std::string histogramRegions::describe(const std::string& rank,
@@ -140,11 +139,17 @@ std::string histogramRegions::describe(const std::string& rank,
 
 void histogramRegions::writeRecord(RecordFile& file, int species, int cycle,
                                    cudaStream_t stream) {
-  compactNonEmpty(stream);
-  std::vector<double> ranges;
-  for (const BinGrid& g : gridHost)
-    ranges.insert(ranges.end(),
-                  {g.min[0], g.min[1], g.min[2], g.max[0], g.max[1], g.max[2]});
+  if (!compactNonEmpty(stream))
+    return;
+  ranges.resize((size_t)regions * 6);
+  double* range = ranges.data();
+  for (const BinGrid& g : gridHost) {
+    for (int d = 0; d < 3; ++d) {
+      range[d] = g.min[d];
+      range[d + 3] = g.max[d];
+    }
+    range += 6;
+  }
   sparse.writeRecord(file, species, cycle, ranges.data(), ranges.size(),
                      stream);
 }
@@ -175,7 +180,6 @@ velocityHistogram3D::~velocityHistogram3D() {
         (void*)tileChunkStartCUDA, (void*)tileChunkCountCUDA,
         (void*)numChunksCUDA})
     cudaErrChk(cudaFree(buffer));
-  freeScratch();
 }
 
 __host__ void velocityHistogram3D::init(const ParticleSoADevice& particles,
@@ -191,41 +195,22 @@ __host__ void velocityHistogram3D::init(const ParticleSoADevice& particles,
       fixedRange, rangePartialCUDA);
   regionGridKernel<<<1, kGridThreads, 0, stream>>>(
       rangePartialCUDA, kHistogramBlocks, kRankBins[0], kRankBins[1],
-      kRankBins[2], vmin, vmax, fixedRange, gridCUDA, weightScaleCUDA);
-  cudaErrChk(cudaGetLastError());
-  cudaErrChk(cudaMemcpyAsync(gridHost.data(), gridCUDA, sizeof(BinGrid),
-                             cudaMemcpyDeviceToHost, stream));
-  cudaErrChk(cudaStreamSynchronize(stream));
+      kRankBins[2], vmin, vmax, fixedRange, gridCUDA.devPtr(),
+      weightScaleCUDA.devPtr());
+  downloadGrids(stream);
   accumulate(particles, stream);
 }
 
-__host__ void velocityHistogram3D::freeScratch() {
-  for (void* buffer :
-       {(void*)keyCUDA, (void*)tileBinCUDA, (void*)fixedWeightCUDA,
-        (void*)chunksCUDA, (void*)partialTileCUDA})
-    cudaErrChk(cudaFree(buffer));
-  keyCUDA = nullptr;
-  tileBinCUDA = nullptr;
-  fixedWeightCUDA = nullptr;
-  chunksCUDA = nullptr;
-  partialTileCUDA = nullptr;
-  scratchParticles = 0;
-}
-
 __host__ void velocityHistogram3D::reserveScratch(int particles) {
-  if (particles <= scratchParticles)
+  if ((size_t)particles <= keyCUDA.size())
     return;
-  freeScratch();
-  // a margin: the particle count drifts up between analyses
-  const int size = std::min(particles + particles / 4, kBatchParticles);
-  cudaErrChk(cudaMalloc(&keyCUDA, sizeof(unsigned) * size));
-  cudaErrChk(cudaMalloc(&tileBinCUDA, sizeof(unsigned short) * size));
-  cudaErrChk(cudaMalloc(&fixedWeightCUDA, sizeof(unsigned long long) * size));
-  cudaErrChk(cudaMalloc(&chunksCUDA, sizeof(HistogramChunk) * maxChunks(size)));
-  cudaErrChk(cudaMalloc(&partialTileCUDA, sizeof(unsigned long long) *
-                                              maxChunks(size) *
-                                              kAccumTileBins));
-  scratchParticles = size;
+  const size_t size = DAConfig::grownCapacity(particles, kBatchParticles);
+  const size_t chunks = maxChunks((int)size);
+  tileBinCUDA.reserveDiscard(size);
+  fixedWeightCUDA.reserveDiscard(size);
+  chunksCUDA.reserveDiscard(chunks);
+  partialTileCUDA.reserveDiscard(chunks * kAccumTileBins);
+  keyCUDA.reserveDiscard(size);
 }
 
 __host__ void
@@ -245,27 +230,30 @@ velocityHistogram3D::accumulate(const ParticleSoADevice& particles,
   for (int first = 0; first < n; first += kBatchParticles) {
     const int count = std::min(kBatchParticles, n - first);
     binKernel<<<kHistogramBlocks, kHistogramThreads, 0, stream>>>(
-        u + first, v + first, w + first, count, gridHost[0], keyCUDA,
+        u + first, v + first, w + first, count, gridHost[0], keyCUDA.devPtr(),
         tileCountCUDA);
     tileBlockScanKernel<<<kAccumTiles, kHistogramBlocks, 0, stream>>>(
         tileCountCUDA, tileBlockOffsetCUDA, tileTotalCUDA);
     tileScanKernel<<<1, kAccumTiles, 0, stream>>>(
         tileTotalCUDA, tileStartCUDA, tileChunkStartCUDA, tileChunkCountCUDA,
-        chunksCUDA, numChunksCUDA);
+        chunksCUDA.devPtr(), numChunksCUDA);
     scatterKernel<<<kHistogramBlocks, kHistogramThreads, 0, stream>>>(
-        keyCUDA, q + first, count, tileStartCUDA, tileBlockOffsetCUDA,
-        weightScaleCUDA, tileBinCUDA, fixedWeightCUDA);
+        keyCUDA.devPtr(), q + first, count, tileStartCUDA, tileBlockOffsetCUDA,
+        weightScaleCUDA.devPtr(), tileBinCUDA.devPtr(),
+        fixedWeightCUDA.devPtr());
     accumulateKernel<<<maxChunks(batch), kHistogramThreads, 0, stream>>>(
-        chunksCUDA, numChunksCUDA, tileBinCUDA, fixedWeightCUDA,
-        partialTileCUDA);
+        chunksCUDA.devPtr(), numChunksCUDA, tileBinCUDA.devPtr(),
+        fixedWeightCUDA.devPtr(), partialTileCUDA.devPtr());
     mergeTilesKernel<<<getGridSize(kAccumTiles * kAccumTileBins,
                                    kHistogramThreads),
                        kHistogramThreads, 0, stream>>>(
-        tileChunkStartCUDA, tileChunkCountCUDA, partialTileCUDA, binSumCUDA);
+        tileChunkStartCUDA, tileChunkCountCUDA, partialTileCUDA.devPtr(),
+        binSumCUDA);
   }
   binSumToHistogramKernel<<<getGridSize(kNumBins, kHistogramThreads),
                             kHistogramThreads, 0, stream>>>(
-      binSumCUDA, weightScaleCUDA, kNumBins, kNumBins, binsCUDA);
+      binSumCUDA, weightScaleCUDA.devPtr(), kNumBins, kNumBins,
+      binsCUDA.devPtr());
   cudaErrChk(cudaGetLastError()); // a launch error of the passes above
 }
 
@@ -309,19 +297,16 @@ void macrocellHistogram3D::init(const ParticleSoADevice& particles,
   // no walk, no particle to bin
   macrocellRangeKernel<<<regions * rangeSlices, kMacrocellThreads, 0, stream>>>(
       u, v, w, q, cellStart, cellCount, geometry, rangeSlices, vmin, vmax,
-      fixedRange, n > 0, rangePartialCUDA, gridCUDA, weightScaleCUDA);
+      fixedRange, n > 0, rangePartialCUDA, gridCUDA.devPtr(),
+      weightScaleCUDA.devPtr());
   if (rangeSlices > 1)
     regionGridKernel<<<regions, kGridThreads, 0, stream>>>(
         rangePartialCUDA, rangeSlices, kMacrocellBinsU, kMacrocellBinsV,
-        kMacrocellBinsW, vmin, vmax, fixedRange, gridCUDA, weightScaleCUDA);
-  cudaErrChk(cudaGetLastError());
-  cudaErrChk(cudaMemcpyAsync(gridHost.data(), gridCUDA,
-                             sizeof(BinGrid) * regions, cudaMemcpyDeviceToHost,
-                             stream));
-  cudaErrChk(cudaStreamSynchronize(stream));
+        kMacrocellBinsW, vmin, vmax, fixedRange, gridCUDA.devPtr(),
+        weightScaleCUDA.devPtr());
+  downloadGrids(stream);
   if (n == 0) {
-    cudaErrChk(cudaMemsetAsync(binsCUDA, 0,
-                               sizeof(histogramTypeOut) * totalBins(), stream));
+    binsCUDA.setZero(stream);
     return;
   }
 
@@ -334,13 +319,14 @@ void macrocellHistogram3D::init(const ParticleSoADevice& particles,
         binSumCUDA, 0, sizeof(unsigned long long) * totalBins(), stream));
   macrocellAccumulateKernel<<<regions * kMacrocellTiles * accumulateSlices,
                               kMacrocellThreads, 0, stream>>>(
-      u, v, w, q, cellStart, cellCount, geometry, accumulateSlices, gridCUDA,
-      weightScaleCUDA, binsCUDA, merge ? binSumCUDA : nullptr);
+      u, v, w, q, cellStart, cellCount, geometry, accumulateSlices,
+      gridCUDA.devPtr(), weightScaleCUDA.devPtr(), binsCUDA.devPtr(),
+      merge ? binSumCUDA : nullptr);
   if (merge)
     binSumToHistogramKernel<<<getGridSize((int)totalBins(), kMacrocellThreads),
                               kMacrocellThreads, 0, stream>>>(
-        binSumCUDA, weightScaleCUDA, kMacrocellBins, (int)totalBins(),
-        binsCUDA);
+        binSumCUDA, weightScaleCUDA.devPtr(), kMacrocellBins, (int)totalBins(),
+        binsCUDA.devPtr());
   cudaErrChk(cudaGetLastError());
 }
 

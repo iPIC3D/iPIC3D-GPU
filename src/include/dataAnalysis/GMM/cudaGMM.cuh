@@ -2,17 +2,17 @@
 #define CUDA_GMM_CUH
 
 #include "Profiler.h"
+#include "arrayCUDA.cuh"
 #include "cudaGMMUtility.cuh"
 #include "cudaGMMkernel.cuh"
 #include "cudaTypeDef.cuh"
+#include "dataAnalysis/dataAnalysisConfig.cuh"
+#include "errors.h"
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <iostream>
-#include <stdexcept>
-#include <string>
-#include <vector>
 
 namespace cudaGMMWeight {
 
@@ -24,38 +24,30 @@ inline constexpr int kMaxStatisticsBlocks = 256;
 
 using cudaGMMWeightKernel::kGMMThreads;
 
-/** A device (pinned with `pinned`) array that only grows, by a quarter more
- *  than asked; its content is lost when it grows. */
-template <typename V, bool pinned = false> class GrowingBuffer {
+/** Page-locked scratch for transfers, including contiguous bool flags.
+ *  Growth discards the old values before allocating the replacement. */
+template <typename V> class PinnedBuffer {
 public:
-  GrowingBuffer() = default;
-  GrowingBuffer(const GrowingBuffer&) = delete;
-  GrowingBuffer& operator=(const GrowingBuffer&) = delete;
-  ~GrowingBuffer() { release(); }
+  PinnedBuffer() = default;
+  PinnedBuffer(const PinnedBuffer&) = delete;
+  PinnedBuffer& operator=(const PinnedBuffer&) = delete;
+  ~PinnedBuffer() { release(); }
 
   void reserve(size_t count) {
     if (count <= capacity)
       return;
+    const size_t size = DAConfig::grownCapacity(count);
     release();
-    const size_t size = count + count / 4;
-    if constexpr (pinned)
-      cudaErrChk(cudaMallocHost(&data, sizeof(V) * size));
-    else
-      cudaErrChk(cudaMalloc(&data, sizeof(V) * size));
+    data = PinnedAllocator<V>{}.allocate(size);
     capacity = size;
   }
   V* get() const { return data; }
-  V& operator[](size_t i) const {
-    static_assert(pinned, "host access to a pinned buffer only");
-    return data[i];
-  }
+  V& operator[](size_t i) const { return data[i]; }
 
 private:
   void release() {
-    if constexpr (pinned)
-      cudaErrChk(cudaFreeHost(data));
-    else
-      cudaErrChk(cudaFree(data));
+    if (data)
+      PinnedAllocator<V>{}.deallocate(data, capacity);
     data = nullptr;
     capacity = 0;
   }
@@ -76,11 +68,13 @@ template <typename T, int dataDim, typename U = int> class GMM {
 private:
   cudaStream_t GMMStream; // the caller's: all the work of the fit runs on it
 
-  // the points: a copy on the device of the caller's object, whose pointers
-  // are to device arrays
-  GMMDataMultiDim<T, dataDim, U>* dataDevicePtr = nullptr;
+  // The descriptor is uploaded for each batch. Its pointers refer to the
+  // caller's device arrays, which must live until initGMM returns.
+  using Points = GMMDataMultiDim<T, dataDim, U>;
+  PinnedVector<Points> points;
+  DeviceArray<Points> dataDevice{1};
 
-  // the fits of the last config: fit f has the points [fitOffset[f],
+  // Fit f has the points [fitOffset[f],
   // fitOffset[f + 1]) and the components [f K, (f + 1) K) of the arrays
   int numFits = 0, numComponents = 0; // K
   bool normalize = false; // the points divided by the scale of their fit
@@ -88,126 +82,127 @@ private:
   int numEStepBlocks = 0, numStatisticsBlocks = 0;
 
   // on device, per fit and component
-  GrowingBuffer<bool> activeCUDA;            // the active components
-  GrowingBuffer<T> logWeightCUDA;            // log(weight)
-  GrowingBuffer<T> meanCUDA;                 // dataDim per component
-  GrowingBuffer<T> coVarianceCUDA;           // dataDim^2 per component
-  GrowingBuffer<T> coVarianceDecomposedCUDA; // Cholesky factors
-  GrowingBuffer<T> normalizerCUDA;           // log normalisation
+  DeviceArray<bool> activeCUDA;            // the active components
+  DeviceArray<T> logWeightCUDA;            // log(weight)
+  DeviceArray<T> meanCUDA;                 // dataDim per component
+  DeviceArray<T> coVarianceCUDA;           // dataDim^2 per component
+  DeviceArray<T> coVarianceDecomposedCUDA; // Cholesky factors
+  DeviceArray<T> normalizerCUDA;           // log normalisation
   // on device, per fit: its phase (kFitRunning, ...), its EM state, its
   // scale, its first point and its first statistics block (both + 1, the
   // ends)
-  GrowingBuffer<int> phaseCUDA;
-  GrowingBuffer<cudaGMMWeightKernel::GMMFitState<T>> stateCUDA;
-  GrowingBuffer<T> scaleCUDA;
-  GrowingBuffer<int> fitOffsetCUDA;
-  GrowingBuffer<int> fitStatisticsBlockCUDA;
+  DeviceArray<int> phaseCUDA;
+  DeviceArray<cudaGMMWeightKernel::GMMFitState<T>> stateCUDA;
+  DeviceArray<T> scaleCUDA;
+  DeviceArray<int> fitOffsetCUDA;
+  DeviceArray<int> fitStatisticsBlockCUDA;
   // the blocks of the E step (fit and first point) and of the statistics
-  GrowingBuffer<int> eStepBlockFitCUDA, eStepBlockFirstCUDA;
-  GrowingBuffer<int> statisticsBlockFitCUDA;
+  DeviceArray<int> eStepBlockFitCUDA, eStepBlockFirstCUDA;
+  DeviceArray<int> statisticsBlockFitCUDA;
   // M-step block sums, (numComponents * kMStepStatistics + 1) per block
-  GrowingBuffer<T> partialCUDA;
+  DeviceArray<T> partialCUDA;
   // per point: responsibilities (numComponents * numData), h log p(x)
-  GrowingBuffer<T> gammaCUDA;
-  GrowingBuffer<T> weightedLogLikelihoodCUDA;
+  DeviceArray<T> gammaCUDA;
+  DeviceArray<T> weightedLogLikelihoodCUDA;
 
   // pinned, the initial values and the results of the fits
-  GrowingBuffer<bool, true> active;
-  GrowingBuffer<T, true> logWeight;
-  GrowingBuffer<T, true> mean;
-  GrowingBuffer<T, true> coVariance;
-  GrowingBuffer<int, true> phase;
-  GrowingBuffer<cudaGMMWeightKernel::GMMFitState<T>, true> state;
-  GrowingBuffer<T, true> scale;
-  // the block tables of config(), page-locked: copied to the device
+  PinnedBuffer<bool> active;
+  PinnedBuffer<T> logWeight;
+  PinnedBuffer<T> mean;
+  PinnedBuffer<T> coVariance;
+  PinnedBuffer<int> phase;
+  PinnedBuffer<cudaGMMWeightKernel::GMMFitState<T>> state;
+  PinnedBuffer<T> scale;
+  // the block tables, page-locked: copied to the device
   PinnedVector<int> fitOffset, fitStatisticsBlock;
   PinnedVector<int> eStepFit, eStepFirst, statisticsFit;
 
 public:
-  /**
-   * @brief Set the parameters, the points and the initial components of
-   * numFits fits, allocating the buffers if they are too small.
-   * @param GMMParam the settings, and the initial components (required, in
-   * the units of the points) and the scale of each fit, fit after fit; the
-   * components are normalised with the points when the settings ask to
-   * @param data the points of all the fits; the object in page-locked
-   * memory (it is copied to the device)
-   * @param fits the fits
-   * @param offsets the points of fit f are [offsets[f], offsets[f + 1]), from
-   * 0 to all the points (a fit may have none); nullptr for one fit of all
-   * the points
-   * data and the device arrays of the points must live until initGMM
-   * returns; the fit keeps no pointer to the two objects.
-   */
-  __host__ void config(const GMMParam_t<T>* GMMParam,
-                       const GMMDataMultiDim<T, dataDim, U>* data, int fits = 1,
-                       const int* offsets = nullptr) {
-    const int K = GMMParam->numComponents;
-    const int numData = data->getNumData();
+  /** Writable batch view in physical units. Fill all components, scales
+   *  and interior offsets before initGMM consumes the view in place. */
+  struct InitialValues {
+    int* offsets;
+    T *weight, *mean, *coVariance, *scale;
+  };
+
+  __host__ InitialValues prepareBatch(const GMMParam_t<T>& param,
+                                      const Points& data, int fits) {
+    const int K = param.numComponents;
+    const int numData = data.getNumData();
+    if (fits < 1)
+      diagnostics::throwInvalidArgument("GMM: no fit");
     if (K < 1 || K > kGMMThreads)
-      throw std::invalid_argument("GMM: 1 to " + std::to_string(kGMMThreads) +
-                                  " components, not " + std::to_string(K));
+      diagnostics::throwInvalidArgument(
+          "GMM: component count must be between 1 and the block size");
     if (numData < 1)
-      throw std::invalid_argument("GMM: no point to fit");
+      diagnostics::throwInvalidArgument("GMM: no point to fit");
     // the int indices of the responsibilities and of the components
     if ((size_t)K * numData > INT_MAX ||
         (size_t)fits * K * dataDim * dataDim > INT_MAX)
-      throw std::invalid_argument("GMM: more than INT_MAX responsibilities or "
-                                  "coVariance elements");
-    if (!GMMParam->weightInit || !GMMParam->meanInit ||
-        !GMMParam->coVarianceInit || !GMMParam->scale)
-      throw std::invalid_argument(
-          "GMM: the initial components and the scales are required");
-    if (fits < 1 || (!offsets && fits != 1))
-      throw std::invalid_argument("GMM: no fit, or several without offsets");
-    if (offsets)
-      fitOffset.assign(offsets, offsets + fits + 1);
-    else
-      fitOffset.assign({0, numData});
+      diagnostics::throwInvalidArgument(
+          "GMM: more than INT_MAX responsibilities or coVariance elements");
+    if (param.maxIteration < 1)
+      diagnostics::throwInvalidArgument("GMM: 1 EM iteration at least");
+    numFits = fits;
+    numComponents = K;
+    normalize = param.normalize;
+    control = {.maxIteration = param.maxIteration,
+               .threshold = param.threshold,
+               .checkCovariance = param.checkCovariance,
+               .minVariance = param.minVariance,
+               .minPivot = param.minPivot(),
+               .prune = param.prune,
+               .pruneThreshold = param.pruneThreshold};
+
+    points.assign(1, data);
+    fitOffset.assign(fits + 1, -1);
+    fitOffset.front() = 0;
+    fitOffset.back() = numData;
+    const size_t slots = (size_t)fits * K;
+    logWeight.reserve(slots);
+    mean.reserve(slots * dataDim);
+    coVariance.reserve(slots * dataDim * dataDim);
+    scale.reserve(fits);
+    return {fitOffset.data(), logWeight.get(), mean.get(), coVariance.get(),
+            scale.get()};
+  }
+
+private:
+  void uploadBatch() {
+    const int K = numComponents;
+    if (points.empty())
+      diagnostics::throwInvalidArgument("GMM: prepare a batch before fitting");
+    const int numData = points.front().getNumData();
     if (fitOffset.front() != 0 || fitOffset.back() != numData ||
         !std::is_sorted(fitOffset.begin(), fitOffset.end()))
-      throw std::invalid_argument("GMM: the fits must cover the points, in "
-                                  "order");
-    if (GMMParam->maxIteration < 1)
-      throw std::invalid_argument("GMM: 1 EM iteration at least");
-    // finite means stay finite: weighted means of the points
+      diagnostics::throwInvalidArgument(
+          "GMM: the fits must cover the points, in order");
+    const size_t slots = (size_t)numFits * K;
     auto finite = [](const T* values, size_t count) {
       return std::all_of(values, values + count,
                          [](T x) { return std::isfinite(x); });
     };
-    if (!finite(GMMParam->meanInit, (size_t)fits * K * dataDim) ||
-        !finite(GMMParam->coVarianceInit, (size_t)fits * K * dataDim * dataDim))
-      throw std::invalid_argument("GMM: non-finite initial means or "
-                                  "coVariances");
-    for (int f = 0; f < fits && GMMParam->normalize; f++)
-      if (fitOffset[f + 1] > fitOffset[f] &&
-          !(GMMParam->scale[f] > 0 && GMMParam->scale[f] < INFINITY))
-        throw std::invalid_argument("GMM: a positive finite scale per fit "
-                                    "with points");
-    numFits = fits;
-    numComponents = K;
-    normalize = GMMParam->normalize;
-    control = {.maxIteration = GMMParam->maxIteration,
-               .threshold = GMMParam->threshold,
-               .checkCovariance = GMMParam->checkCovariance,
-               .minVariance = GMMParam->minVariance,
-               .minPivot = GMMParam->minPivot(),
-               .prune = GMMParam->prune,
-               .pruneThreshold = GMMParam->pruneThreshold};
-
-    // the blocks: per fit, of the E step one per kGMMThreads points, of the
-    // statistics those of the launch of a fit alone
+    if (!finite(mean.get(), slots * dataDim) ||
+        !finite(coVariance.get(), slots * dataDim * dataDim))
+      diagnostics::throwInvalidArgument(
+          "GMM: non-finite initial means or coVariances");
+    // One E-step block per kGMMThreads points, and the same statistics
+    // blocks as when launching each fit alone.
     eStepFit.clear();
     eStepFirst.clear();
     statisticsFit.clear();
     fitStatisticsBlock.assign(numFits + 1, 0);
+    bool validScales = true;
     for (int f = 0; f < numFits; f++) {
-      for (int n = fitOffset[f]; n < fitOffset[f + 1]; n += kGMMThreads) {
+      const int points = fitOffset[f + 1] - fitOffset[f];
+      if (normalize && points > 0)
+        validScales &= scale[f] > 0 && std::isfinite(scale[f]);
+      for (size_t n = fitOffset[f]; n < (size_t)fitOffset[f + 1];
+           n += kGMMThreads) {
         eStepFit.push_back(f);
-        eStepFirst.push_back(n);
+        eStepFirst.push_back((int)n);
       }
       fitStatisticsBlock[f] = (int)statisticsFit.size();
-      const int points = fitOffset[f + 1] - fitOffset[f];
       const int blocks =
           points > 0 ? std::min(getGridSize(points, kStatisticsPointsPerThread *
                                                         kGMMThreads),
@@ -216,51 +211,54 @@ public:
       statisticsFit.insert(statisticsFit.end(), blocks, f);
     }
     fitStatisticsBlock[numFits] = (int)statisticsFit.size();
+    if (!validScales)
+      diagnostics::throwInvalidArgument(
+          "GMM: a positive finite scale per fit with points");
     numEStepBlocks = (int)eStepFit.size();
     numStatisticsBlocks = (int)statisticsFit.size();
 
-    const size_t slots = (size_t)numFits * K;
-    activeCUDA.reserve(slots);
-    logWeightCUDA.reserve(slots);
-    normalizerCUDA.reserve(slots);
-    meanCUDA.reserve(slots * dataDim);
-    coVarianceCUDA.reserve(slots * dataDim * dataDim);
-    coVarianceDecomposedCUDA.reserve(slots * dataDim * dataDim);
-    phaseCUDA.reserve(numFits);
-    stateCUDA.reserve(numFits);
-    scaleCUDA.reserve(numFits);
-    fitOffsetCUDA.reserve(numFits + 1);
-    fitStatisticsBlockCUDA.reserve(numFits + 1);
-    eStepBlockFitCUDA.reserve(numEStepBlocks);
-    eStepBlockFirstCUDA.reserve(numEStepBlocks);
-    statisticsBlockFitCUDA.reserve(numStatisticsBlocks);
-    partialCUDA.reserve(
-        (size_t)numStatisticsBlocks *
-        (K * cudaGMMWeightKernel::kMStepStatistics<dataDim> + 1));
-    gammaCUDA.reserve((size_t)K * numData);
-    weightedLogLikelihoodCUDA.reserve(numData);
+    auto reserve = [](auto& buffer, size_t count) {
+      if (count > buffer.size())
+        buffer.reserveDiscard(DAConfig::grownCapacity(count));
+    };
+    reserve(activeCUDA, slots);
+    reserve(logWeightCUDA, slots);
+    reserve(normalizerCUDA, slots);
+    reserve(meanCUDA, slots * dataDim);
+    reserve(coVarianceCUDA, slots * dataDim * dataDim);
+    reserve(coVarianceDecomposedCUDA, slots * dataDim * dataDim);
+    reserve(phaseCUDA, numFits);
+    reserve(stateCUDA, numFits);
+    reserve(scaleCUDA, numFits);
+    reserve(fitOffsetCUDA, numFits + 1);
+    reserve(fitStatisticsBlockCUDA, numFits + 1);
+    reserve(eStepBlockFitCUDA, numEStepBlocks);
+    reserve(eStepBlockFirstCUDA, numEStepBlocks);
+    reserve(statisticsBlockFitCUDA, numStatisticsBlocks);
+    reserve(partialCUDA,
+            (size_t)numStatisticsBlocks *
+                (K * cudaGMMWeightKernel::kMStepStatistics<dataDim> + 1));
+    reserve(gammaCUDA, (size_t)K * numData);
+    reserve(weightedLogLikelihoodCUDA, numData);
     active.reserve(slots);
-    logWeight.reserve(slots);
-    mean.reserve(slots * dataDim);
-    coVariance.reserve(slots * dataDim * dataDim);
     phase.reserve(numFits);
     state.reserve(numFits);
-    scale.reserve(numFits);
 
     // the initial components in the units of the fit, the weights as logs;
     // the scale 1 without normalize and for a fit without points (done at
     // once: it gives its initial components back)
     for (int f = 0; f < numFits; f++) {
       const bool hasPoints = fitOffset[f + 1] > fitOffset[f];
-      scale[f] = hasPoints && normalize ? GMMParam->scale[f] : T(1);
+      if (!hasPoints || !normalize)
+        scale[f] = T(1);
       const T s = scale[f];
       for (int i = f * K * dataDim; i < (f + 1) * K * dataDim; i++)
-        mean[i] = GMMParam->meanInit[i] / s;
+        mean[i] /= s;
       for (int i = f * K * dataDim * dataDim;
            i < (f + 1) * K * dataDim * dataDim; i++)
-        coVariance[i] = GMMParam->coVarianceInit[i] / (s * s);
+        coVariance[i] /= s * s;
       for (int i = f * K; i < (f + 1) * K; i++)
-        logWeight[i] = log(GMMParam->weightInit[i]);
+        logWeight[i] = log(logWeight[i]);
       phase[f] = hasPoints ? cudaGMMWeightKernel::kFitRunning
                            : cudaGMMWeightKernel::kFitDone;
       state[f] = {-INFINITY, -INFINITY, 0, 0, 0};
@@ -270,59 +268,60 @@ public:
       cudaErrChk(cudaMemcpyAsync(device, host, sizeof(*host) * count,
                                  cudaMemcpyHostToDevice, GMMStream));
     };
-    cudaErrChk(cudaMemsetAsync(activeCUDA.get(), true, sizeof(bool) * slots,
+    cudaErrChk(cudaMemsetAsync(activeCUDA.devPtr(), true, sizeof(bool) * slots,
                                GMMStream)); // all active
-    upload(logWeightCUDA.get(), logWeight.get(), slots);
-    upload(meanCUDA.get(), mean.get(), slots * dataDim);
-    upload(coVarianceCUDA.get(), coVariance.get(), slots * dataDim * dataDim);
-    upload(phaseCUDA.get(), phase.get(), numFits);
-    upload(stateCUDA.get(), state.get(), numFits);
-    upload(scaleCUDA.get(), scale.get(), numFits);
-    upload(fitOffsetCUDA.get(), fitOffset.data(), numFits + 1);
-    upload(fitStatisticsBlockCUDA.get(), fitStatisticsBlock.data(),
+    upload(logWeightCUDA.devPtr(), logWeight.get(), slots);
+    upload(meanCUDA.devPtr(), mean.get(), slots * dataDim);
+    upload(coVarianceCUDA.devPtr(), coVariance.get(),
+           slots * dataDim * dataDim);
+    upload(phaseCUDA.devPtr(), phase.get(), numFits);
+    upload(stateCUDA.devPtr(), state.get(), numFits);
+    upload(scaleCUDA.devPtr(), scale.get(), numFits);
+    upload(fitOffsetCUDA.devPtr(), fitOffset.data(), numFits + 1);
+    upload(fitStatisticsBlockCUDA.devPtr(), fitStatisticsBlock.data(),
            numFits + 1);
-    upload(eStepBlockFitCUDA.get(), eStepFit.data(), numEStepBlocks);
-    upload(eStepBlockFirstCUDA.get(), eStepFirst.data(), numEStepBlocks);
-    upload(statisticsBlockFitCUDA.get(), statisticsFit.data(),
+    upload(eStepBlockFitCUDA.devPtr(), eStepFit.data(), numEStepBlocks);
+    upload(eStepBlockFirstCUDA.devPtr(), eStepFirst.data(), numEStepBlocks);
+    upload(statisticsBlockFitCUDA.devPtr(), statisticsFit.data(),
            numStatisticsBlocks);
 
-    upload(dataDevicePtr, data, 1);
+    dataDevice.copyFromHostAsync(points.data(), GMMStream);
     if (normalize)
       cudaGMMWeightKernel::normalizePointsKernel<T, dataDim, U, false>
           <<<numEStepBlocks, kGMMThreads, 0, GMMStream>>>(
-              dataDevicePtr, fitOffsetCUDA.get(), eStepBlockFitCUDA.get(),
-              eStepBlockFirstCUDA.get(), scaleCUDA.get());
+              dataDevice.devPtr(), fitOffsetCUDA.devPtr(),
+              eStepBlockFitCUDA.devPtr(), eStepBlockFirstCUDA.devPtr(),
+              scaleCUDA.devPtr());
 
     // the first E step needs the factor of the initial coVariance
     cudaGMMWeightKernel::factorCoVarianceKernel<T, dataDim>
         <<<numFits, K, 0, GMMStream>>>(
-            coVarianceCUDA.get(), coVarianceDecomposedCUDA.get(),
-            normalizerCUDA.get(), K, activeCUDA.get(), phaseCUDA.get(),
+            coVarianceCUDA.devPtr(), coVarianceDecomposedCUDA.devPtr(),
+            normalizerCUDA.devPtr(), K, activeCUDA.devPtr(), phaseCUDA.devPtr(),
             control);
     cudaErrChk(cudaGetLastError());
   }
 
+public:
   /** @param stream the stream of the fit, ordered after the work that
    *  produced the points */
-  __host__ explicit GMM(cudaStream_t stream) : GMMStream(stream) {
-    cudaErrChk(
-        cudaMalloc(&dataDevicePtr, sizeof(GMMDataMultiDim<T, dataDim, U>)));
-  }
+  __host__ explicit GMM(cudaStream_t stream) : GMMStream(stream) {}
 
   GMM(const GMM&) = delete;
   GMM& operator=(const GMM&) = delete;
 
   /** Run the EM of all the fits until each is done (mStepFinalizeKernel:
    *  at most maxIteration + 1 steps), then give the points back in their
-   *  units (getGMMResult gives the fits in them). */
+   *  units (storeResult gives the fits in them). */
   __host__ void initGMM() {
+    uploadBatch();
     for (int steps = 0; steps <= control.maxIteration; steps++) {
       if (std::all_of(phase.get(), phase.get() + numFits,
                       [](int p) { return p == cudaGMMWeightKernel::kFitDone; }))
         break;
       profiling::Range step(profiling::Region::GMMIteration, steps);
       emStep();
-      cudaErrChk(cudaMemcpyAsync(phase.get(), phaseCUDA.get(),
+      cudaErrChk(cudaMemcpyAsync(phase.get(), phaseCUDA.devPtr(),
                                  sizeof(int) * numFits, cudaMemcpyDeviceToHost,
                                  GMMStream));
       cudaErrChk(cudaStreamSynchronize(GMMStream));
@@ -332,8 +331,9 @@ public:
     if (normalize) {
       cudaGMMWeightKernel::normalizePointsKernel<T, dataDim, U, true>
           <<<numEStepBlocks, kGMMThreads, 0, GMMStream>>>(
-              dataDevicePtr, fitOffsetCUDA.get(), eStepBlockFitCUDA.get(),
-              eStepBlockFirstCUDA.get(), scaleCUDA.get());
+              dataDevice.devPtr(), fitOffsetCUDA.devPtr(),
+              eStepBlockFitCUDA.devPtr(), eStepBlockFirstCUDA.devPtr(),
+              scaleCUDA.devPtr());
       cudaErrChk(cudaGetLastError());
     }
 
@@ -343,12 +343,14 @@ public:
       cudaErrChk(cudaMemcpyAsync(host, device, sizeof(*host) * count,
                                  cudaMemcpyDeviceToHost, GMMStream));
     };
-    download(active.get(), activeCUDA.get(), slots);
-    download(logWeight.get(), logWeightCUDA.get(), slots);
-    download(mean.get(), meanCUDA.get(), slots * dataDim);
-    download(coVariance.get(), coVarianceCUDA.get(), slots * dataDim * dataDim);
-    download(state.get(), stateCUDA.get(), numFits);
+    download(active.get(), activeCUDA.devPtr(), slots);
+    download(logWeight.get(), logWeightCUDA.devPtr(), slots);
+    download(mean.get(), meanCUDA.devPtr(), slots * dataDim);
+    download(coVariance.get(), coVarianceCUDA.devPtr(),
+             slots * dataDim * dataDim);
+    download(state.get(), stateCUDA.devPtr(), numFits);
     cudaErrChk(cudaStreamSynchronize(GMMStream));
+    points.clear(); // the batch is consumed, retain the pinned storage
   }
 
   /** A fit of the last initGMM: its components (whether each is active, not
@@ -357,10 +359,13 @@ public:
    *  of the points (the means and the coVariances of the normalised points
    *  multiplied by scale and scale^2, their density scale^dataDim times
    *  larger). */
-  __host__ GMMResult<T, dataDim> getGMMResult(int simuStep, int fit = 0) {
+  __host__ void storeResult(GMMResult<T, dataDim>& result, int fit) const {
     const int K = numComponents;
-    const cudaGMMWeightKernel::GMMFitState<T>& fitState = state[fit];
-    GMMResult<T, dataDim> result(simuStep, K);
+    if (!points.empty() || result.numComponents != K || fit < 0 ||
+        fit >= numFits)
+      diagnostics::throwInvalidArgument(
+          "GMM: expected a completed fit and a matching result size");
+    const auto& fitState = state[fit];
     result.convergeStep = fitState.step;
     const T s = scale[fit];
     T logLikelihood = fitState.logLikelihood;
@@ -380,10 +385,7 @@ public:
     for (int i = 0; i < K * dataDim * dataDim; i++)
       result.coVariance[i] =
           coVariance[fit * K * dataDim * dataDim + i] * (s * s);
-    return result;
   }
-
-  __host__ ~GMM() { cudaErrChk(cudaFree(dataDevicePtr)); }
 
 private:
   /**
@@ -395,26 +397,29 @@ private:
     const int K = numComponents;
     cudaGMMWeightKernel::
         eStepKernel<<<numEStepBlocks, kGMMThreads, 0, GMMStream>>>(
-            dataDevicePtr, fitOffsetCUDA.get(), eStepBlockFitCUDA.get(),
-            eStepBlockFirstCUDA.get(), phaseCUDA.get(), logWeightCUDA.get(),
-            meanCUDA.get(), coVarianceDecomposedCUDA.get(),
-            normalizerCUDA.get(), K, activeCUDA.get(), gammaCUDA.get(),
-            weightedLogLikelihoodCUDA.get());
+            dataDevice.devPtr(), fitOffsetCUDA.devPtr(),
+            eStepBlockFitCUDA.devPtr(), eStepBlockFirstCUDA.devPtr(),
+            phaseCUDA.devPtr(), logWeightCUDA.devPtr(), meanCUDA.devPtr(),
+            coVarianceDecomposedCUDA.devPtr(), normalizerCUDA.devPtr(), K,
+            activeCUDA.devPtr(), gammaCUDA.devPtr(),
+            weightedLogLikelihoodCUDA.devPtr());
 
     cudaGMMWeightKernel::mStepStatisticsKernel<<<numStatisticsBlocks,
                                                  kGMMThreads, 0, GMMStream>>>(
-        dataDevicePtr, fitOffsetCUDA.get(), statisticsBlockFitCUDA.get(),
-        fitStatisticsBlockCUDA.get(), phaseCUDA.get(), gammaCUDA.get(),
-        weightedLogLikelihoodCUDA.get(), meanCUDA.get(), K, activeCUDA.get(),
-        partialCUDA.get());
+        dataDevice.devPtr(), fitOffsetCUDA.devPtr(),
+        statisticsBlockFitCUDA.devPtr(), fitStatisticsBlockCUDA.devPtr(),
+        phaseCUDA.devPtr(), gammaCUDA.devPtr(),
+        weightedLogLikelihoodCUDA.devPtr(), meanCUDA.devPtr(), K,
+        activeCUDA.devPtr(), partialCUDA.devPtr());
 
     const int width = K * cudaGMMWeightKernel::kMStepStatistics<dataDim> + 1;
     cudaGMMWeightKernel::mStepFinalizeKernel<T, dataDim>
         <<<numFits, kGMMThreads, width * sizeof(T), GMMStream>>>(
-            partialCUDA.get(), fitStatisticsBlockCUDA.get(), phaseCUDA.get(),
-            stateCUDA.get(), logWeightCUDA.get(), meanCUDA.get(),
-            coVarianceCUDA.get(), coVarianceDecomposedCUDA.get(),
-            normalizerCUDA.get(), K, activeCUDA.get(), control);
+            partialCUDA.devPtr(), fitStatisticsBlockCUDA.devPtr(),
+            phaseCUDA.devPtr(), stateCUDA.devPtr(), logWeightCUDA.devPtr(),
+            meanCUDA.devPtr(), coVarianceCUDA.devPtr(),
+            coVarianceDecomposedCUDA.devPtr(), normalizerCUDA.devPtr(), K,
+            activeCUDA.devPtr(), control);
     cudaErrChk(cudaGetLastError());
   }
 };

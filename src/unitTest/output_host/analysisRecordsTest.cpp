@@ -24,6 +24,7 @@
 
 #include <csignal>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -325,7 +326,12 @@ void testGMMRecord(const fs::path& dir) {
   const std::string stem = (dir / "subDomain0_gmm").string();
   RecordFile file(kGMMRecordMagic);
   file.open(stem, "{\n}\n", {}, false, 0);
-  writeGMMRecord(file, 40, 2, 4, K, fits);
+  GMMRecordWriter writer(4, K);
+  for (int cycle : {40, 41}) {
+    for (const auto& fit : fits)
+      writer.append(fit);
+    writer.write(file, cycle, 2);
+  }
   file.flush();
 
   // the record expected: 2 fits, 5 components
@@ -364,8 +370,12 @@ void testGMMRecord(const fs::path& dir) {
                   '\0');
   const std::uint64_t bytes = expected.size();
   std::memcpy(&expected[kRecordSizeOffset], &bytes, sizeof(bytes));
-  check(read(stem + ".bin") == expected,
-        "writeGMMRecord: the fitted regions, their active components, the "
+  std::string second = expected;
+  const std::int32_t nextCycle = 41;
+  std::memcpy(&second[offsetof(GMMRecordHeader, cycle)], &nextCycle,
+              sizeof(nextCycle));
+  check(read(stem + ".bin") == expected + second,
+        "GMMRecordWriter: the fitted regions, their active components, the "
         "upper triangle of the covariances");
 
   const std::string json = describeGMMRecords("  \"rank\": 0,\n");
@@ -382,11 +392,14 @@ void testGMMRecord(const fs::path& dir) {
       {}, {{4, 7, -12.5, all, weight[0], mean[0], cov[0]}}, {fits[1], fits[0]}};
   for (const std::vector<GMMFitView>& wrong : refused)
     try {
-      writeGMMRecord(file, 50, 0, 4, K, wrong);
+      GMMRecordWriter invalid(4, K);
+      for (const auto& fit : wrong)
+        invalid.append(fit);
+      invalid.write(file, 50, 0);
       ok = false;
     } catch (const std::invalid_argument&) {
     }
-  check(ok, "describeGMMRecords: the arrays of the records; writeGMMRecord "
+  check(ok, "describeGMMRecords: the arrays of the records; GMMRecordWriter "
             "refuses no fit, a region out of range, regions not increasing");
 
   // 256 components, the last one alone active: slot 255
@@ -397,9 +410,10 @@ void testGMMRecord(const fs::path& dir) {
       covs(kGMMMaxComponents * D * D, 0.25);
   RecordFile wide(kGMMRecordMagic);
   wide.open((dir / "subDomain1_gmm").string(), "{\n}\n", {}, false, 0);
-  writeGMMRecord(
-      wide, 0, 0, 1, kGMMMaxComponents,
-      {{0, 1, 0.0, last.get(), one.data(), means.data(), covs.data()}});
+  GMMRecordWriter wideWriter(1, kGMMMaxComponents);
+  wideWriter.append(
+      {0, 1, 0.0, last.get(), one.data(), means.data(), covs.data()});
+  wideWriter.write(wide, 0, 0);
   wide.flush();
   const std::string record = read((dir / "subDomain1_gmm.bin").string());
   GMMRecordHeader header;
@@ -407,7 +421,7 @@ void testGMMRecord(const fs::path& dir) {
   // the slot, last array: after the header, 8 + 4 (1 + 3 + 6) + 4 + 2 + 2
   check(header.components == 1 &&
             (std::uint8_t)record[sizeof(header) + 8 + 40 + 8] == 255,
-        "writeGMMRecord: slot 255 of 256 components");
+        "GMMRecordWriter: slot 255 of 256 components");
 }
 
 /** The index of sparse bins: per region the list of its bins or, when
@@ -424,7 +438,9 @@ void testBinIndex() {
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(&bin);
     expected.insert(expected.end(), bytes, bytes + sizeof(bin));
   }
-  bool ok = encodeBinIndex({0, 6, 6, 8}, toy.data(), 64) == expected;
+  std::vector<std::uint8_t> encoded;
+  encodeBinIndex({6, 0, 2}, toy.data(), 64, encoded);
+  bool ok = encoded == expected;
 
   // 32768 bins (a bitmap of 4096 bytes): 2048 bins as a list of 4096 bytes,
   // 2049 as the bitmap
@@ -432,17 +448,17 @@ void testBinIndex() {
   std::iota(bins.begin(), bins.end(), 0);
   for (int& bin : bins)
     bin *= 15;
-  const std::vector<std::uint8_t> list = encodeBinIndex({0, 2048}, bins.data(),
-                                                        32768),
-                                  bitmap = encodeBinIndex({0, 2049},
-                                                          bins.data(), 32768);
+  encodeBinIndex({2048}, bins.data(), 32768, encoded);
   std::uint16_t second;
-  std::memcpy(&second, &list[2], sizeof(second));
-  ok &= !isBitmap(2048, 32768) && isBitmap(2049, 32768) &&
-        list.size() == 4096 && second == 15 && bitmap.size() == 4096;
+  std::memcpy(&second, &encoded[2], sizeof(second));
+  ok &= !isBitmap(2048, 32768) && encoded.size() == 4096 && second == 15;
+  const auto capacity = encoded.capacity();
+  encodeBinIndex({2049}, bins.data(), 32768, encoded);
+  ok &= isBitmap(2049, 32768) && encoded.size() == 4096 &&
+        encoded.capacity() == capacity;
   int set = 0;
   auto bit = [&](int b) {
-    return bitmap[b / kBinsPerBitmapByte] >> (b % kBinsPerBitmapByte) & 1;
+    return encoded[b / kBinsPerBitmapByte] >> (b % kBinsPerBitmapByte) & 1;
   };
   for (int b = 0; b < 32768; b++)
     set += bit(b);
@@ -450,17 +466,18 @@ void testBinIndex() {
 
   // more than kShortIndexBins bins: 32-bit indices
   const std::vector<int> far = {7, 70000};
-  const std::vector<std::uint8_t> wide =
-      encodeBinIndex({0, 2}, far.data(), 1 << 17);
+  encodeBinIndex({2}, far.data(), 1 << 17, encoded);
   std::uint32_t last;
-  std::memcpy(&last, &wide[4], sizeof(last));
-  ok &= wide.size() == 8 && last == 70000;
+  std::memcpy(&last, &encoded[4], sizeof(last));
+  ok &= encoded.size() == 8 && last == 70000;
   // 12 bins, a bitmap of 2 bytes: 2 bins listed (4 bytes) as the bitmap
   const std::vector<int> odd = {1, 11};
-  ok &= encodeBinIndex({0, 2}, odd.data(), 12) ==
-        std::vector<std::uint8_t>{0x02, 0x08};
+  encodeBinIndex({2}, odd.data(), 12, encoded);
+  ok &= encoded == std::vector<std::uint8_t>{0x02, 0x08};
+  encodeBinIndex({0, 0}, nullptr, 64, encoded);
+  ok &= encoded.empty() && encoded.capacity() == capacity;
   try {
-    encodeBinIndex({0}, nullptr, 0);
+    encodeBinIndex({}, nullptr, 0, encoded);
     ok = false;
   } catch (const std::invalid_argument&) {
   }

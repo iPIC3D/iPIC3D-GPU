@@ -1,6 +1,7 @@
 #ifndef SPARSE_BINS_CUH
 #define SPARSE_BINS_CUH
 
+#include "arrayCUDA.cuh"
 #include "cudaTypeDef.cuh"
 #include "outputPrepare.h"
 #include "sparseIndex.h"
@@ -52,13 +53,13 @@ struct SparseRecordHeader {
 class SparseBins {
 public:
   SparseBins(int regions, int regionBins);
-  ~SparseBins();
   SparseBins(const SparseBins&) = delete;
   SparseBins& operator=(const SparseBins&) = delete;
 
   /**
    * @brief Gather the bins above 0 of the dense bins (R B values on the
-   * device, region after region). Synchronises the stream.
+   * device, region after region). Host offsets are ready on return.
+   * Consume the device arrays on this stream or wait for it first.
    * @return the number of non-empty bins
    */
   int compact(const binType* bins, cudaStream_t stream);
@@ -68,11 +69,11 @@ public:
    *  the device; on the device the offsets of the blocks of bins of the
    *  compaction, R blocksPerRegion() + 1 values (region r from block
    *  r blocksPerRegion() on). */
-  int count() const { return nonEmpty; }
-  const std::vector<int>& offsets() const { return regionOffsets; }
-  binType* weights() { return weightCUDA; }
-  const int* indices() const { return indexCUDA; }
-  const int* deviceOffsets() const { return blockOffsetCUDA; }
+  int count() const { return regionOffsets.back(); }
+  const PinnedVector<int>& offsets() const { return regionOffsets; }
+  binType* weights() { return weightCUDA.devPtr(); }
+  const int* indices() const { return indexCUDA.devPtr(); }
+  const int* deviceOffsets() const { return blockOffsetCUDA.devPtr(); }
   int blocksPerRegion() const { return regionBlocks; }
 
   /**
@@ -93,19 +94,20 @@ public:
                        std::vector<std::string>& layout) const;
 
   /** Add to file one record of the non-empty bins of the last compact():
-   *  SparseRecordHeader, the count values of range, then the arrays of
+   *  SparseRecordHeader, the rangeSize values of range, then the arrays of
    *  describe(); none without a non-empty bin. */
   void writeRecord(RecordFile& file, int species, int cycle,
-                   const double* range, std::size_t count, cudaStream_t stream);
+                   const double* range, std::size_t rangeSize,
+                   cudaStream_t stream);
 
 private:
   const int regions, regionBins, regionBlocks;
-  int nonEmpty = 0, capacity = 0;
-  binType* weightCUDA = nullptr;
-  int* indexCUDA = nullptr;
-  int* blockOffsetCUDA = nullptr; // per block of bins, its first; + total
-  int* blockOffsetHost = nullptr; // pinned copy
-  std::vector<int> regionOffsets; // regions + 1
+  DeviceArray<binType> weightCUDA;
+  DeviceArray<int> indexCUDA, blockOffsetCUDA;
+  PinnedVector<int> regionOffsets; // regions + 1
+  DeviceArray<int> packedOffsets;  // multi-block, multi-region grids only
+  std::vector<std::uint32_t> counts;
+  std::vector<std::uint8_t> encodedIndex;
   // the staging of writeRecord(), page-locked: copied from the device
   PinnedVector<binType> weightHost;
   PinnedVector<int> indexHost;

@@ -43,7 +43,7 @@
  *               components finite); a non-positive start without the covariance
  *               check; no point, too many components or responsibilities,
  *               fits that do not cover the points, several fits without
- *               offsets, no EM iteration, no initial components, a NaN
+ *               offsets, no EM iteration, a negative fit count, a NaN
  *               initial mean and, normalised, a scale not positive and
  *               finite refused
  *   batch       several fits in one batch (two mixtures, one with more points
@@ -78,7 +78,6 @@ namespace {
 using real = double;
 using weight_t = float;
 using GMMModel = cudaGMMWeight::GMM<real, 3, weight_t>;
-using GMMPoints = cudaGMMWeight::GMMDataMultiDim<real, 3, weight_t>;
 
 /** Bins per axis of the histogram on [-1, 1]^3, and of the one-step cases:
  *  68^3 bins are more points than one pass of the M-step statistics. */
@@ -283,23 +282,10 @@ fitBatch(GMMModel& gmm, const std::vector<const Histogram*>& histograms,
                                histograms[f]->size() * sizeof(weight_t),
                                cudaMemcpyHostToDevice, stream));
 
-  std::vector<real> w, mean, cov, fitScale;
-  for (int f = 0; f < fits; f++) {
-    for (const Gaussian& g : starts[f]) {
-      w.push_back(g.weight);
-      mean.insert(mean.end(), g.mean, g.mean + 3);
-      cov.insert(cov.end(), g.cov, g.cov + 9);
-    }
-    fitScale.push_back(scales[f] > 0 ? scales[f] : 1); // in [-1, 1]
-  }
   cudaGMMWeight::GMMParam_t<real> param = {.numComponents = numComponents,
                                            .maxIteration = maxIterations,
                                            .threshold = threshold,
-                                           .weightInit = w.data(),
-                                           .meanInit = mean.data(),
-                                           .coVarianceInit = cov.data(),
                                            .normalize = scales[0] > 0,
-                                           .scale = fitScale.data(),
                                            .checkCovariance = checkCovariance,
                                            .covarianceTolerance =
                                                kCovarianceTolerance,
@@ -307,9 +293,18 @@ fitBatch(GMMModel& gmm, const std::vector<const Histogram*>& histograms,
                                            .prune = prune,
                                            .pruneThreshold = pruneThreshold};
 
-  // page-locked: config copies it to the device
-  const PinnedVector<GMMPoints> data(1, GMMPoints(n, point, weight));
-  gmm.config(&param, data.data(), fits, offset.data());
+  const auto batch = gmm.prepareBatch(param, {n, point, weight}, fits);
+  std::copy(offset.begin(), offset.end(), batch.offsets);
+  for (int f = 0; f < fits; ++f) {
+    for (int k = 0; k < numComponents; ++k) {
+      const auto& g = starts[f][k];
+      const int slot = f * numComponents + k;
+      batch.weight[slot] = g.weight;
+      std::copy_n(g.mean, 3, batch.mean + slot * 3);
+      std::copy_n(g.cov, 9, batch.coVariance + slot * 9);
+    }
+    batch.scale[f] = scales[f] > 0 ? scales[f] : 1;
+  }
   gmm.initGMM();
   PinnedVector<real> back[3];
   for (int d = 0; d < 3; d++) {
@@ -319,8 +314,9 @@ fitBatch(GMMModel& gmm, const std::vector<const Histogram*>& histograms,
   }
   cudaErrChk(cudaStreamSynchronize(stream));
   std::vector<Result> results(fits);
+  cudaGMMWeight::GMMResult<real, 3> r(numComponents);
   for (int f = 0; f < fits; f++) {
-    const auto r = gmm.getGMMResult(0, f);
+    gmm.storeResult(r, f);
     Result& result = results[f];
     result.steps = r.convergeStep;
     result.logLikelihood = r.logLikelihoodFinal;
@@ -758,44 +754,55 @@ int testDegenerate(GMMModel& gmm) {
   check(positiveFit, "no covariance check: a non-positive start fits finite",
         c.logLikelihood);
 
-  // no point, too many components or responsibilities, fits that do not
-  // cover the points, no iteration, a scale not positive and finite, no or
-  // non-finite initial components: refused (before any work on the points)
-  // fits: those of the offsets, or given without offsets; the initial means
-  // meanValue, or no initial components
-  auto refused = [&](int numComponents, int numPoints,
-                     const std::vector<int>& offsets = {}, int fits = 0,
-                     int maxIteration = 1, real scale = 1, real meanValue = 0,
-                     bool initial = true) {
-    if (fits == 0)
-      fits = offsets.empty() ? 1 : (int)offsets.size() - 1;
-    std::vector<real> w(fits * numComponents, 1.0 / numComponents),
-        mean(fits * numComponents * 3, meanValue),
-        cov(fits * numComponents * 9, 0), scales(fits, scale);
-    cudaGMMWeight::GMMParam_t<real> param = {
-        .numComponents = numComponents,
-        .maxIteration = maxIteration,
-        .threshold = kThreshold,
-        .weightInit = initial ? w.data() : nullptr,
-        .meanInit = mean.data(),
-        .coVarianceInit = cov.data(),
-        .normalize = true,
-        .scale = scales.data(),
-        .checkCovariance = true,
-        .covarianceTolerance = kCovarianceTolerance,
-        .minVariance = kMinVariance,
-        .prune = false,
-        .pruneThreshold = kPruneThreshold};
-    real* none[3] = {nullptr, nullptr, nullptr};
-    const PinnedVector<GMMPoints> data(1, GMMPoints(numPoints, none, nullptr));
+  auto rejects = [](auto action) {
     try {
-      gmm.config(&param, data.data(), fits,
-                 offsets.empty() ? nullptr : offsets.data());
+      action();
     } catch (const std::invalid_argument&) {
       return true;
     }
-    cudaErrChk(cudaStreamSynchronize(stream)); // the queued copy of data
     return false;
+  };
+  check(rejects([&] { gmm.initGMM(); }), "cannot reuse a consumed batch", 0);
+  auto invalidResult = [&](int components, int index) {
+    cudaGMMWeight::GMMResult<real, 3> result(components);
+    return rejects([&] { gmm.storeResult(result, index); });
+  };
+  const int K = (int)skew.size();
+  check(invalidResult(K - 1, 0) && invalidResult(K, -1) && invalidResult(K, 1),
+        "wrong result size and out-of-range fit indices refused", 0);
+
+  // no point, too many components or responsibilities, fits that do not
+  // cover the points, no iteration, a scale not positive and finite, or
+  // non-finite initial components: refused (before any work on the points)
+  // fits: those of the offsets, or given without offsets; the initial means
+  // meanValue
+  auto refused = [&](int numComponents, int numPoints,
+                     const std::vector<int>& offsets = {}, int fits = 0,
+                     int maxIteration = 1, real scale = 1, real meanValue = 0) {
+    if (fits == 0)
+      fits = offsets.empty() ? 1 : (int)offsets.size() - 1;
+    cudaGMMWeight::GMMParam_t<real> param = {.numComponents = numComponents,
+                                             .maxIteration = maxIteration,
+                                             .threshold = kThreshold,
+                                             .normalize = true,
+                                             .checkCovariance = true,
+                                             .covarianceTolerance =
+                                                 kCovarianceTolerance,
+                                             .minVariance = kMinVariance,
+                                             .prune = false,
+                                             .pruneThreshold = kPruneThreshold};
+    real* none[3] = {nullptr, nullptr, nullptr};
+    return rejects([&] {
+      const auto batch =
+          gmm.prepareBatch(param, {numPoints, none, nullptr}, fits);
+      std::copy(offsets.begin(), offsets.end(), batch.offsets);
+      const int slots = fits * numComponents;
+      std::fill_n(batch.weight, slots, 1.0 / numComponents);
+      std::fill_n(batch.mean, slots * 3, meanValue);
+      std::fill_n(batch.coVariance, slots * 9, 0);
+      std::fill_n(batch.scale, fits, scale);
+      gmm.initGMM();
+    });
   };
   check(refused(2, 0), "no point refused", 0);
   check(refused(cudaGMMWeight::kGMMThreads + 1, 10),
@@ -811,8 +818,7 @@ int testDegenerate(GMMModel& gmm) {
   check(refused(cudaGMMWeight::kGMMThreads,
                 INT_MAX / cudaGMMWeight::kGMMThreads + 1),
         "more than INT_MAX responsibilities refused", 0);
-  check(refused(2, 10, {}, 1, 1, 1, 0, false), "no initial components refused",
-        0);
+  check(refused(2, 10, {}, -1), "negative fit count refused", 0);
   check(refused(2, 10, {}, 1, 1, 1, NAN), "a NaN initial mean refused", 0);
   return failures;
 }

@@ -40,11 +40,10 @@ inline bool isBitmap(long long count, int regionBins) {
   return count * binIndexBytes(regionBins) > bitmapBytes(regionBins);
 }
 
-/** The index bytes of regions of regionBins bins (at least one), region r
- *  with the non-empty bins index[offsets[r]], ..., index[offsets[r + 1] - 1],
- *  increasing. */
-std::vector<std::uint8_t> encodeBinIndex(const std::vector<int>& offsets,
-                                         const int* index, int regionBins);
+/** Encode consecutive runs of counts[r] increasing bin indices per region.
+ *  Reuse the output buffer, replacing the previous record. */
+void encodeBinIndex(const std::vector<std::uint32_t>& counts, const int* index,
+                    int regionBins, std::vector<std::uint8_t>& out);
 
 } // namespace sparseBins
 

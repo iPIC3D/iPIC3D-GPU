@@ -225,7 +225,7 @@ enum class Region : std::uint8_t {
   GMMFit,            ///< Gaussian-mixture fits of one species
   GMMIteration,      ///< one EM step of the fits, indexed by it
   MacrocellSpectra,  ///< energy spectra of one species
-  AnalysisSync,      ///< wait for the GPU work of one species' analyses
+  AnalysisSync,      ///< finish the cycle's GPU analysis when output is off
   AnalysisWrite,     ///< record files of the cycle
   AnalysisFinalize,  ///< release: thread, GPU buffers, record files
   Count

@@ -151,7 +151,7 @@ public:
 private:
   c_Solver& solver;
   const DataAnalysisInput input;
-  std::vector<int> speciesToSort;
+  std::vector<DataAnalysisInput::Species> activeSpecies;
   // the GPU work of the analyses, below the field solve it overlaps; null
   // when no analysis is on
   OwnedStream stream;
@@ -162,9 +162,12 @@ private:
   std::unique_ptr<velocityHistogram::macrocellHistogram3D> macrocellHistogram;
   velocityHistogram::histogramRegions* histograms = nullptr; // the one on
   std::unique_ptr<GMMModel> gmm;
-  // the last fit per species and region (the rank, or a macrocell), on the
-  // host: 13 doubles and a flag per component
+  std::vector<int> fitted; // regions with points, shared across species
+  std::unique_ptr<GMMRecordWriter> gmmWriter;
+  // Only warm starts need history per species and region. The writer copies
+  // each fit on append, so cold starts can share one result across batches.
   std::vector<std::vector<std::unique_ptr<GMMFit>>> lastFit;
+  std::unique_ptr<GMMFit> scratchFit;
 
   // macrocell spectra; null when off
   std::unique_ptr<macrocellSpectra::macrocellSpectra2D> macrocellHist;
@@ -186,12 +189,11 @@ private:
                    bool remapped);
   macrocell::MacrocellPartition macrocellsOf(const int size[3]) const;
   void analysisEntry(int cycle);
-  void initialComponents(int species, int region,
+  void initialComponents(int species, const GMMFit* last,
                          const velocityHistogram::BinGrid& bins,
                          std::mt19937& gen, GMMType* weight, GMMType* mean,
                          GMMType* coVariance) const;
   void fitGMM(int cycle, int species);
-  void writeFits(int cycle, int species);
   void initAnalyses();
 };
 
@@ -292,9 +294,12 @@ void dataAnalysisPipelineImpl::initAnalyses() {
     }
     if (input.gmm) {
       gmm = std::make_unique<GMMModel>(stream.get());
-      lastFit.resize(solver.ns);
-      for (auto& fits : lastFit)
-        fits.resize(histograms->numRegions());
+      if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT)
+        gmmWriter = std::make_unique<GMMRecordWriter>(
+            histograms->numRegions(), input.gmmComponents);
+      if (input.gmmWarmStart)
+        lastFit.resize(solver.ns);
+      fitted.reserve(histograms->numRegions());
     }
   }
   if (input.velocitySpectra) {
@@ -306,11 +311,12 @@ void dataAnalysisPipelineImpl::initAnalyses() {
               macrocellSpectra::kSpectraBins *
                   sizeof(macrocellSpectra::macrocellHistType));
   }
-  if (macrocellHistogram || macrocellHist) {
-    speciesToSort.reserve(solver.ns);
-    for (int s = 0; s < solver.ns; ++s)
-      if (input.sortsSpecies(s))
-        speciesToSort.push_back(s);
+  for (int s = 0; s < solver.ns; ++s) {
+    const auto species = input.forSpecies(s);
+    if (species.histogram || species.spectra)
+      activeSpecies.push_back(species);
+    if (!lastFit.empty() && species.histogram)
+      lastFit[s].resize(histograms->numRegions());
   }
 }
 
@@ -368,7 +374,7 @@ void dataAnalysisPipelineImpl::openRecords(
  * covariance is drawn again, and the weights then restart equal.
  */
 void dataAnalysisPipelineImpl::initialComponents(
-    int species, int region, const velocityHistogram::BinGrid& bins,
+    int species, const GMMFit* last, const velocityHistogram::BinGrid& bins,
     std::mt19937& gen, GMMType* weight, GMMType* mean,
     GMMType* coVariance) const {
   const GMMType vth[kDim] = {(GMMType)solver.col->getUth(species),
@@ -391,8 +397,6 @@ void dataAnalysisPipelineImpl::initialComponents(
       m[d] = center[d] + r * n[d];
   };
 
-  const GMMFit* last =
-      input.gmmWarmStart ? lastFit[species][region].get() : nullptr;
   const int components = input.gmmComponents;
   const double keepWeight =
       std::max(input.gmmPruneThreshold,
@@ -441,36 +445,22 @@ void dataAnalysisPipelineImpl::initialComponents(
 void dataAnalysisPipelineImpl::fitGMM(int cycle, int species) {
   // the points are the centres of the non-empty bins, weighted by their
   // content, region after region
+  fitted.clear();
   const int numPoints = histograms->compactNonEmpty(stream.get());
   if (numPoints == 0) // no particle in the range: nothing to fit
     return;
-  GMMType* const* allCenters = histograms->getNonEmptyCenters(stream.get());
-  const std::vector<int>& offset = histograms->getRegionOffsets();
+  const auto allCenters = histograms->getNonEmptyCenters(stream.get());
+  const auto& offset = histograms->getRegionOffsets();
   auto pointsOf = [&](int r) { return offset[r + 1] - offset[r]; };
 
-  // the fits, of the regions with points: their initial components and the
-  // largest velocity of their bins (the scale of the fit)
-  std::vector<int> fitted;
   for (int r = 0; r < histograms->numRegions(); r++)
     if (pointsOf(r) > 0)
       fitted.push_back(r);
   const int fits = (int)fitted.size(), components = input.gmmComponents;
+  auto* history = lastFit.empty() ? nullptr : lastFit[species].data();
   std::seed_seq seed{cycle, species, solver.myrank};
   std::mt19937 gen(seed);
-  std::vector<GMMType> weight(fits * components),
-      mean(fits * components * kDim),
-      coVariance(fits * components * kDim * kDim), scale(fits, 0);
-  for (int f = 0; f < fits; f++) {
-    const velocityHistogram::BinGrid& bins = histograms->getGrid(fitted[f]);
-    for (int d = 0; d < kDim; d++)
-      scale[f] = std::max({scale[f], (GMMType)std::fabs(bins.min[d]),
-                           (GMMType)std::fabs(bins.max[d])});
-    initialComponents(species, fitted[f], bins, gen, &weight[f * components],
-                      &mean[f * components * kDim],
-                      &coVariance[f * components * kDim * kDim]);
-  }
-
-  cudaGMMWeight::GMMParam_t<GMMType> param = {
+  const cudaGMMWeight::GMMParam_t<GMMType> param = {
       .numComponents = components,
       .maxIteration = input.gmmMaxIterations,
       .threshold = (GMMType)input.gmmConvergenceThreshold,
@@ -491,47 +481,42 @@ void dataAnalysisPipelineImpl::fitGMM(int cycle, int species) {
            cost + pointsOf(fitted[last]) + kGMMFitPoints <= batchPoints);
     // the points of the batch are those of its fits, consecutive
     const int base = offset[fitted[first]];
-    std::vector<int> fitOffset;
-    for (int f = first; f < last; f++)
-      fitOffset.push_back(offset[fitted[f]] - base);
-    fitOffset.push_back(offset[fitted[last - 1] + 1] - base);
-    param.weightInit = &weight[first * components];
-    param.meanInit = &mean[first * components * kDim];
-    param.coVarianceInit = &coVariance[first * components * kDim * kDim];
-    param.scale = &scale[first];
+    const int count = offset[fitted[last - 1] + 1] - base;
     GMMType* centers[kDim];
     for (int d = 0; d < kDim; d++)
       centers[d] = allCenters[d] + base;
-    // the description of the points, page-locked: config copies it to the
-    // device
-    using Points = cudaGMMWeight::GMMDataMultiDim<GMMType, kDim, weightType>;
-    const PinnedVector<Points> data(
-        1, Points(fitOffset.back(), centers,
-                  histograms->getNonEmptyWeights() + base));
-
-    gmm->config(&param, data.data(), last - first, fitOffset.data());
+    const auto batch = gmm->prepareBatch(
+        param, {count, centers, histograms->getNonEmptyWeights() + base},
+        last - first);
+    for (int f = first; f < last; ++f) {
+      const int region = fitted[f], local = f - first;
+      batch.offsets[local] = offset[region] - base;
+      const auto& bins = histograms->getGrid(region);
+      GMMType scale = 0;
+      for (int d = 0; d < kDim; d++)
+        scale = std::max({scale, (GMMType)std::fabs(bins.min[d]),
+                          (GMMType)std::fabs(bins.max[d])});
+      batch.scale[local] = scale;
+      const int slot = local * components;
+      initialComponents(species, history ? history[region].get() : nullptr,
+                        bins, gen, batch.weight + slot, batch.mean + slot * kDim,
+                        batch.coVariance + slot * kDim * kDim);
+    }
     gmm->initGMM();
-    for (int f = first; f < last; f++)
-      lastFit[species][fitted[f]] =
-          std::make_unique<GMMFit>(gmm->getGMMResult(cycle, f - first));
+    for (int f = first; f < last; ++f) {
+      const int region = fitted[f];
+      auto& fit = history ? history[region] : scratchFit;
+      if (!fit)
+        fit = std::make_unique<GMMFit>(components);
+      gmm->storeResult(*fit, f - first);
+      if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT)
+        gmmWriter->append({region, fit->convergeStep, fit->logLikelihoodFinal,
+                           fit->active.get(), fit->weight.get(), fit->mean.get(),
+                           fit->coVariance.get()});
+    }
   }
-}
-
-/** Append the fits of a species at a cycle, of its fitGMM just done, to the
- *  GMM records file: a record of the regions with a fit at this cycle, none
- *  without one. */
-void dataAnalysisPipelineImpl::writeFits(int cycle, int species) {
-  std::vector<GMMFitView> fits;
-  for (int r = 0; r < histograms->numRegions(); r++) {
-    const GMMFit* fit = lastFit[species][r].get();
-    if (fit && fit->simulationStep == cycle)
-      fits.push_back({r, fit->convergeStep, fit->logLikelihoodFinal,
-                      fit->active.get(), fit->weight.get(), fit->mean.get(),
-                      fit->coVariance.get()});
-  }
-  if (!fits.empty())
-    writeGMMRecord(gmmRecords, cycle, species, histograms->numRegions(),
-                   input.gmmComponents, fits);
+  if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT)
+    gmmWriter->write(gmmRecords, cycle, species);
 }
 
 /**
@@ -540,17 +525,19 @@ void dataAnalysisPipelineImpl::writeFits(int cycle, int species) {
  * thread solves the field on the solver stream (of higher priority).
  * startAnalysis orders reads of particles and cell ranges after their last
  * sort. The main thread keeps them and the packed field unchanged until
- * waitForAnalysis() returns. Every species ends with the stream
- * drained: the next one rewrites the host buffers of the copies, and the
- * mover changes the particles after waitForAnalysis().
+ * waitForAnalysis() returns. Species reuse device storage in stream order.
+ * Record staging waits for the host copies (the count for empty records),
+ * and GMM waits for results. Without output, finish outstanding particle
+ * reads before the worker returns and the mover can start.
  * @param cycle Simulation cycle being analysed.
  */
 void dataAnalysisPipelineImpl::analysisEntry(int cycle) {
   cudaErrChk(cudaSetDevice(solver.cudaDeviceOnNode));
   profiling::Range range(profiling::Region::AnalysisRun, cycle);
 
-  for (int i = 0; i < solver.ns; i++) {
-    if (histograms && input.histogramSpecies[i]) {
+  for (const auto& species : activeSpecies) {
+    const int i = species.index;
+    if (species.histogram) {
       {
         profiling::Range histogram(profiling::Region::VelocityHistogram, i);
         const auto& particles = *solver.pclsArrayHostPtr[i];
@@ -569,12 +556,10 @@ void dataAnalysisPipelineImpl::analysisEntry(int cycle) {
       if (gmm) {
         profiling::Range fit(profiling::Region::GMMFit, i);
         fitGMM(cycle, i);
-        if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT)
-          writeFits(cycle, i);
       }
     }
 
-    if (macrocellHist && input.spectraSpecies[i]) {
+    if (species.spectra) {
       profiling::Range spectra(profiling::Region::MacrocellSpectra, i);
       const CellSorter& sorter = solver.cellSorters[i];
       macrocellHist->launch(solver.pclsArrayHostPtr[i],
@@ -584,8 +569,11 @@ void dataAnalysisPipelineImpl::analysisEntry(int cycle) {
       if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT)
         macrocellHist->writeRecord(spectraRecords, i, cycle, stream.get());
     }
-    {
-      profiling::Range sync(profiling::Region::AnalysisSync, i);
+  }
+  if constexpr (!DAConfig::DATA_ANALYSIS_OUTPUT) {
+    // A final GMM already waited, including the empty-histogram path.
+    if (!gmm || activeSpecies.back().spectra) {
+      profiling::Range sync(profiling::Region::AnalysisSync, cycle);
       cudaErrChk(cudaStreamSynchronize(stream.get()));
     }
   }
@@ -602,8 +590,9 @@ void dataAnalysisPipelineImpl::analysisEntry(int cycle) {
 void dataAnalysisPipelineImpl::prepareAnalysis(int cycle) {
   if (!input.runsAt(cycle))
     return;
-  for (int s : speciesToSort)
-    solver.ensureSpeciesSorted(s, /*forAnalysis=*/true);
+  for (const auto& species : activeSpecies)
+    if (species.requiresSort)
+      solver.ensureSpeciesSorted(species.index, /*forAnalysis=*/true);
   if (macrocellHist)
     solver.refreshFieldForPclsDeviceBuffer(true);
 }
@@ -622,8 +611,9 @@ void dataAnalysisPipelineImpl::startAnalysis(int cycle) {
            input.velocitySpectra ? "macrocellSpectra" : "");
 
   // Rank histograms also need to wait for any sort requested by output.
-  for (int i = 0; i < solver.ns; i++)
-    cudaErrChk(cudaStreamWaitEvent(stream.get(), solver.cycleEndEvent[i], 0));
+  for (const auto& species : activeSpecies)
+    cudaErrChk(cudaStreamWaitEvent(stream.get(),
+                                   solver.cycleEndEvent[species.index], 0));
   analysisCycle = cycle;
   analysisFuture = threadPool->enqueue(&dataAnalysisPipelineImpl::analysisEntry,
                                        this, cycle);

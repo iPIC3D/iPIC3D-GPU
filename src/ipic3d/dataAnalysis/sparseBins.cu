@@ -1,6 +1,5 @@
 #include "sparseBins.cuh"
 
-#include "cudaReduction.cuh"
 #include "dataAnalysisConfig.cuh"
 
 #include <algorithm>
@@ -34,26 +33,69 @@ __global__ void countNonEmptyKernel(const binType* bins, int regionBins,
     blockCount[blockIdx.x] = count;
 }
 
-/** Exclusive prefix sum of the counts of the numBlocks blocks of bins in
- *  place, and the total into blockCount[numBlocks]; one block of
- *  kScanThreads threads, each on a strip of consecutive blocks. */
-__global__ void scanBinBlocksKernel(int* blockCount, int numBlocks) {
-  __shared__ int buffer[kScanThreads];
-  const int strip = (numBlocks + blockDim.x - 1) / blockDim.x;
-  const int begin = min((int)threadIdx.x * strip, numBlocks),
-            end = min(begin + strip, numBlocks);
+/** In-place exclusive scan with the total at blockCount[numBlocks].
+ *  One block of kScanThreads. Each warp owns a consecutive strip and
+ *  reads it one coalesced row at a time, including a zero-padded tail. */
+__global__ void scanBinBlocksKernel(int* blockCount, int numBlocks,
+                                    int* packedOffsets, int regions,
+                                    int blocksPerRegion) {
+  constexpr int warps = kScanThreads / WARP_SIZE;
+  static_assert(kScanThreads % WARP_SIZE == 0 && warps <= WARP_SIZE);
+  __shared__ int warpEnd[warps];
+  const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
+  const auto inclusive = [lane](int value) {
+    for (int d = 1; d < WARP_SIZE; d *= 2) {
+      const int prev = __shfl_sync(WARP_FULL_MASK, value,
+                                   (lane - d) & (WARP_SIZE - 1));
+      if (lane >= d)
+        value += prev;
+    }
+    return value;
+  };
+
+  const int rows = getGridSize(numBlocks, kScanThreads);
+  const int begin = warp * WARP_SIZE * rows;
+  const int end = min(begin + WARP_SIZE * rows, numBlocks);
   int sum = 0;
-  for (int b = begin; b < end; b++)
+  // NVCC otherwise expands 16 loads. HIP keeps this loop compact by default.
+#ifndef HIPIFLY
+#pragma unroll 4
+#endif
+  for (int b = begin + lane; b < end; b += WARP_SIZE)
     sum += blockCount[b];
-  int total;
-  int offset = cudaReduction::blockExclusiveScan(sum, buffer, total);
-  for (int b = begin; b < end; b++) {
-    const int count = blockCount[b];
-    blockCount[b] = offset;
-    offset += count;
+  sum = warp_reduce_sum(sum);
+  if (lane == 0)
+    warpEnd[warp] = sum;
+  __syncthreads();
+
+  // The first warp scans the strip totals before any strip is overwritten.
+  if (warp == 0) {
+    const int prefix = inclusive(lane < warps ? warpEnd[lane] : 0);
+    if (lane < warps)
+      warpEnd[lane] = prefix;
+  }
+  __syncthreads();
+
+  int carry = warp == 0 ? 0 : warpEnd[warp - 1];
+#pragma unroll 1
+  for (int row = begin; row < end; row += WARP_SIZE) {
+    const int b = row + lane;
+    const int count = b < end ? blockCount[b] : 0;
+    const int prefix = inclusive(count);
+    if (b < end)
+      blockCount[b] = carry + prefix - count;
+    carry += __shfl_sync(WARP_FULL_MASK, prefix, WARP_SIZE - 1);
   }
   if (threadIdx.x == 0)
-    blockCount[numBlocks] = total;
+    blockCount[numBlocks] = warpEnd[warps - 1];
+
+  // The host needs only the region boundaries. Keep the full scan for
+  // scatter and bin centres, and gather the boundaries in this same block.
+  if (packedOffsets) {
+    __syncthreads();
+    for (int r = threadIdx.x; r <= regions; r += blockDim.x)
+      packedOffsets[r] = blockCount[r * blocksPerRegion];
+  }
 }
 
 /** The content and the index in its region of every non-empty bin of a
@@ -103,48 +145,44 @@ SparseBins::SparseBins(int regions, int regionBins)
     throw std::invalid_argument("SparseBins: " + std::to_string(regions) +
                                 " regions of " + std::to_string(regionBins) +
                                 " bins, more than INT_MAX bins");
-  const int numBlocks = regions * regionBlocks;
-  cudaErrChk(cudaMalloc(&blockOffsetCUDA, sizeof(int) * (numBlocks + 1)));
-  cudaErrChk(cudaMallocHost(&blockOffsetHost, sizeof(int) * (numBlocks + 1)));
-}
-
-SparseBins::~SparseBins() {
-  for (void* buffer :
-       {(void*)weightCUDA, (void*)indexCUDA, (void*)blockOffsetCUDA})
-    cudaErrChk(cudaFree(buffer)); // null for the unused ones
-  cudaErrChk(cudaFreeHost(blockOffsetHost));
+  blockOffsetCUDA.reserveDiscard((size_t)regions * regionBlocks + 1);
+  if (regions > 1 && regionBlocks > 1)
+    packedOffsets.reserveDiscard(regionOffsets.size());
 }
 
 int SparseBins::compact(const binType* bins, cudaStream_t stream) {
   const int numBlocks = regions * regionBlocks;
+  int* blocks = blockOffsetCUDA.devPtr();
   countNonEmptyKernel<<<numBlocks, kCompactThreads, 0, stream>>>(
-      bins, regionBins, regionBlocks, blockOffsetCUDA);
-  scanBinBlocksKernel<<<1, kScanThreads, 0, stream>>>(blockOffsetCUDA,
-                                                      numBlocks);
+      bins, regionBins, regionBlocks, blocks);
+  scanBinBlocksKernel<<<1, kScanThreads, 0, stream>>>(
+      blocks, numBlocks, packedOffsets.devPtr(), regions, regionBlocks);
   cudaErrChk(cudaGetLastError());
-  cudaErrChk(cudaMemcpyAsync(blockOffsetHost, blockOffsetCUDA,
-                             sizeof(int) * (numBlocks + 1),
-                             cudaMemcpyDeviceToHost, stream));
-  cudaErrChk(cudaStreamSynchronize(stream));
-  nonEmpty = blockOffsetHost[numBlocks];
-  for (int r = 0; r <= regions; r++)
-    regionOffsets[r] = blockOffsetHost[r * regionBlocks];
 
-  if (nonEmpty > capacity) { // grow only, with a margin
-    capacity = (int)std::min((size_t)nonEmpty + nonEmpty / 4,
-                             (size_t)regions * regionBins);
-    cudaErrChk(cudaFree(weightCUDA));
-    cudaErrChk(cudaFree(indexCUDA));
-    weightCUDA = nullptr;
-    indexCUDA = nullptr;
-    cudaErrChk(cudaMalloc(&weightCUDA, sizeof(binType) * capacity));
-    cudaErrChk(cudaMalloc(&indexCUDA, sizeof(int) * capacity));
+  // A single histogram needs only the total. For one block per region
+  // (spectra), the block offsets already are the region offsets.
+  if (regions == 1)
+    cudaErrChk(cudaMemcpyAsync(regionOffsets.data() + 1, blocks + numBlocks,
+                               sizeof(int), cudaMemcpyDeviceToHost, stream));
+  else {
+    const auto& offsets =
+        packedOffsets.size() ? packedOffsets : blockOffsetCUDA;
+    offsets.copyToHostAsync(regionOffsets.data(), stream);
+  }
+  cudaErrChk(cudaStreamSynchronize(stream));
+  const int nonEmpty = count();
+
+  if ((size_t)nonEmpty > weightCUDA.size()) {
+    const size_t capacity =
+        DAConfig::grownCapacity(nonEmpty, (size_t)regions * regionBins);
+    indexCUDA.reserveDiscard(capacity);
+    weightCUDA.reserveDiscard(capacity);
   }
   if (nonEmpty > 0) {
     scatterNonEmptyKernel<<<numBlocks, kCompactThreads, 0, stream>>>(
-        bins, regionBins, regionBlocks, blockOffsetCUDA, weightCUDA, indexCUDA);
+        bins, regionBins, regionBlocks, blocks, weightCUDA.devPtr(),
+        indexCUDA.devPtr());
     cudaErrChk(cudaGetLastError());
-    cudaErrChk(cudaStreamSynchronize(stream));
   }
   return nonEmpty;
 }
@@ -185,34 +223,35 @@ SparseBins::describe(const std::string& rank, const std::string& regionsText,
 }
 
 void SparseBins::writeRecord(RecordFile& file, int species, int cycle,
-                             const double* range, std::size_t count,
+                             const double* range, std::size_t rangeSize,
                              cudaStream_t stream) {
+  const int nonEmpty = count();
   if (nonEmpty == 0) // a record says something only with bins
     return;
   // the staging as large as the device arrays, which grow with a margin
-  if (weightHost.size() < (std::size_t)capacity) {
+  const size_t capacity = weightCUDA.size();
+  if (weightHost.size() < capacity) {
     weightHost.resize(capacity);
     indexHost.resize(capacity);
   }
-  cudaErrChk(cudaMemcpyAsync(weightHost.data(), weightCUDA,
+  cudaErrChk(cudaMemcpyAsync(weightHost.data(), weightCUDA.devPtr(),
                              sizeof(binType) * nonEmpty, cudaMemcpyDeviceToHost,
                              stream));
-  cudaErrChk(cudaMemcpyAsync(indexHost.data(), indexCUDA,
+  cudaErrChk(cudaMemcpyAsync(indexHost.data(), indexCUDA.devPtr(),
                              sizeof(int) * nonEmpty, cudaMemcpyDeviceToHost,
                              stream));
-  cudaErrChk(cudaStreamSynchronize(stream));
-  const std::vector<std::uint8_t> index =
-      encodeBinIndex(regionOffsets, indexHost.data(), regionBins);
-  file.begin(SparseRecordHeader{0, cycle, species, (std::uint32_t)regions,
-                                (std::uint32_t)nonEmpty,
-                                (std::uint32_t)index.size(), 0});
-  file.put(range, count);
-  std::vector<std::uint32_t> counts(regions);
+  counts.resize(regions);
   for (int r = 0; r < regions; r++)
     counts[r] = regionOffsets[r + 1] - regionOffsets[r];
+  cudaErrChk(cudaStreamSynchronize(stream));
+  encodeBinIndex(counts, indexHost.data(), regionBins, encodedIndex);
+  file.begin(SparseRecordHeader{0, cycle, species, (std::uint32_t)regions,
+                                (std::uint32_t)nonEmpty,
+                                (std::uint32_t)encodedIndex.size(), 0});
+  file.put(range, rangeSize);
   file.put(counts.data(), counts.size());
   file.put(weightHost.data(), nonEmpty);
-  file.put(index.data(), index.size());
+  file.put(encodedIndex.data(), encodedIndex.size());
   file.end();
 }
 

@@ -34,18 +34,8 @@ public:
 template <typename T> struct GMMParam_t {
   int numComponents;
   int maxIteration;
-  T threshold; // the threshold for the log likelihood per unit weight
-  // the initial components of each fit, fit after fit (required):
-  // numComponents weights, numComponents * dataDim means, numComponents *
-  // dataDim^2 coVariances per fit
-  const T* weightInit;
-  const T* meanInit;
-  const T* coVarianceInit;
-  // the points of fit f lie in [-scale[f], scale[f]]; with normalize the fit
-  // runs on the points, the means and the coVariances divided by scale (its
-  // square) and gives them back in the units of the points
-  bool normalize;
-  const T* scale;
+  T threshold;           // the threshold for the log likelihood per unit weight
+  bool normalize;        // divide each fit by its velocity scale
   bool checkCovariance;  // reset non-finite elements, floor the variances
   T covarianceTolerance; // smallest pivot of the Cholesky factorisation
   // with checkCovariance, the smallest variance of each axis given the
@@ -69,7 +59,7 @@ template <typename T> struct GMMParam_t {
 template <typename T, int dataDim> class GMMResult {
 
 public:
-  int simulationStep;
+  const int numComponents;
 
   std::unique_ptr<bool[]> active; // whether each component is not pruned
   std::unique_ptr<T[]> weight;    // the weight of each component
@@ -81,8 +71,7 @@ public:
   T logLikelihoodFinal; // the final log likelihood
 
 public:
-  GMMResult(const int simuStep, const int numComponents)
-      : simulationStep(simuStep) {
+  explicit GMMResult(int numComponents) : numComponents(numComponents) {
     active = std::make_unique<bool[]>(numComponents);
     weight = std::make_unique<T[]>(numComponents);
     mean = std::make_unique<T[]>(numComponents * dataDim);

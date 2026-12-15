@@ -1436,7 +1436,7 @@ Collective::SortDemand Collective::sortDemand(int s) const {
     return SortDemand::Eager;
   const bool analysis = BenchmarkConfig::DIAGNOSTIC_CALCULATIONS_ENABLED &&
                         dueInRun(dataAnalysis_.cycle) &&
-                        dataAnalysis_.sortsSpecies(s);
+                        dataAnalysis_.forSpecies(s).requiresSort;
   const bool capped =
       BenchmarkConfig::DISK_OUTPUT_ENABLED && defaultFileBackend() &&
       Parameters::get_doWriteOutput() && dueInRun(ParticlesOutputCycle) &&

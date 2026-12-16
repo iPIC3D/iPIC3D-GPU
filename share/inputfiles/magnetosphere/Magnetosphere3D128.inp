@@ -295,21 +295,19 @@ bcPfaceZleft  = 2                       # [default: 1]
 # Open boundary corrections. Mask order is Xleft Xright Yleft Yright Zleft Zright.
 # Apply the sheath on all five inflow faces. Xright is the open outflow.
 OpenFaceSheath             = 1 0 1 1 1 1  # Sheath on open inflows (bcPface = 2) [default: 0 0 0 0 0 0]
-OpenFaceZeroCurrent        = 0 0 0 0 0 0  # Balance net current across selected open outflows (bcPface = 3) on each rank [default: 0 0 0 0 0 0]
-OpenFaceZeroCurrentCycles  = 50           # Outflow feedback relaxation time in cycles (>= 1) [default: 50]
 OpenFaceReportCycle        = 300          # Log enabled corrections every N cycles (<= 0 disables reports) [default: 300]
 
 OutflowLayerFields = solved             # Keep solved E and B on outflow layers, or use copy for fields from the interior reference plane [default: solved]
 ApplyInflowBcsEImage = 1                # Include inflow E terms [default: 1]
 planetReflectionType = 1                # 0=specular, 1=diffuse [default: 1]
-PlanetReflectMinRadius = 1.05           # A reflected particle is placed at least this many planet radii from the centre (>= 1) [default: 1.05]
+PlanetReflectMinRadius = 1.02           # A reflected particle is placed at least this many planet radii from the centre (>= 1) [default: 1.05]
 PlanetDiagnosticsCycle = 100            # Planet BC balance (data/PlanetBC.txt); <=0 disables [default: DiagnosticsOutputCycle]
 
 # %%%%%%%%%%%%%%%%%%%% NUMERICAL SOLVERS %%%%%%%%%%%%%%%%%%%%
 CGtol      = 1E-3                       # CG tolerance; current call disabled [default: 1e-3]
 GMREStol   = 1E-6                       # Maxwell GMRES/FGMRES tolerance [default: 1e-3]
 DivCleaningTol = 1E-7                   # div(E)/div(B) cleaning tolerance [default: 1e-6]
-NiterMover = 5                          # Predictor-corrector iterations [default: 3]
+NiterMover = 4                          # Predictor-corrector iterations [default: 3]
 
 # GPU Maxwell solver:
 SolverType  = GMRES                     # [default: GMRES]

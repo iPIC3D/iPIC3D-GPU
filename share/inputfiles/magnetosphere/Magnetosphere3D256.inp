@@ -23,16 +23,21 @@
 #
 # SIZE. 256 ranks, one per GPU with 64 GB: 32 LUMI-G nodes of 8 MI250X GCDs.
 #   Grid       720 x 560 x 560 = 226 M cells of 0.1 d_i: 90 x 70 x 140 per rank
-#   Particles  128 per cell and solar-wind species: 58 G, 226 M per rank at the
-#              start. The magnetosheath fills some ranks: plan for 1.5 times
-#              that on the fullest one, which sets the time of a cycle
-#   Memory     29 GB per GPU at the start, about 41 GB on the fullest rank
+#   Particles  192 per cell (4 x 6 x 8) and solar-wind species: 87 G, 339 M
+#              per rank. Splitting and merging keep them near that on every
+#              rank. The planetary ones are not controlled: 0.96 G are injected
+#              in the run, up to 127 M on a rank at the end
+#   Memory     --check estimates 36.1 GiB of device memory per rank at the
+#              start, 37.5 GiB with the CUDA context and the 1 GiB of the
+#              macrocell analysis. The fullest rank reaches about 50 GiB by the
+#              end, 52 GiB with its solar wind at the merging threshold, and
+#              59 GiB if it reached 1.25 times its start
 #   Run        12000 cycles, t = 1200: the solar wind crosses 8 planet radii
 #   Time       planned for a job of 4 hours, NOT MEASURED on this case: run
 #              some hundred cycles first, see ncycles below
-#   Disk       14 to 16 TB kept at the end: 100 to 125 GB per data analysis (6 to
-#              7.5 TB in all), two checkpoints of 3.3 TB, 6 particle outputs of
-#              100 to 131 GB and 24 field outputs of 43 GB. CHECK THE QUOTA FIRST
+#   Disk       18 to 20 TB kept at the end: 110 to 140 GB per data analysis (6.7
+#              to 8.5 TB in all), two checkpoints of 5 TB, 6 particle outputs of
+#              101 to 146 GB and 24 field outputs of 43 GB. CHECK THE QUOTA FIRST
 #
 # PLANET (R = 4 d_i), distances from its centre, in R:
 #   x: 7 to the inflow face and 11 to the outflow face; y: 7 to both faces;
@@ -68,8 +73,8 @@ dt      = 0.1                          # Time step [required]
 #   ncycles = 0.8 * (seconds of the job) / (mean seconds of cycles 100 to 299)
 #             / 1.25
 # These cycles hold one data analysis, as any 200 cycles of the run. 1.25 stands
-# for the growth of the fullest rank, averaged over the run, and 0.8 leaves a
-# fifth of the job to the start, the output and the checkpoints. In a job of
+# for the planetary particles and the merging on the fullest rank, and 0.8 leaves
+# a fifth of the job to the start, the output and the checkpoints. In a job of
 # 4 hours, 12000 cycles need a mean below 0.77 s.
 # Checkpoints let a run go on: start it again with "restart".
 ncycles = 12000                        # Cycles in this run [required]
@@ -140,7 +145,7 @@ rhoINIT   = 1.0  1.0  0.0  0.0         # Initial densities [required]
 rhoINJECT = 1.0  1.0  0.0  0.0         # Boundary injection densities [required]
 
 npcelx = 4  4  0  0                    # Particles per cell in x [required]
-npcely = 4  4  0  0                    # Particles per cell in y [required]
+npcely = 6  6  0  0                    # Particles per cell in y [required]
 npcelz = 8  8  0  0                    # Particles per cell in z [required]
 
 # qom = charge to mass ratio for different species
@@ -160,11 +165,20 @@ w0 = 0.0    0.0    0.0  0.0            # z drift speeds [required]
 TrackParticleID = 0  0  0  0           # Per-species ID mask [default: all 0]
 SortingCycle    = 1                    # GPU cell-sort interval; 0 disables [default: 0]
 
+# Splitting and merging keep the particles of each solar-wind species on a rank
+# between the two thresholds, in units of the particles loaded there outside the
+# planet. They bound the memory and the load of the ranks, not the noise. The
+# planetary species are not controlled.
+ParticleSplitting          = 1         # Split particles below the lower threshold [default: 0]
+ParticleMerging            = 1         # Merge particles above the upper threshold [default: 0]
+ParticleSplittingThreshold = 0.95      # Lower threshold [default: 0.95]
+ParticleMergingThreshold   = 1.05      # Upper threshold [default: 1.05]
+
 # %%%%%%%%%%%%%%%%%%%% DATA ANALYSIS %%%%%%%%%%%%%%%%%%%%
 # Velocity histograms, their GMM fit and the macrocell (v_par, v_perp) spectra,
 # every DataAnalysisCycle cycles. All keys: Documentation/data-analysis.md.
 # The macrocells are cubes of 0.5 d_i (R / 8): 7056 per rank, 1.8 M in all, with
-# 16000 particles of each solar-wind species upstream. They divide the 90 x 70 x
+# 24000 particles of each solar-wind species upstream. They divide the 90 x 70 x
 # 140 cells of a rank, and so do 10 x 10 x 10 and 6 x 7 x 7, which write about a
 # fifth and a half as much. The cycle waits for an analysis and for its records
 # to be written.
@@ -241,8 +255,8 @@ MovingProbeOrbitSpeedup           = 150.0                # How many times faster
 
 # %%%%%%%%%%%%%%%%%%%% EXOSPHERE IONIZATION %%%%%%%%%%%%%%%%%%%%
 # The scale height is R / 2. The weight ratio sets the number of planetary
-# particles: 25 injects about 0.6 G in the run, 1.1 % of the solar wind, around
-# the planet; 400 would inject 10 G there.
+# particles: 25 injects about 0.96 G in the run, 1.1 % of the solar wind, around
+# the planet; 400 would inject 15 G there.
 AddExosphereInjection           = 1     # 1 enables photoionization injection [default: 0]
 RmaxExosphereInjection          = 16.0  # Outer radius, 4 R; must exceed Planet_radius [scaled] [default: 3.0]
 MaxExosphereParticlesPerSpecies = 0     # Per-rank/cycle cap; 0=no user cap [default: 0]
@@ -285,21 +299,19 @@ bcPfaceZleft  = 2                       # [default: 1]
 # Open boundary corrections. Mask order is Xleft Xright Yleft Yright Zleft Zright.
 # Apply the sheath on all five inflow faces. Xright is the open outflow.
 OpenFaceSheath             = 1 0 1 1 1 1  # Sheath on open inflows (bcPface = 2) [default: 0 0 0 0 0 0]
-OpenFaceZeroCurrent        = 0 0 0 0 0 0  # Balance net current across selected open outflows (bcPface = 3) on each rank [default: 0 0 0 0 0 0]
-OpenFaceZeroCurrentCycles  = 50           # Outflow feedback relaxation time in cycles (>= 1) [default: 50]
 OpenFaceReportCycle        = 300          # Log enabled corrections every N cycles (<= 0 disables reports) [default: 300]
 
 OutflowLayerFields = solved             # Keep solved E and B on outflow layers, or use copy for fields from the interior reference plane [default: solved]
 ApplyInflowBcsEImage = 1                # Include inflow E terms [default: 1]
 planetReflectionType = 1                # 0=specular, 1=diffuse [default: 1]
-PlanetReflectMinRadius = 1.05           # A reflected particle is placed at least this many planet radii from the centre (>= 1) [default: 1.05]
+PlanetReflectMinRadius = 1.02           # A reflected particle is placed at least this many planet radii from the centre (>= 1) [default: 1.05]
 PlanetDiagnosticsCycle = 100            # Planet BC balance (data/PlanetBC.txt); <=0 disables [default: DiagnosticsOutputCycle]
 
 # %%%%%%%%%%%%%%%%%%%% NUMERICAL SOLVERS %%%%%%%%%%%%%%%%%%%%
 CGtol      = 1E-3                       # CG tolerance; current call disabled [default: 1e-3]
 GMREStol   = 1E-6                       # Maxwell GMRES/FGMRES tolerance [default: 1e-3]
 DivCleaningTol = 1E-7                   # div(E)/div(B) cleaning tolerance [default: 1e-6]
-NiterMover = 5                          # Predictor-corrector iterations [default: 3]
+NiterMover = 4                          # Predictor-corrector iterations [default: 3]
 
 # GPU Maxwell solver:
 SolverType  = GMRES                     # [default: GMRES]
@@ -318,11 +330,11 @@ PoissonChebEigRatio      = 300          # eigMin floor eigMax/value, 0: exact bo
 # (PXX, Qxyz, ...) for all species; append a species index (rho0, J1, P2)
 # for one species or _tot (rho_tot, J_tot, P_tot, Q_tot) for the sum.
 # ParticlesOutputTag: position, velocity, q, ID; another token stops the run.
-# All the particles would take 3.2 TB per output. ParticlesOutputMaxPerCell writes
+# All the particles would take 4.9 TB per output. ParticlesOutputMaxPerCell writes
 # a random sample of each solar-wind species instead, at most 4 particles per
 # cell: up to 500 per macrocell, 101 GB per output for both. Their charges are
 # scaled to keep the charge of the cell: weight by q. Every planetary particle
-# is written, up to 30 GB per output. The outputs fall on the cycles of the
+# is written, up to 45 GB per output. The outputs fall on the cycles of the
 # field output.
 FieldOutputCycle          = 500                 # Field/moment interval; <=0 disables [default: 100]
 FieldOutputTag            = B+E+rho              # Grid fields [default: empty]

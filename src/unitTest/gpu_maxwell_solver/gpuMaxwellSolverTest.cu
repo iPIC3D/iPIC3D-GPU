@@ -84,7 +84,9 @@
  *     both y outflow faces deletes the particle and keeps its copies
  *     (launchMover); with y periodic on its one rank, the mover wraps a push
  *     across y and keeps the particle, or sends it on through its other
- *     face, and wraps an outflow copy too.
+ *     face, and wraps an outflow copy too; the neutral outflow bands drop,
+ *     keep or double the copies by the factor of their patch and take its
+ *     charge from the node densities, cell by cell (checkNeutralBand).
  *
  * image-reference and closed-box also check that the operator, boundary rows
  * included, is linear and not affine: for the full and the local image A 0 = 0
@@ -119,6 +121,7 @@
 #include "cellSortBuffers.cuh"
 #include "cudaTypeDef.cuh"
 #include "moverKernel.cuh"
+#include "neutralBand.cuh"
 #include "particleArrayCUDA.cuh"
 
 #include <algorithm>
@@ -3512,6 +3515,267 @@ int checkFreshLoad(ConfigFile config, VCtopology3D& vct, Grid3DCU& grid) {
   return bad;
 }
 
+// Neutral bands on three outflow faces that meet at corners, next to two
+// open-inflow layers and an unselected outflow, on ranks that cut the
+// patches.  One copy in every cell of the rank, and some that leave it: the
+// factor of the patch that the ownership rule, restated here cell by cell,
+// gives a cell must drop, keep or double its copy.  Random node densities
+// then give the charge of every patch, cell by cell, and the state of the
+// control.
+int checkNeutralBand(TestInput input) {
+  constexpr int width = BCparticles::kOpenFaceLayers, side = kBandPatchCells;
+  const int domain[] = {40, 47, 38};
+  input.nxc = domain[0], input.nyc = domain[1], input.nzc = domain[2];
+  input.xlen = input.ylen = input.zlen = 2;
+  ConfigFile config = input.config(TestCase::ParticleFaces);
+  for (const char* key : {"PERIODICX_P", "PERIODICY_P", "PERIODICZ_P"})
+    config.add(key, 0);
+  const int codes[kFaces] = {
+      BCparticles::OPEN_INFLOW,  BCparticles::OPEN_OUTFLOW,
+      BCparticles::OPEN_OUTFLOW, BCparticles::OPEN_INFLOW,
+      BCparticles::OPEN_OUTFLOW, BCparticles::OPEN_OUTFLOW};
+  for (int f = 0; f < kFaces; ++f)
+    config.add(std::string("bcPface") + kFaceNames[f], codes[f]);
+  config.add("OpenFaceNeutralBand", "0 1 1 0 0 1");
+  const unsigned selected = 0b100110;
+
+  Collective col(config, "neutral-band");
+  VCtopology3D vct(col);
+  vct.setup_vctopology(MPIdata::get_PicGlobalComm());
+  Grid3DCU grid(&col, &vct);
+  const grid3DCUDA mesh(&grid);
+  NeutralBand band(col, grid);
+  const int patches = band.arrays.count;
+  const int cells[] = {grid.getNXC() - 2, grid.getNYC() - 2, grid.getNZC() - 2};
+  const int offset[] = {grid.getCellOffsetX(), grid.getCellOffsetY(),
+                        grid.getCellOffsetZ()};
+
+  // The patch of a cell of the rank: face, then its two patches of the domain
+  using Patch = std::array<int, 3>;
+  const auto layer = [&](int f) {
+    return codes[f] == BCparticles::OPEN_INFLOW ? width : 0;
+  };
+  const auto patchOf = [&](const int cell[3]) {
+    int at[3];
+    for (int a = 0; a < 3; ++a) {
+      at[a] = offset[a] + cell[a];
+      if (at[a] < layer(2 * a) || at[a] >= domain[a] - layer(2 * a + 1))
+        return Patch{-1, 0, 0};
+    }
+    for (int f = 0; f < kFaces; ++f) {
+      const int a = f / 2;
+      if (!(selected >> f & 1) ||
+          (f % 2 ? at[a] < domain[a] - width : at[a] >= width))
+        continue;
+      const auto along = [&](int b) {
+        const int whole = (domain[b] - layer(2 * b) - layer(2 * b + 1)) / side;
+        return std::min((at[b] - layer(2 * b)) / side, whole - 1);
+      };
+      return Patch{f, along(a == 0 ? 1 : 0), along(a == 2 ? 1 : 2)};
+    }
+    return Patch{-1, 0, 0};
+  };
+  const auto entryOf = [&](const Patch& p) {
+    const auto& layout = band.layout;
+    const int a = faceAxis(p[0]);
+    return layout.entry(layout.first(p[0]), p[0],
+                        p[1] - layout.patchStart[slowAxis(a)],
+                        p[2] - layout.patchStart[fastAxis(a)]);
+  };
+
+  // ---- the copies: after `resident` particles that stay as they are ----
+  // Factors 0, 1 and 2 decide the fate of a copy; 0.5 and 1.5 its odds
+  constexpr std::array<double, 5> factors{0.0, 1.0, 2.0, 0.5, 1.5};
+  constexpr int resident = 7;
+  ParticleSoAHost species(0, &col, &vct, &grid);
+  std::vector<SpeciesParticle> p;
+  const double start[] = {grid.getXstart(), grid.getYstart(), grid.getZstart()};
+  const double spacing[] = {grid.getDX(), grid.getDY(), grid.getDZ()};
+  const auto place = [&](double i, double j, double k) {
+    // a velocity and a charge that tell the copies apart
+    const double tag = p.size();
+    p.emplace_back(tag, -tag, 2 * tag, -1 - tag, start[0] + i * spacing[0],
+                   start[1] + j * spacing[1], start[2] + k * spacing[2], 0);
+  };
+  for (int i = 0; i < resident; ++i)
+    place(cells[0] - 0.5, cells[1] - 0.5, cells[2] - 0.5);
+  for (int i = 0; i < cells[0]; ++i)
+    for (int j = 0; j < cells[1]; ++j)
+      for (int k = 0; k < cells[2]; ++k)
+        place(i + 0.25, j + 0.5, k + 0.75);
+  const int total = p.size(), leaving = cells[1];
+  for (int j = 0; j < leaving; ++j) // to the neighbour or out, in z
+    place(cells[0] - 0.5, j + 0.5, cells[2] + 0.5);
+  const int appended = p.size() - resident;
+  species.appendFromAoS(p.data(), p.size());
+  particleArrayCUDA particles(&species, 3);
+  particles.setNOP(resident);
+  DeviceArray<ParticleSoADevice> view(1);
+  particles.copyToDeviceAsync(view.devPtr(), 0);
+
+  PinnedVector<departureArrayElementType> departure(particles.getCapacity());
+  for (int n = 0; n < leaving; ++n)
+    departure[total + n].dest = departureArrayElementType::ZHIGH;
+  auto departures = DeviceArray<departureArrayElementType>::fromHost(departure);
+  auto sums =
+      DeviceArray<hashedSum>::zeroed(departureArrayElementType::HASHED_SUM_NUM);
+  PinnedVector<MoverCounters> count(1);
+  count[0].openBCAppendCounters.accepted = appended;
+  auto counters = DeviceArray<MoverCounters>::fromHost(count);
+  moverParameter mover(MoverBoundaries::build(col, grid), &species,
+                       view.devPtr(), sums.devPtr(), counters.devPtr());
+  mover.departureArray = departures.devPtr();
+
+  int bad = 0;
+  std::vector<double> copied(patches, 0.0);
+  if (patches) {
+    PinnedVector<double> factor(patches);
+    for (int i = 0; i < patches; ++i)
+      factor[i] = factors[i % factors.size()];
+    cudaErrChk(cudaMemcpy(band.arrays[BandField::Factor], factor.data(),
+                          patches * sizeof(double), cudaMemcpyHostToDevice));
+    // a launch far smaller than the copies: every thread takes many
+    band.controlCopies(0, mover, 1, mesh, 0);
+  }
+  counters.copyToHost(count.data());
+  const auto& flux = count[0].openBCAppendCounters;
+  bad += flux.rejected != 0;
+  const int after = resident + flux.accepted;
+  const auto x = toHost(particles.getX(), after, 0),
+             y = toHost(particles.getY(), after, 0),
+             z = toHost(particles.getZ(), after, 0),
+             u = toHost(particles.getU(), after, 0),
+             v = toHost(particles.getV(), after, 0),
+             w = toHost(particles.getW(), after, 0),
+             q = toHost(particles.getQ(), after, 0);
+  departures.copyToHost(departure.data());
+  const auto entryAt = [&](int n) {
+    const int cell[] = {int(std::floor((x[n] - start[0]) / spacing[0])),
+                        int(std::floor((y[n] - start[1]) / spacing[1])),
+                        int(std::floor((z[n] - start[2]) / spacing[2]))};
+    const Patch patch = patchOf(cell);
+    return patch[0] < 0 ? -1 : entryOf(patch);
+  };
+  // the second copies: one at most per copy, with its velocity and charge, in
+  // its patch, at its depth under the face
+  std::vector<int> second(p.size(), -1);
+  for (int n = p.size(); n < after; ++n) {
+    const int of = int(u[n]);
+    if (of < resident || of >= total || second[of] >= 0) {
+      ++bad;
+      continue;
+    }
+    second[of] = n;
+    const int entry = entryAt(n);
+    bad += v[n] != -u[n] || w[n] != 2 * u[n] || q[n] != q[of] ||
+           departure[n].dest != 0 || entry < 0 || entry != entryAt(of);
+    if (entry >= 0) {
+      int f = 0;
+      while (entry >= band.layout.first(f + 1))
+        ++f;
+      const auto& depth = f / 2 == 0 ? x : f / 2 == 1 ? y : z;
+      bad += depth[n] != depth[of];
+    }
+  }
+  double odds = 0, variance = 0; // of the copies with an uncertain fate
+  int dropped = 0;
+  for (int n = 0; n < int(p.size()); ++n) {
+    const bool deleted = departure[n].dest == departureArrayElementType::DELETE;
+    dropped += deleted;
+    bad += u[n] != n || q[n] != -1.0 - n; // nothing else changes
+    const int entry = n < resident || n >= total ? -1 : entryAt(n);
+    if (entry < 0) {
+      bad += deleted || second[n] >= 0;
+      continue;
+    }
+    copied[entry] += 1.0 + n;
+    const double g = factors[entry % factors.size()];
+    const bool doubled = second[n] >= 0;
+    if (g == int(g)) {
+      bad += deleted != (g == 0) || doubled != (g == 2);
+    } else {
+      bad += (g < 1 ? doubled : deleted);
+      odds += (g < 1 ? deleted : doubled) - 0.5;
+      variance += 0.25;
+    }
+  }
+  bad += std::abs(odds) > 5 * std::sqrt(variance);
+  PinnedVector<hashedSum> buckets(sums.size());
+  sums.copyToHost(buckets.data());
+  bad += buckets[departureArrayElementType::DELETE_HASHEDSUM_INDEX].getSum() !=
+         dropped;
+
+  // ---- the charge of the patches and the state ----
+  const int ns = 2;
+  const int nodes = mesh.nxn * mesh.nyn * mesh.nzn;
+  PinnedVector<cudaSolverType> density(ns * nodes);
+  std::mt19937 random(17 + vct.getCartesian_rank());
+  std::uniform_real_distribution<double> uniform(-1.0, 1.5);
+  for (double& value : density)
+    value = uniform(random);
+  const auto rhons = DeviceArray<cudaSolverType>::fromHost(density);
+  std::vector<double> charge(patches, 0.0);
+  for (int i = 0; i < cells[0]; ++i)
+    for (int j = 0; j < cells[1]; ++j)
+      for (int k = 0; k < cells[2]; ++k) {
+        const int cell[] = {i, j, k};
+        const Patch patch = patchOf(cell);
+        if (patch[0] < 0)
+          continue;
+        double sum = 0;
+        for (int n = 0; n < 8 * ns; ++n)
+          sum += density[n / 8 * nodes +
+                         ((i + 1 + (n >> 2 & 1)) * mesh.nyn +
+                          (j + 1 + (n >> 1 & 1))) *
+                             mesh.nzn +
+                         (k + 1 + (n & 1))];
+        charge[entryOf(patch)] +=
+            sum / 8 * spacing[0] * spacing[1] * spacing[2];
+      }
+  if (patches) {
+    const PatchFieldRange<BandField> all{BandField::Copied, BandField::Mean};
+    const double tau = 5;
+    std::vector<double> integral(patches, 0.0);
+    // two cycles, the second without copies, then an evaluation
+    for (int cycle = 0; cycle < 3; ++cycle) {
+      band.update(rhons.devPtr(), ns, mesh, tau, cycle < 2, 0);
+      const auto host = band.toHost(all, 0);
+      for (int i = 0; i < patches; ++i) {
+        const double mean = cycle == 0 ? copied[i] : copied[i] / 2;
+        const double g =
+            neutralBandFactor(charge[i], mean, tau, cycle < 2, integral[i]);
+        const auto off = [&](BandField field, double value) {
+          return !(std::abs(host[field][i] - value) <=
+                   1e-11 * std::max(1.0, std::abs(value)));
+        };
+        bad += host[BandField::Copied][i] != 0;
+        bad += off(BandField::Charge, charge[i]) ||
+               off(BandField::Mean, mean) || off(BandField::Factor, g) ||
+               off(BandField::Integral, integral[i]);
+      }
+    }
+    bad += band.cycles != 2;
+  }
+  // The law, with the integral near one end of the range: noise that takes g
+  // to both limits must not shift it, and a lasting charge takes it to the
+  // end of the range and no further.
+  double steady = -0.5, wound = 0;
+  for (int cycle = 0; cycle < 1000; ++cycle) {
+    neutralBandFactor(cycle % 2 ? 3 : -3, 1, 10, true, steady);
+    neutralBandFactor(1e3, 1, 10, true, wound);
+  }
+  bad += std::abs(steady + 0.5) > 1e-12 || wound != 10;
+  bad += neutralBandFactor(-10, 1, 10, false, wound) != 1 || wound != 10;
+  bad += neutralBandFactor(-1, 0, 10, true, wound) != 1;
+  bad += neutralBandFactor(-30, 1, 10, false, wound) != kBandMinFactor;
+  // ranks with no band, one band and corners; every band somewhere
+  int held[2] = {patches > 0, band.layout.faces}, all[2];
+  MPI_Allreduce(&held[0], &all[0], 1, MPI_INT, MPI_SUM, vct.getParticleComm());
+  MPI_Allreduce(&held[1], &all[1], 1, MPI_INT, MPI_BOR, vct.getParticleComm());
+  bad += all[0] != 7 || all[1] != int(selected);
+  return bad;
+}
+
 // A one-cell last rank cuts the X-right band across an MPI interface.
 // Both Y bands overlap. Check ownership cell by cell, including the corners.
 int checkParticleFaces(TestInput input) {
@@ -3550,6 +3814,15 @@ int checkParticleFaces(TestInput input) {
   bad += checkHotRefill();
   bad += checkRestoredIDs(vct);
   bad += checkFreshLoad(config, vct, grid);
+  bad += checkNeutralBand(input);
+  // The last X rank lies entirely inside the X-right inflow. It has no
+  // active cells to contribute to the Y-left band or its reported factors.
+  ConfigFile thin = config;
+  thin.add("bcPfaceYleft", BCparticles::OPEN_OUTFLOW);
+  thin.add("OpenFaceNeutralBand", "0 0 1 0 0 0");
+  Collective clipped(thin, "clipped-band");
+  bad += NeutralBand(clipped, grid).active() !=
+         (grid.getCellOffsetX() < input.nxc - BCparticles::kOpenFaceLayers);
   for (int f = 0; f < kFaces; ++f) {
     const auto& r = injection.faces[f];
     for (int cell = 0; cell < r.nCells; ++cell) {

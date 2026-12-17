@@ -17,7 +17,7 @@
 // Forward declarations
 class VCtopology3D;
 class Grid3DCU;
-struct SheathLayout;
+struct PatchRecordFormat;
 struct OutflowCurrent;
 struct RestartReadContext;
 typedef Grid3DCU Grid;
@@ -107,27 +107,26 @@ public:
   double readPlanetCharge(const VCtopology3D* vct);
 
   /**
-   * @brief Restore the sheath of the open-inflow faces of this rank from the
-   * sheath_layout and sheath_state of the source ranks it overlaps (this
-   * rank's own file without a remap).
+   * @brief Restore the state that a control of the open faces keeps per patch
+   * (OpenFacePatches.h: the sheath, the neutral bands) from the records of
+   * the source ranks this rank overlaps (its own file without a remap).
    *
    * The patches are those of the domain, so a patch of this rank takes from
-   * the pieces of the same patch the source ranks hold: the level
-   * weighted by the share of its face cells each piece gives it, the
-   * net charge gained and the mean charge exchanged in proportion to the
-   * share of each piece it takes.  Without a remap every patch takes its own
-   * values exactly.
+   * the pieces of the same patch the source ranks hold: a level
+   * (PatchRecordFormat::levels) weighted by the share of its face cells each
+   * piece gives it, the other values in proportion to the share of each piece
+   * it takes.  Without a remap every patch takes its own values exactly.
    *
    * @param destination The patches of this rank.
-   * @param state Out: kSheathCheckpointFields of destination.count() patches,
-   * zero on false.
-   * @param cycles Out: the cycles in the mean charge exchanged; 0 on false.
+   * @param state Out: the planes of the format for destination.count()
+   * patches, zero on false.
+   * @param cycles Out: the cycles in the running means; 0 on false.
    * @return False for incomplete patch coverage or for contributing pieces
    *         with different averaging ages while any is still settling.
    */
-  bool readOpenFaceSheath(const VCtopology3D* vct,
-                          const SheathLayout& destination,
-                          std::vector<double>& state, int& cycles);
+  template <class Layout>
+  bool readPatches(const VCtopology3D* vct, const PatchRecordFormat& format,
+                   const Layout& destination, double* state, int& cycles);
 
   /**
    * @brief Read the record of the zero-current outflow control

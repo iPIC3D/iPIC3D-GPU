@@ -351,7 +351,7 @@ void IOManager::writeTestParticles(int cycle) {
 
 void IOManager::writeRestart(int cycle, double planetCarriedCharge,
                              const RestartParticleCellMetadata& cells,
-                             SheathCheckpoint sheath,
+                             PatchRecords openFaces,
                              std::vector<double> outflowCurrent) {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
     return;
@@ -379,7 +379,7 @@ void IOManager::writeRestart(int cycle, double planetCarriedCharge,
   auto write = [this, path,
                 data = CheckpointOutput{
                     cycle, planetCarriedCharge, checkpointViews_, cells,
-                    std::move(sheath), std::move(outflowCurrent)}] {
+                    std::move(openFaces), std::move(outflowCurrent)}] {
 #ifdef USE_ADIOS2
     if (restartSlots_.backend() == FileBackend::ADIOS2) {
       adiosManager_->writeRestartOutput(path, data);

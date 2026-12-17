@@ -41,10 +41,8 @@ __device__ __forceinline__ std::uint64_t keyOf(const ParticleSelectKeys& k,
                                                std::uint32_t i) {
   if (k.id)
     return mix64(k.id[i] ^ k.salt);
-  std::uint64_t h = mix64(k.salt ^ (std::uint64_t)__double_as_longlong(k.x[i]));
-  h = mix64(h ^ (std::uint64_t)__double_as_longlong(k.y[i]));
-  h = mix64(h ^ (std::uint64_t)__double_as_longlong(k.z[i]));
-  return mix64(h ^ (std::uint64_t)__double_as_longlong(k.u[i]));
+  return mix64(iPic3D::hashPosition(k.salt, k.x[i], k.y[i], k.z[i]) ^
+               iPic3D::bitsOf(k.u[i]));
 }
 
 // ---- scans of block totals

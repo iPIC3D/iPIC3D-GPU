@@ -831,11 +831,15 @@ void Collective::ReadInput(const ConfigFile& config) try {
     }
   }
   readOpenFaceControls(config);
-  openFaceZeroCurrentCycles = config.read<double>(
+  const auto relaxationCycles = [&](const char* key, double byDefault) {
+    const double cycles = config.read<double>(key, byDefault);
+    requireInput(cycles >= 1.0, "%s must be at least 1, not %g", key, cycles);
+    return cycles;
+  };
+  openFaceZeroCurrentCycles = relaxationCycles(
       "OpenFaceZeroCurrentCycles", BoundaryDefaults::OpenFaceZeroCurrentCycles);
-  requireInput(openFaceZeroCurrentCycles >= 1.0,
-               "OpenFaceZeroCurrentCycles must be at least 1, not %g",
-               openFaceZeroCurrentCycles);
+  neutralBandCycles = relaxationCycles(
+      "OpenFaceNeutralBandCycles", BoundaryDefaults::OpenFaceNeutralBandCycles);
   openFaceReportCycle = config.read<int>("OpenFaceReportCycle",
                                          BoundaryDefaults::OpenFaceReportCycle);
 
@@ -936,12 +940,20 @@ unsigned Collective::readFaceMask(const ConfigFile& config,
 void Collective::readOpenFaceControls(const ConfigFile& config) {
   openFaceSheath = readFaceMask(config, "OpenFaceSheath");
   zeroCurrentOutflowFaces = readFaceMask(config, "OpenFaceZeroCurrent");
+  neutralBandFaces = readFaceMask(config, "OpenFaceNeutralBand");
+  requireInput(!zeroCurrentOutflowFaces || !neutralBandFaces,
+               "OpenFaceZeroCurrent and OpenFaceNeutralBand both control the "
+               "negative outflow copies: select faces with one of them");
+  const char* const outflowKey =
+      neutralBandFaces ? "OpenFaceNeutralBand" : "OpenFaceZeroCurrent";
   openFaceSheathSpecies = -1;
   const auto splits = rankSplits();
   const double length[] = {Lx, Ly, Lz};
   for (int f = 0; f < kFaces; ++f) {
     const bool sheath = getOpenFaceSheath(f);
-    const bool outflow = zeroCurrentOutflowFaces & (1u << f);
+    const bool zeroCurrent = zeroCurrentOutflowFaces & (1u << f);
+    const bool outflow =
+        (zeroCurrentOutflowFaces | neutralBandFaces) & (1u << f);
     if (!sheath && !outflow)
       continue;
     requireInput(!sheath || isOpenInflowFace(f),
@@ -949,7 +961,7 @@ void Collective::readOpenFaceControls(const ConfigFile& config) {
                  "(bcPface%s = %d, on an axis not periodic for the particles)",
                  kFaceNames[f], kFaceNames[f], BCparticles::OPEN_INFLOW);
     requireInput(!outflow || particleFaceCode(f) == BCparticles::OPEN_OUTFLOW,
-                 "OpenFaceZeroCurrent: %s must be an open particle outflow",
+                 "%s: %s must be an open particle outflow", outflowKey,
                  kFaceNames[f]);
     const int a = faceAxis(f);
     const auto split = splits[a];
@@ -957,16 +969,17 @@ void Collective::readOpenFaceControls(const ConfigFile& config) {
       continue;
     const int own = split.cellsOf(faceHigh(f) ? split.ranks - 1 : 0);
     if (outflow)
-      requireInput(
-          own > BCparticles::kOpenFaceLayers,
-          "OpenFaceZeroCurrent: the ranks on the %s face have %d cells "
-          "along %c; they need more than the %d cells of its band",
-          kFaceNames[f], own, "xyz"[a], BCparticles::kOpenFaceLayers);
-    // A transverse sheath must see the selected band at its hit point.
+      requireInput(own > BCparticles::kOpenFaceLayers,
+                   "%s: the ranks on the %s face have %d cells "
+                   "along %c; they need more than the %d cells of its band",
+                   outflowKey, kFaceNames[f], own, "xyz"[a],
+                   BCparticles::kOpenFaceLayers);
+    // The zero-current control counts the losses. A transverse sheath must
+    // see the selected band at its hit point.
     // An ordinary transverse inflow can delete a particle before MPI sees
     // it, so it only needs the physical outflow plane on its owning rank.
     int ownerLayers = sheath ? openInflowLayerCells(f) : -1;
-    if (outflow)
+    if (zeroCurrent)
       for (int other = 0; other < kFaces; ++other) {
         if (faceAxis(other) == a || !isOpenInflowFace(other))
           continue;
@@ -989,20 +1002,24 @@ void Collective::readOpenFaceControls(const ConfigFile& config) {
                    "xyz"[a]);
     }
   }
-  if (!openFaceSheath)
+  if (!openFaceSheath && !neutralBandFaces)
     return;
 
-  // The patches cover the cells of the box between the layers of the
-  // open-inflow faces, along every axis
+  // The patches of both controls cover the cells of the box between the
+  // layers of the open-inflow faces, along every axis
   for (int a = 0; a < 3; ++a) {
     const int layers =
         openInflowLayerCells(2 * a) + openInflowLayerCells(2 * a + 1);
     requireInput(splits[a].cells > layers,
-                 "OpenFaceSheath needs cells between the layers of the "
+                 "%s needs cells between the layers of the "
                  "open-inflow faces along %c, which has %d cells, %d of them "
                  "in the layers",
-                 "xyz"[a], splits[a].cells, layers);
+                 openFaceSheath ? "OpenFaceSheath" : outflowKey, "xyz"[a],
+                 splits[a].cells, layers);
   }
+  if (!openFaceSheath)
+    return;
+
   // The reference species: refilled (with qom != 0 and particles per cell,
   // checked above) and with a thermal spread, q < 0 first
   for (int priority : {0, 1}) {
@@ -1758,14 +1775,20 @@ void Collective::Print() {
            << twoOpenLayers << " or fewer). Each open face uses "
            << BCparticles::kOpenFaceLayers << " cell layers." << endl;
   }
-  if (zeroCurrentOutflowFaces) {
-    cout << "Zero-current particle outflows :";
+  const auto printOutflowControl = [](const char* title, unsigned faces,
+                                      double cycles) {
+    if (!faces)
+      return;
+    cout << title;
     for (int f = 0; f < kFaces; ++f)
-      if (zeroCurrentOutflowFaces & (1u << f))
+      if (faces & (1u << f))
         cout << " " << kFaceNames[f];
-    cout << " (relaxation time " << openFaceZeroCurrentCycles << " cycles)"
-         << endl;
-  }
+    cout << " (relaxation time " << cycles << " cycles)" << endl;
+  };
+  printOutflowControl("Zero-current particle outflows :",
+                      zeroCurrentOutflowFaces, openFaceZeroCurrentCycles);
+  printOutflowControl("Neutral particle outflow bands :", neutralBandFaces,
+                      neutralBandCycles);
   if (openFaceSheathSpecies >= 0) {
     cout << "Open-inflow faces with a sheath :";
     for (int f = 0; f < kFaces; f++)
@@ -1774,7 +1797,8 @@ void Collective::Print() {
     cout << " (potential scale from species " << openFaceSheathSpecies << ")"
          << endl;
   }
-  if (zeroCurrentOutflowFaces || openFaceSheathSpecies >= 0) {
+  if (zeroCurrentOutflowFaces || neutralBandFaces ||
+      openFaceSheathSpecies >= 0) {
     cout << "Open-face report : ";
     if (openFaceReportCycle > 0)
       cout << "every " << openFaceReportCycle << " cycles" << endl;

@@ -13,6 +13,7 @@
 #include "CUDA/planetKernel.cuh" // PlanetCharge
 #include "Grid3DCU.h"
 #include "MPIdata.h"
+#include "OpenFaceNeutralBand.h"
 #include "OpenFaceSheath.h"
 #include "OutflowCurrent.h"
 #include "OutputBackend.h"
@@ -658,19 +659,24 @@ RestartReadContext& RestartReader::contextFor(const VCtopology3D* vct) {
 
 namespace {
 
-void checkFiniteSheathState(const double* state, size_t patches,
-                            const std::string& file) {
-  for (size_t i = 0; i < kSheathCheckpointFields.size(patches); ++i)
+void validatePatchState(const PatchRecordFormat& format, const double* state,
+                        size_t patches, const std::string& file) {
+  for (size_t i = 0; i < format.planes * patches; ++i)
     if (!std::isfinite(state[i]))
       eprintf("Non-finite %s in %s (controller plane %zu, patch %zu)",
-              kSheathStateName, file.c_str(), i / patches, i % patches);
+              format.stateName, file.c_str(), i / patches, i % patches);
+  const double* mean = state + format.meanPlane * patches;
+  for (size_t i = 0; i < patches; ++i)
+    if (mean[i] < 0)
+      eprintf("Negative mean charge in %s in %s (patch %zu)", format.stateName,
+              file.c_str(), i);
 }
 
 /** Call visit(f, b, c, kb, kc, entry) for every patch of the layout: its
  *  face f, the face's axes b < c, its patches kb, kc of the domain along
  *  them and its entry in the state arrays. */
-template <class Visit>
-void forEachSheathPatch(const SheathLayout& layout, Visit visit) {
+template <class Layout, class Visit>
+void forEachPatch(const Layout& layout, Visit visit) {
   for (int f = 0; f < kFaces; ++f) {
     if (layout.facePatches(f) == 0)
       continue;
@@ -692,11 +698,12 @@ struct PatchPiece {
 };
 /** The face cells the rank of `layout` holds of patch (kb, kc) along the
  *  axes b, c of a face. */
-PatchPiece patchPiece(const SheathLayout& layout, int b, int c, int kb,
+template <class Layout>
+PatchPiece patchPiece(const Layout& layout, int f, int b, int c, int kb,
                       int kc) {
   PatchPiece piece;
-  layout.patchCells(b, kb, piece.begin[0], piece.end[0]);
-  layout.patchCells(c, kc, piece.begin[1], piece.end[1]);
+  layout.patchCells(f, b, kb, piece.begin[0], piece.end[0]);
+  layout.patchCells(f, c, kc, piece.begin[1], piece.end[1]);
   return piece;
 }
 PatchPiece intersect(PatchPiece p, const PatchPiece& q) {
@@ -708,36 +715,31 @@ PatchPiece intersect(PatchPiece p, const PatchPiece& q) {
 }
 
 /** Add to `state` (of the patches of `destination`) what the source rank of
- *  `source` holds of them, by the rules of RestartReader::readOpenFaceSheath;
+ *  `source` holds of them, by the rules of RestartReader::readPatches;
  *  `covered` counts the face cells of each destination patch restored.
  *  Returns true if the source contributed any face cells. */
-bool addSheathPatches(const SheathLayout& source, const double* sourceState,
-                      const SheathLayout& destination,
-                      std::vector<double>& state,
-                      std::vector<long long>& covered) {
+template <class Layout>
+bool addPatches(const PatchRecordFormat& format, const Layout& source,
+                const double* sourceState, const Layout& destination,
+                double* state, std::vector<long long>& covered) {
   const size_t n = destination.count(), m = source.count();
   bool contributed = false;
-  forEachSheathPatch(destination, [&](int f, int b, int c, int kb, int kc,
-                                      int d) {
+  forEachPatch(destination, [&](int f, int b, int c, int kb, int kc, int d) {
     const int sb = kb - source.patchStart[b], sc = kc - source.patchStart[c];
     if (source.facePatches(f) == 0 || sb < 0 || sb >= source.patches[b] ||
         sc < 0 || sc >= source.patches[c])
       return;
-    const PatchPiece mine = patchPiece(destination, b, c, kb, kc);
-    const PatchPiece theirs = patchPiece(source, b, c, kb, kc);
+    const PatchPiece mine = patchPiece(destination, f, b, c, kb, kc);
+    const PatchPiece theirs = patchPiece(source, f, b, c, kb, kc);
     const long long overlap = intersect(mine, theirs).area();
     if (overlap == 0)
       return;
     const double ofMine = static_cast<double>(overlap) / mine.area();
     const double ofTheirs = static_cast<double>(overlap) / theirs.area();
     const size_t s = source.entry(source.first(f), f, sb, sc);
-    const auto add = [&](SheathField field, double weight) {
-      state[kSheathCheckpointFields.offset(field, n) + d] +=
-          sourceState[kSheathCheckpointFields.offset(field, m) + s] * weight;
-    };
-    add(SheathField::Ledger, ofTheirs);
-    add(SheathField::Mean, ofTheirs);
-    add(SheathField::Level, ofMine);
+    for (int plane = 0; plane < format.planes; ++plane)
+      state[plane * n + d] += sourceState[plane * m + s] *
+                              (format.levels >> plane & 1u ? ofMine : ofTheirs);
     covered[d] += overlap;
     contributed = true;
   });
@@ -905,73 +907,85 @@ double RestartReader::readPlanetCharge(const VCtopology3D* vct) {
   return share.value();
 }
 
-bool RestartReader::readOpenFaceSheath(const VCtopology3D* vct,
-                                       const SheathLayout& destination,
-                                       std::vector<double>& state,
-                                       int& cycles) {
+template <class Layout>
+bool RestartReader::readPatches(const VCtopology3D* vct,
+                                const PatchRecordFormat& format,
+                                const Layout& destination, double* state,
+                                int& cycles) {
   auto& context = contextFor(vct);
-  const size_t n = destination.count();
-  state.assign(kSheathCheckpointFields.size(n), 0.0);
+  const size_t n = destination.count(), values = format.planes * n;
+  std::fill_n(state, values, 0.0);
   std::vector<long long> covered(n, 0);
   cycles = 0;
   int youngest = std::numeric_limits<int>::max();
   for (const RestartCopy& copy : context.plan.cellCopies()) {
     const std::string file = checkpoint.rankPath(copy.sourceRank);
-    SheathCheckpoint sheath;
+    PatchRecord record{&format, {}, {}};
+    RestartBox3D cells;
     bool found = false;
-    context.withSource(copy.sourceRank, [&](auto& source, const auto&) {
-      const bool layout = source.array(kSheathLayoutName, sheath.layout);
-      const bool statePresent = source.array(kSheathStateName, sheath.state);
+    context.withSource(copy.sourceRank, [&](auto& source, const auto& box) {
+      cells = box.activeCells;
+      const bool layout = source.array(format.layoutName, record.layout);
+      const bool statePresent = source.array(format.stateName, record.state);
       if (layout != statePresent)
-        eprintf("Incomplete sheath checkpoint in %s: missing %s", file.c_str(),
-                layout ? kSheathStateName : kSheathLayoutName);
+        eprintf("Incomplete record of the open faces in %s: missing %s",
+                file.c_str(), layout ? format.stateName : format.layoutName);
       found = layout;
     });
     if (!found)
       continue;
-    SheathLayout source;
-    int sourceCycles = 0;
-    SheathFieldRange sourceFields{};
-    if (!sheathLayoutFromInts(sheath.layout, source, sourceCycles,
-                              sourceFields) ||
-        sourceCycles < 0)
-      eprintf("Malformed or unsupported %s in %s", kSheathLayoutName,
+    // Keep the domain-wide band bounds when replacing the rank geometry.
+    Layout source = destination;
+    int sourceCycles = 0, skipped = 0;
+    if (!patchLayoutFromInts(format, record.layout, source, sourceCycles,
+                             skipped) ||
+        source.cellStart[0] != cells.x.begin || source.cells[0] != cells.nx() ||
+        source.cellStart[1] != cells.y.begin || source.cells[1] != cells.ny() ||
+        source.cellStart[2] != cells.z.begin || source.cells[2] != cells.nz())
+      eprintf("Malformed or unsupported %s in %s", format.layoutName,
               file.c_str());
     const size_t m = source.count();
-    if (sheath.state.size() != sourceFields.size(m))
-      eprintf("Malformed %s in %s", kSheathStateName, file.c_str());
-    if (m == 0)
-      continue;
-    const double* sourceState =
-        sheath.state.data() +
-        sourceFields.offset(kSheathCheckpointFields.first, m);
-    checkFiniteSheathState(sourceState, m, file);
-    // the same patches of the domain, or none of them is restored
-    if (!std::equal(source.boxStart, source.boxStart + 3,
+    if (record.state.size() != (skipped + format.planes) * m)
+      eprintf("Malformed %s in %s", format.stateName, file.c_str());
+    const double* sourceState = record.state.data() + skipped * m;
+    validatePatchState(format, sourceState, m, file);
+    // The same patches of the domain, with the same cells in them (the masks:
+    // a changed upper inflow can leave the number of patches as it was), or
+    // none of them is restored
+    if (!std::equal(destination.boundaryMasks.begin(),
+                    destination.boundaryMasks.end(),
+                    record.layout.begin() + kPatchLayoutInts<Layout>) ||
+        !std::equal(source.boxStart, source.boxStart + 3,
                     destination.boxStart) ||
         !std::equal(source.boxPatches, source.boxPatches + 3,
                     destination.boxPatches))
       continue;
-    if (addSheathPatches(source, sourceState, destination, state, covered)) {
+    if (addPatches(format, source, sourceState, destination, state, covered)) {
       youngest = std::min(youngest, sourceCycles);
       cycles = std::max(cycles, sourceCycles);
     }
   }
   // A rank has one averaging age. All settled ages use the same weight
   // and enable feedback. During warm-up the contributing ages must agree.
-  bool whole = youngest == cycles || youngest >= kSheathSettleCycles;
-  forEachSheathPatch(destination, [&](int, int b, int c, int kb, int kc,
-                                      int d) {
-    whole = whole && covered[d] == patchPiece(destination, b, c, kb, kc).area();
+  bool whole = youngest == cycles || youngest >= format.settleCycles;
+  forEachPatch(destination, [&](int f, int b, int c, int kb, int kc, int d) {
+    whole =
+        whole && covered[d] == patchPiece(destination, f, b, c, kb, kc).area();
   });
   if (!whole) {
-    state.assign(kSheathCheckpointFields.size(n), 0.0);
+    std::fill_n(state, values, 0.0);
     cycles = 0;
   } else {
-    checkFiniteSheathState(state.data(), n, checkpoint.dataDir);
+    validatePatchState(format, state, n, checkpoint.dataDir);
   }
   return whole;
 }
+template bool RestartReader::readPatches(const VCtopology3D*,
+                                         const PatchRecordFormat&,
+                                         const SheathLayout&, double*, int&);
+template bool RestartReader::readPatches(const VCtopology3D*,
+                                         const PatchRecordFormat&,
+                                         const BandPatches&, double*, int&);
 
 bool RestartReader::readOutflowCurrent(const VCtopology3D* vct, unsigned faces,
                                        OutflowCurrent& state) {

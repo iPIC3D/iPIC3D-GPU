@@ -75,7 +75,7 @@ struct MoverBoundaries {
 
 /** Per-cycle OpenBC append accounting shared by the mover and host pipeline. */
 struct OpenBCAppendCounters {
-  uint32_t accepted = 0; ///< Dense initialized prefix at mover completion.
+  uint32_t accepted = 0; ///< Dense initialized prefix after the mover stage.
   uint32_t rejected = 0; ///< Reservations rejected because the tail was full.
   /// Charge lost through the zero-current outflow faces (countOutflowFaces).
   double lostCharge = 0;
@@ -91,6 +91,9 @@ struct MoverCounters {
    *  the mover kernel pushed the others itself.  The host zeroes it after the
    *  wall pass. */
   uint32_t wallCount = 0;
+  /** The copies the mover appended: openBCAppendCounters.accepted before the
+   *  neutral bands append second ones. */
+  uint32_t moverCopies = 0;
   OpenBCAppendCounters openBCAppendCounters;
 };
 

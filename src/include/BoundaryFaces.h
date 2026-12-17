@@ -100,6 +100,7 @@ inline constexpr int sal_tangential_B = 1;
 inline constexpr int ApplyInflowBcsEImage = 1;
 inline constexpr int ForceWallB = 0;
 inline constexpr double OpenFaceZeroCurrentCycles = 50;
+inline constexpr double OpenFaceNeutralBandCycles = 50;
 inline constexpr int OpenFaceReportCycle = 300;
 inline constexpr const char* OutflowLayerFields[] = {"solved",
                                                      "copy"}; // default first

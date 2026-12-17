@@ -1,7 +1,7 @@
 #ifndef CHECKPOINT_OUTPUT_H
 #define CHECKPOINT_OUTPUT_H
 
-#include "OpenFaceSheath.h"
+#include "OpenFacePatches.h"
 #include "OutflowCurrent.h"
 #include "OutputBackend.h"
 #include "OutputTagConfig.h"
@@ -16,7 +16,7 @@ struct CheckpointOutput {
   double planetCharge;
   const std::vector<ParticleView>& particles;
   const RestartParticleCellMetadata& cells;
-  SheathCheckpoint sheath;
+  PatchRecords openFaces;
   std::vector<double> outflowCurrent;
 
   // Both writers consume these same arrays. Only the particle paths vary.
@@ -29,10 +29,11 @@ struct CheckpointOutput {
       write(names.path(names.offsets), layout.cellOffsets);
       write(names.path(names.counts), layout.cellCounts);
     }
-    if (!sheath.layout.empty()) {
-      write(kSheathLayoutName, sheath.layout);
-      if (!sheath.state.empty())
-        write(kSheathStateName, sheath.state);
+    for (const PatchRecord& control : openFaces) {
+      if (control.layout.empty())
+        continue;
+      write(control.format->layoutName, control.layout);
+      write(control.format->stateName, control.state);
     }
     if (!outflowCurrent.empty())
       write(kOutflowCurrentName, outflowCurrent);

@@ -32,7 +32,7 @@
  * Usage: solverRunsTest <iPIC3D> <launch.sh> <share/inputfiles> <HDF5 0|1>
  *                       <parallel HDF5 0|1> <ADIOS2 0|1> [group [--smoke]]
  * Without a group, run all checks. CTest requests a smoke test with at most
- * three MPI launches per group. Each group keeps its own logs on failure.
+ * four MPI launches per group. Each group keeps its own logs on failure.
  */
 
 #include "probeReference.h"
@@ -1296,35 +1296,70 @@ void testOpenFaceSheath(const Build& build) {
           "a warm second species sets the potential scale");
 }
 
-// A neutral cold beam crosses x+ and makes return copies at x-. Both
-// species carry a measurable current separately. Nothing crosses y+.
+#ifdef TEST_SHDF5
+/** A dataset of a rank file of a checkpoint, as doubles; empty if absent. */
+std::vector<double> checkpointValues(const fs::path& path, const char* name) {
+  std::vector<double> values;
+  const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+  int rank = 0;
+  hsize_t size = 0;
+  if (file >= 0 && H5LTfind_dataset(file, name) > 0 &&
+      H5LTget_dataset_ndims(file, name, &rank) >= 0 && rank == 1 &&
+      H5LTget_dataset_info(file, name, &size, nullptr, nullptr) >= 0) {
+    values.resize(size);
+    if (H5LTread_dataset_double(file, name, values.data()) < 0)
+      values.clear();
+  }
+  if (file >= 0)
+    H5Fclose(file);
+  return values;
+}
+#endif
+
+std::vector<std::string> checkpointBackends(const Build& build) {
+  std::vector<std::string> stores;
+  if (build.adios2)
+    stores.push_back("adios2");
+  if (build.hdf5)
+    stores.push_back("shdf5");
+  return stores;
+}
+
+/** A neutral cold beam that crosses x+ and makes return copies at x-. Both
+ *  species carry a measurable current separately. Nothing crosses y+. The
+ *  neutral bands of the deck are off. */
+Keys outflowBeam() {
+  return kQuiet + Keys{{"ncycles", "1"},
+                       {"dt", "0.2"},
+                       {"XLEN", "1"},
+                       {"YLEN", "1"},
+                       {"ZLEN", "1"},
+                       {"Lx", "1.6"},
+                       {"Ly", "1.6"},
+                       {"Lz", "1.6"},
+                       {"nxc", "16"},
+                       {"nyc", "16"},
+                       {"nzc", "16"},
+                       {"PERIODICX", "1"},
+                       {"PERIODICX_P", "0"},
+                       {"PERIODICZ", "1"},
+                       {"bcPfaceXleft", "3"},
+                       {"OpenFaceNeutralBand", "0 0 0 0 0 0"},
+                       {"B0z", "0"},
+                       {"B1z", "0"},
+                       {"x_center_planet", "-100"},
+                       {"x_center_dipole", "-100"},
+                       {"qom", "-1 1"},
+                       {"rhoINIT", "0.0001 0.0001"},
+                       {"u0", "0.6 0.6"},
+                       {"uth", "0 0"},
+                       {"vth", "0 0"},
+                       {"wth", "0 0"},
+                       {"SortingCycle", "0"}};
+}
+
 void testOutflowZeroCurrent(const Build& build) {
-  const Keys beam = kQuiet + Keys{{"ncycles", "1"},
-                                  {"dt", "0.2"},
-                                  {"XLEN", "1"},
-                                  {"YLEN", "1"},
-                                  {"ZLEN", "1"},
-                                  {"Lx", "1.6"},
-                                  {"Ly", "1.6"},
-                                  {"Lz", "1.6"},
-                                  {"nxc", "16"},
-                                  {"nyc", "16"},
-                                  {"nzc", "16"},
-                                  {"PERIODICX", "1"},
-                                  {"PERIODICX_P", "0"},
-                                  {"PERIODICZ", "1"},
-                                  {"bcPfaceXleft", "3"},
-                                  {"B0z", "0"},
-                                  {"B1z", "0"},
-                                  {"x_center_planet", "-100"},
-                                  {"x_center_dipole", "-100"},
-                                  {"qom", "-1 1"},
-                                  {"rhoINIT", "0.0001 0.0001"},
-                                  {"u0", "0.6 0.6"},
-                                  {"uth", "0 0"},
-                                  {"vth", "0 0"},
-                                  {"wth", "0 0"},
-                                  {"SortingCycle", "0"}};
+  const Keys beam = outflowBeam();
   for (bool axial : {false, true}) {
     const fs::path dir = build.work / (axial ? "control_x" : "control_y");
     const Keys flags{
@@ -1360,12 +1395,7 @@ void testOutflowZeroCurrent(const Build& build) {
   // state to B, and a zero-cycle restart from B writes it again to A.
   const std::string deck = "magnetosphere/testMagnetosphere3Dsmall.inp";
   const std::string warning = "does not hold the zero-current";
-  std::vector<std::string> stores;
-  if (build.adios2)
-    stores.push_back("adios2");
-  if (build.hdf5)
-    stores.push_back("shdf5");
-  for (const std::string& store : stores) {
+  for (const std::string& store : checkpointBackends(build)) {
     const auto dir = build.work / ("outflow_feedback_restart_" + store);
     const Keys control = beam + Keys{{"OpenFaceZeroCurrent", "1 0 0 0 0 0"},
                                      {"OpenFaceZeroCurrentCycles", "2"},
@@ -1393,24 +1423,13 @@ void testOutflowZeroCurrent(const Build& build) {
 #ifdef TEST_SHDF5
     if (store == "shdf5") {
       std::array<std::vector<double>, 2> records;
-      bool ok = true;
-      for (int slot = 0; slot < 2; ++slot) {
-        const auto path = dir / (slot ? "data/restart_A/restart0.hdf"
-                                      : "data/restart_B/restart0.hdf");
-        const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-        hsize_t size = 0;
-        ok = ok && file >= 0 &&
-             H5LTget_dataset_info(file, "outflow_current", &size, nullptr,
-                                  nullptr) >= 0;
-        records[slot].resize(size);
-        ok = ok && size == 2 + 2 * 2 &&
-             H5LTread_dataset_double(file, "outflow_current",
-                                     records[slot].data()) >= 0;
-        if (file >= 0)
-          H5Fclose(file);
-      }
-      check(ok && records[0] == records[1] && records[0][0] == 1 &&
-                records[0][3] > 0,
+      for (int slot = 0; slot < 2; ++slot)
+        records[slot] =
+            checkpointValues(dir / (slot ? "data/restart_A/restart0.hdf"
+                                         : "data/restart_B/restart0.hdf"),
+                             "outflow_current");
+      check(records[0].size() == 6 && records[0] == records[1] &&
+                records[0][0] == 1 && records[0][3] > 0,
             "a zero-cycle restart writes the same outflow_current record");
     }
 #endif
@@ -1447,6 +1466,166 @@ void testOutflowZeroCurrent(const Build& build) {
                         {"nxc", "8"},
                         {"Lx", "0.8"}},
             2, false, "cells of the layer and more than c dt");
+}
+
+/** The numbers after `marker` in the log lines that hold it, line by line. */
+std::vector<std::vector<double>> reported(const fs::path& log,
+                                          const std::string& marker) {
+  std::vector<std::vector<double>> lines;
+  std::ifstream in(log);
+  for (std::string line; std::getline(in, line);) {
+    const auto at = line.find(marker);
+    if (at == std::string::npos)
+      continue;
+    std::istringstream values(line.substr(at + marker.size()));
+    lines.emplace_back();
+    for (double v; values >> v;)
+      lines.back().push_back(v);
+  }
+  return lines;
+}
+
+// The beam enters through the band of x- with more electron than ion charge.
+// The control must empty the band of net charge by the number of the electron
+// copies alone, whatever current the beam carries.
+void testOutflowNeutralBand(const Build& build) {
+  const std::string deck = "magnetosphere/testMagnetosphere3Dsmall.inp";
+  const std::string marker = "least, largest): Xleft ";
+  const Keys beam = outflowBeam() + Keys{{"rhoINIT", "0.00013 0.0001"},
+                                         {"OpenFaceReportCycle", "1"},
+                                         {"nyc", "40"},
+                                         {"Ly", "4"},
+                                         {"ncycles", "80"}};
+  const Keys control = beam + Keys{{"OpenFaceNeutralBand", "1 0 0 0 0 0"},
+                                   {"OpenFaceNeutralBandCycles", "5"}};
+  const fs::path dir = build.work / "neutral_band";
+  if (runSolver(build, dir, deck, control, 1)) {
+    const auto lines = reported(dir / "run.log", marker);
+    bool ok = lines.size() == 80;
+    double late = 0; // the mean over the last half, below the sampling noise
+    for (size_t i = 0; i < lines.size(); ++i) {
+      ok = ok && lines[i].size() == 4 && lines[i][2] >= 0.0 &&
+           lines[i][3] <= 2.0;
+      if (ok && i >= 40)
+        late += lines[i][0] / 40;
+    }
+    check(ok && lines.front()[0] < 0 && lines[0][1] < 1 &&
+              std::abs(late) < 0.05 * std::abs(lines.front()[0]) &&
+              std::abs(lines.back()[0]) < 0.2 * std::abs(lines.front()[0]),
+          "the control empties the band of net charge within 80 cycles");
+    // After the first push, at g = 1, the copies have refilled the band: the
+    // two charge densities over its 3 x 40 x 16 cells of 0.1. The lattice of
+    // 3 particles per cell moved by 1.2 cells, so the half weight of the node
+    // at the inner edge sees 3.4 of them instead of 3: 9.4 / 9.
+    const double expected =
+        (0.0001 - 0.00013) / (4 * M_PI) * (0.3 * 4 * 1.6) * 9.4 / 9;
+    check(ok && std::abs(lines.front()[0] / expected - 1) < 1e-4,
+          "the charge of the band follows from the densities of the beam");
+    check(lineWith(dir / "run.log", "Neutral particle outflow bands : Xleft")
+                  .find("5 cycles") != std::string::npos,
+          "the startup report names the face and the relaxation time");
+  }
+  if (build.smoke)
+    return;
+
+  // Cycle zero writes slot A, Finalize the final state to B. A zero-cycle
+  // restart from B writes the same state to A; onto two ranks that cut a
+  // patch along y, the sums over the patches stay the same.
+  const std::string warning = "does not hold the neutral bands";
+  for (const std::string& store : checkpointBackends(build)) {
+    const auto saved = build.work / ("neutral_band_restart_" + store);
+    const Keys stored = control + Keys{{"ncycles", "6"},
+                                       {"bcPfaceYright", "2"},
+                                       {"rhoINJECT", "0.00013 0.0001"},
+                                       {"RestartWriteMethod", store},
+                                       {"RestartOutputCycle", "20"},
+                                       {"CallFinalize", "1"}};
+    if (!runSolver(build, saved, deck, stored, 1) ||
+        !runSolver(build, saved, deck, stored + Keys{{"ncycles", "0"}}, 1,
+                   true))
+      continue;
+    check(lineWith(saved / "restart.log", warning).empty(),
+          store + ": a restart restores the neutral bands");
+#ifdef TEST_SHDF5
+    std::array<std::vector<double>, 2> states;
+    if (store == "shdf5") {
+      for (int slot = 0; slot < 2; ++slot)
+        states[slot] =
+            checkpointValues(saved / (slot ? "data/restart_A/restart0.hdf"
+                                           : "data/restart_B/restart0.hdf"),
+                             "neutral_band_state");
+      // The three inflow cells at y+ leave 16 + 21 cells along y.
+      check(states[0].size() == 4 && states[0] == states[1] &&
+                states[0][2] > 0 && states[0][3] > states[0][2],
+            "a zero-cycle restart writes the same state of the patches");
+    }
+#endif
+    if (!runSolver(build, saved, deck,
+                   stored + Keys{{"ncycles", "0"}, {"YLEN", "2"}}, 2, true))
+      continue;
+    check(lineWith(saved / "restart.log", warning).empty(),
+          store + ": a restart onto two ranks restores the neutral bands");
+#ifdef TEST_SHDF5
+    if (store == "shdf5" && states[0].size() == 4) {
+      double sums[2] = {};
+      for (int rank = 0; rank < 2; ++rank) {
+        const auto state =
+            checkpointValues(saved / "data/restart_B" /
+                                 ("restart" + std::to_string(rank) + ".hdf"),
+                             "neutral_band_state");
+        // The cut at y = 20 splits [16, 37) into 4 and 17 cells.
+        const size_t n = rank == 0 ? 2 : 1;
+        const double share = (rank == 0 ? 4.0 : 17.0) / 21.0;
+        check(state.size() == 2 * n &&
+                  std::abs(state[n - 1] - share * states[0][1]) <=
+                      1e-12 * std::abs(states[0][1]) &&
+                  std::abs(state.back() - share * states[0][3]) <=
+                      1e-12 * states[0][3],
+              "each rank receives its share of the active band cells");
+        for (size_t i = 0; i < state.size(); ++i)
+          sums[2 * i / state.size()] += state[i];
+      }
+      const auto& one = states[0];
+      check(std::abs(sums[0] - (one[0] + one[1])) <=
+                    1e-12 * std::abs(one[0] + one[1]) &&
+                std::abs(sums[1] - (one[2] + one[3])) <=
+                    1e-12 * (one[2] + one[3]),
+            "the remap conserves the sums over the patches");
+    }
+#endif
+    // Removing the upper inflow grows the last patch from 21 to 24
+    // cells without changing the number of patches or their first cells.
+    const Keys changed =
+        stored + Keys{{"ncycles", "0"}, {"YLEN", "2"}, {"bcPfaceYright", "3"}};
+    if (runSolver(build, saved, deck, changed, 2, true))
+      check(lineWith(saved / "restart.log", warning).find("of 2 ranks") !=
+                std::string::npos,
+            store + ": changing the active band cells resets the controller");
+    if (runSolver(build, saved, deck,
+                  changed + Keys{{"OpenFaceNeutralBand", "1 1 0 0 0 0"}}, 2,
+                  true))
+      check(lineWith(saved / "restart.log", warning).find("of 2 ranks") !=
+                std::string::npos,
+            store + ": a restart with another band starts the control from 0");
+  }
+
+  const auto refused = [&](const char* name, const Keys& keys, int ranks,
+                           const char* message) {
+    runSolver(build, build.work / name, deck, beam + keys, ranks, false,
+              message);
+  };
+  refused("neutral_band_and_zero_current",
+          {{"OpenFaceNeutralBand", "1 0 0 0 0 0"},
+           {"OpenFaceZeroCurrent", "0 1 0 0 0 0"}},
+          1, "select faces with one of them");
+  refused("neutral_band_on_inflow",
+          {{"bcPfaceXleft", "2"}, {"OpenFaceNeutralBand", "1 0 0 0 0 0"}}, 1,
+          "OpenFaceNeutralBand: Xleft must be an open particle outflow");
+  refused("neutral_band_cycles", {{"OpenFaceNeutralBandCycles", "0.5"}}, 1,
+          "OpenFaceNeutralBandCycles must be at least 1");
+  refused("neutral_band_thin_rank",
+          {{"OpenFaceNeutralBand", "1 0 0 0 0 0"}, {"nxc", "6"}, {"XLEN", "2"}},
+          2, "they need more than the 3 cells of its band");
 }
 
 void testMagnetosphere(const Build& build) {
@@ -1923,7 +2102,9 @@ const struct {
      {testRestart, testAnalysisSort, testDeposit, testKrylov,
       testDecomposition}},
     {"sheath", {testOpenFaceSheath}, {}},
-    {"outflow", {testOutflowZeroCurrent, testMagnetosphere}, {}},
+    {"outflow",
+     {testOutflowZeroCurrent, testOutflowNeutralBand, testMagnetosphere},
+     {}},
     {"cases_2d", {testCases2D}, {}},
     {"output",
      {testProbes, testParallelHdf5},

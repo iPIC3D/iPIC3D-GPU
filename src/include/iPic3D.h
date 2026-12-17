@@ -50,6 +50,7 @@ using std::string;
 #include "gridCUDA.cuh"
 #include "injectionKernel.cuh"
 #include "moverSheath.cuh"
+#include "neutralBand.cuh"
 #include "particleArrayCUDA.cuh"
 #include "particleControlKernel.cuh"
 #include "particleExchange.cuh"
@@ -166,21 +167,25 @@ public:
    */
   void MomentsAwait(int cycle = -1);
 
-  // ======= Sheath of the open-inflow faces (OpenFaceSheath) =======
-  /** The patches of the faces of this rank that have a sheath, their device
-   *  arrays and the mover's view of them; on a restart the state of the
-   *  checkpoint (RestartReader::readOpenFaceSheath, with a warning when it
-   *  does not restore every patch of a rank).  Every rank calls it, after the
-   *  mover parameters exist. */
+  // ======= Controls of the open faces =======
+  // Every rank calls these, whether or not it holds a controlled face.
+  /** The sheath of the open-inflow faces (OpenFaceSheath): the patches of the
+   *  faces of this rank that have one, their device arrays and the mover's
+   *  view of them; on a restart the state of the checkpoint.  After the mover
+   *  parameters exist. */
   void initOpenFaceSheath();
+  /** The neutral bands of the open outflow faces (OpenFaceNeutralBand): the
+   *  patches of the bands of this rank and their device arrays; on a restart
+   *  the state of the checkpoint. */
+  void initNeutralBand();
 #if IPIC3D_COMPILE_DISK_OUTPUT
   /** The net charge each face gained through its sheath, and the mean,
    *  least and largest step in thermal energies, over all ranks to the log
-   *  of rank 0 (every rank calls it). */
+   *  of rank 0. */
   void reportOpenFaceSheath(int cycle);
-  /** The sheath of this rank for its checkpoint file, after the update of
-   *  the last cycle: empty without patches. */
-  SheathCheckpoint sheathCheckpoint();
+  /** The net charge in each neutral band, and the mean, least and largest
+   *  copy factor of its patches, over all ranks to the log of rank 0. */
+  void reportNeutralBand(int cycle);
 #endif
 
   // ======= Output and diagnostics =======
@@ -544,18 +549,16 @@ private:
   // One potential step per patch of the faces of this rank, on the device,
   // saved in the rank's checkpoint file
   MoverSheath sheath_;
-#if IPIC3D_COMPILE_DISK_OUTPUT
-  /** Copy the requested planes into sheathHost_ and return the number of values
-   * copied. */
-  std::size_t sheathStateD2H(SheathFieldRange fields, cudaStream_t stream);
-#endif
-  PinnedVector<double> sheathHost_;   // host copy of the state
-  int sheathCycles_ = 0;              // cycles in the mean charge exchanged
   double sheathPotentialScale_ = 0.0; // potential scale of the steps
   // thermal energy per charge of the reference species, the unit of the
   // reported steps, and the charge of one of its macro-particles
   double sheathThermalPotential_ = 0.0;
   double sheathChargeFloor_ = 0.0;
+
+  // ======= Neutral bands of the open outflow faces (OpenFaceNeutralBand) ===
+  // One copy factor per patch of the bands of this rank, on the device, its
+  // controller saved in the rank's checkpoint file
+  NeutralBand neutralBand_;
 };
 
 } // namespace iPic3D

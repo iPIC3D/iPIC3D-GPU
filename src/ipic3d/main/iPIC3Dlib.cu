@@ -88,6 +88,10 @@ constexpr double SCRATCH_GROWTH_FACTOR =
 // Shift per cycle of the parents the particle splitting takes: 2^32 over the
 // golden ratio, so that the shifts of successive cycles are far apart.
 constexpr uint32_t SPLIT_PARENT_STRIDE = 2654435761u;
+/** Why a restart does not restore the state of the patches of a rank. */
+constexpr const char* kPatchesUnrestored =
+    "incompatible patch geometry, incomplete coverage or incompatible "
+    "averaging ages";
 #if IPIC3D_COMPILE_DIAGNOSTIC_CALCULATIONS
 // smallest density of the heat flux (the bulk velocity J / rho)
 constexpr cudaMomentType HEAT_FLUX_RHO_FLOOR = 1.0e-30;
@@ -930,6 +934,7 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
   }
   initOpenFaceSheath();
   initOutflowCurrent();
+  initNeutralBand();
 
   // ======= Allocate device moment buffers =======
   momentLayout_ = {size_t(grid->sizes().nodes())};
@@ -1193,7 +1198,7 @@ int c_Solver::deInitCUDA() {
   outflowCurrent_ = {};
   moverCounters_.free();
   sheath_ = {};
-  sheathHost_ = PinnedVector<double>{};
+  neutralBand_ = {};
   departures_.clear();
   exchangeRecords_.clear();
   fillers_.clear();
@@ -1648,6 +1653,13 @@ int c_Solver::cudaLauncherAsync(const int species, const int cycle,
   launchMover(mover, fieldForPclCUDAPtr, gridCUDA, nop, col->hasPlanet(),
               streams[species]);
 
+  // The number of the copies in the neutral bands, before the extraction and
+  // the deposits read them. The last cycle's count sizes the launch.
+  if (neutralBand_.active() && nop && mover.qom < 0)
+    neutralBand_.controlCopies(species, mover,
+                               openBCCountsHost_[species].accepted, gridCUDA,
+                               streams[species]);
+
   cudaErrChk(cudaEventRecord(moverReady, streams[species]));
   // Unsorted pipeline: compute moments for stayed particles right after mover
   // (overlaps with hashedSum D2H + exitingKernel on streams[species+ns]).
@@ -2031,13 +2043,13 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
   // added their counts (awaited above).  The update precedes species 0's
   // cycleEndEvent, which MomentsAwait waits for before the next movers read
   // the steps.
-  if (sheath_.arrays.count > 0) {
+  if (sheath_.active()) {
     sheathUpdateKernel<<<getGridSize(sheath_.arrays.count, DEFAULT_BLOCK_SIZE),
                          DEFAULT_BLOCK_SIZE, 0, streams[0]>>>(
         sheath_.arrays, sheathPotentialScale_, sheathChargeFloor_,
-        sheathCycles_);
+        sheath_.cycles);
     cudaErrChk(cudaGetLastError());
-    ++sheathCycles_;
+    ++sheath_.cycles;
   }
 
   // ======= Planet processing on the dedicated planet stream =======
@@ -2311,6 +2323,19 @@ void c_Solver::MomentsAwait(int cycle) {
   if (col->getParticleMerging() && cycle >= 0)
     scheduleMerging();
 
+  // Phase 1: ghost exchange of the species in batches of kHaloMaxBatch / 10
+  // (2 halo exchanges per batch instead of 2 per species)
+  EMf->gpuCommunicateGhostP2G_AllSpecies(cycle);
+
+  // The neutral bands: the charge the particles built up, which the
+  // neutralization below hides from the solve, sets the factors of the copies
+  // of the next mover. It waits for this work through solverDoneEvent. The
+  // pre-loop call evaluates the factors of the fresh or restored state.
+  if (neutralBand_.active())
+    neutralBand_.update(EMf->gpuRhons().devPtr(), ns, gridCUDA,
+                        col->getNeutralBandCycles(), cycle >= 0,
+                        EMf->gpuSolverStream());
+
 #if IPIC3D_COMPILE_DISK_OUTPUT
   const int reportCycle = col->getOpenFaceReportCycle();
   if (cycle >= 0 && reportCycle > 0 && cycle % reportCycle == 0) {
@@ -2318,12 +2343,10 @@ void c_Solver::MomentsAwait(int cycle) {
       reportOpenFaceSheath(cycle);
     if (col->getZeroCurrentOutflowFaces())
       reportOutflowCurrent(cycle);
+    if (col->getNeutralBandFaces())
+      reportNeutralBand(cycle);
   }
 #endif
-
-  // Phase 1: ghost exchange of the species in batches of kHaloMaxBatch / 10
-  // (2 halo exchanges per batch instead of 2 per species)
-  EMf->gpuCommunicateGhostP2G_AllSpecies(cycle);
 
   // Phase 2: zero derived quantities, planet charge fix, outflow-layer
   // neutralization, sum over species, interp N→C
@@ -2356,6 +2379,21 @@ void c_Solver::MomentsAwait(int cycle) {
     cudaErrChk(cudaEventRecord(momentsPipelineDoneEvt, EMf->gpuSolverStream()));
 }
 
+// ======= Controls of the open faces =======
+
+/** Rank 0 warns of the ranks whose control a restart does not restore
+ *  (missing: 1 on them) and starts again from 0. Every rank calls it. */
+static void warnUnrestored(int missing, const char* control,
+                           const char* reasons, const char* restarted) {
+  int ranks = 0;
+  MPI_Reduce(&missing, &ranks, 1, MPI_INT, MPI_SUM, 0,
+             MPIdata::get_PicGlobalComm());
+  if (MPIdata::get_rank() == 0 && ranks > 0)
+    std::cout << "WARNING: the checkpoint does not hold the " << control
+              << " of " << ranks << " rank" << (ranks > 1 ? "s" : "") << " ("
+              << reasons << "): their " << restarted << " from 0" << std::endl;
+}
+
 // ======= Zero-current outflows (OpenFaceZeroCurrent) =======
 
 void c_Solver::initOutflowCurrent() {
@@ -2371,16 +2409,9 @@ void c_Solver::initOutflowCurrent() {
     if (!missing)
       updateOutflowCurrent(nullptr);
   }
-  int ranks = 0;
-  MPI_Reduce(&missing, &ranks, 1, MPI_INT, MPI_SUM, 0,
-             MPIdata::get_PicGlobalComm());
-  if (myrank == 0 && ranks > 0)
-    std::cout << "WARNING: the checkpoint does not hold the zero-current "
-                 "outflow control of "
-              << ranks << " rank" << (ranks > 1 ? "s" : "")
-              << " (missing record, changed box, bands or species count): "
-                 "their control starts from 0"
-              << std::endl;
+  warnUnrestored(missing, "zero-current outflow control",
+                 "missing record, changed box, bands or species count",
+                 "control starts");
 }
 
 void c_Solver::updateOutflowCurrent(const OpenBCAppendCounters* flux) {
@@ -2405,6 +2436,14 @@ void c_Solver::updateOutflowCurrent(const OpenBCAppendCounters* flux) {
 }
 
 #if IPIC3D_COMPILE_DISK_OUTPUT
+/** Reduce the values of all ranks into rank 0's. Every rank calls it. */
+static void reduceToRoot(double* values, int count, MPI_Op op) {
+  const bool root = MPIdata::get_rank() == 0;
+  if (MPIdata::get_nprocs() > 1)
+    MPI_Reduce(root ? MPI_IN_PLACE : values, root ? values : nullptr, count,
+               MPI_DOUBLE, op, 0, MPIdata::get_PicGlobalComm());
+}
+
 void c_Solver::reportOutflowCurrent(int cycle) const {
   // Per species the net charge gained, the copy factor and the mean copy
   // charge in one sum over the ranks, with the ranks that have bands; the
@@ -2419,10 +2458,7 @@ void c_Solver::reportOutflowCurrent(int cycle) const {
       sums[2 * ns + i] = s.meanCopyCharge;
     }
   }
-  if (nprocs > 1)
-    MPI_Reduce(myrank == 0 ? MPI_IN_PLACE : sums.data(),
-               myrank == 0 ? sums.data() : nullptr, sums.size(), MPI_DOUBLE,
-               MPI_SUM, 0, MPIdata::get_PicGlobalComm());
+  reduceToRoot(sums.data(), sums.size(), MPI_SUM);
   if (myrank != 0)
     return;
   cout << "Zero-current outflows at cycle " << cycle
@@ -2439,7 +2475,7 @@ void c_Solver::reportOutflowCurrent(int cycle) const {
 }
 #endif
 
-// ======= Sheath of the open-inflow faces (OpenFaceSheath) =======
+// ======= Controls with a state per patch (OpenFacePatches.h) =======
 
 void c_Solver::initOpenFaceSheath() {
   const int reference = col->getOpenFaceSheathSpecies();
@@ -2447,8 +2483,7 @@ void c_Solver::initOpenFaceSheath() {
     return;
   sheath_ = MoverSheath(*col, *grid);
   int missing = 0;
-  const int count = sheath_.arrays.count;
-  if (count > 0) {
+  if (sheath_.active()) {
     // T/e of the reference species and the magnitude of one refilled particle.
     const double u = col->getUth(reference), v = col->getVth(reference),
                  w = col->getWth(reference);
@@ -2458,19 +2493,12 @@ void c_Solver::initOpenFaceSheath() {
     sheathChargeFloor_ =
         std::fabs(injectionParams[reference].chargePerParticle);
     sheath_.bind(moverParams.data(), moverParams.size());
-    if constexpr (BenchmarkConfig::DISK_OUTPUT_ENABLED)
-      sheathHost_.resize(std::max(kSheathCheckpointFields.size(count),
-                                  kSheathReportFields.size(count)));
     if (restart_status != 0) {
-      std::vector<double> state;
-      missing = !col->restartReader()->readOpenFaceSheath(vct, sheath_.layout,
-                                                          state, sheathCycles_);
+      const auto stream = streams[0];
+      missing = !sheath_.restore(*col, *vct, stream);
       if (!missing) {
-        const auto stream = streams[0];
-        cudaErrChk(cudaMemcpyAsync(
-            sheath_.arrays[kSheathCheckpointFields.first], state.data(),
-            state.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
-        restoreSheathPotentialKernel<<<getGridSize(count, DEFAULT_BLOCK_SIZE),
+        restoreSheathPotentialKernel<<<getGridSize(sheath_.arrays.count,
+                                                   DEFAULT_BLOCK_SIZE),
                                        DEFAULT_BLOCK_SIZE, 0, stream>>>(
             sheath_.arrays, sheathPotentialScale_);
         cudaErrChk(cudaGetLastError());
@@ -2479,74 +2507,65 @@ void c_Solver::initOpenFaceSheath() {
       }
     }
   }
-  // A restart that does not restore every patch of a rank starts the steps
-  // of that rank from 0
-  if (restart_status != 0) {
-    int ranks = 0;
-    MPI_Reduce(&missing, &ranks, 1, MPI_INT, MPI_SUM, 0,
-               MPIdata::get_PicGlobalComm());
-    if (myrank == 0 && ranks > 0)
-      std::cout << "WARNING: the checkpoint does not hold the sheath of the "
-                   "open-inflow faces of "
-                << ranks << " rank" << (ranks > 1 ? "s" : "")
-                << " (incomplete patch coverage or incompatible averaging "
-                   "ages): their steps "
-                   "start from 0"
-                << std::endl;
+  if (restart_status != 0)
+    warnUnrestored(missing, "sheath of the open-inflow faces",
+                   kPatchesUnrestored, "steps start");
+}
+
+void c_Solver::initNeutralBand() {
+  if (!col->getNeutralBandFaces())
+    return;
+  neutralBand_ = NeutralBand(*col, *grid);
+  if (restart_status == 0)
+    return;
+  // The pre-loop MomentsAwait computes the factors from this state
+  int missing = 0;
+  if (neutralBand_.active()) {
+    missing = !neutralBand_.restore(*col, *vct, streams[0]);
+    if (!missing)
+      cudaErrChk(cudaStreamSynchronize(streams[0]));
   }
+  warnUnrestored(missing, "neutral bands", kPatchesUnrestored,
+                 "control starts");
 }
 
 #if IPIC3D_COMPILE_DISK_OUTPUT
-std::size_t c_Solver::sheathStateD2H(SheathFieldRange fields,
-                                     cudaStream_t stream) {
-  const auto values = fields.size(sheath_.arrays.count);
-  cudaErrChk(cudaMemcpyAsync(sheathHost_.data(), sheath_.arrays[fields.first],
-                             values * sizeof(double), cudaMemcpyDeviceToHost,
-                             stream));
-  cudaErrChk(cudaStreamSynchronize(stream));
-  return values;
-}
-
-void c_Solver::reportOpenFaceSheath(int cycle) {
-  // Per face the net charge gained, the sum of the steps and the patches,
-  // in one sum over the ranks; the extrema as maxima of -step and step
+/**
+ * @brief Log one line of a control with a state per patch. Every rank calls
+ * it.
+ *
+ * @param title, columns The text before the cycle, and the names of the
+ * values after it.
+ * @param layout The patches of the rank.
+ * @param charge, value Host planes of the patches: the first is summed over
+ * the patches of a face, of the second the mean, the least and the largest
+ * are given, in units of `unit`.
+ */
+template <class Layout>
+static void reportPatches(const char* title, int cycle, const char* columns,
+                          const Layout& layout, const double* charge,
+                          const double* value, double unit) {
+  // Per face both sums and the patches, in one sum over the ranks; the
+  // extrema as maxima of -value and value
   std::array<double, 3 * kFaces> sums{};
   std::array<double, 2 * kFaces> extrema;
   extrema.fill(std::numeric_limits<double>::lowest());
-  if (sheath_.arrays.count > 0) {
-    // after the update of this cycle (MomentsAwait waited for it)
-    sheathStateD2H(kSheathReportFields, streams[0]);
-    const double* potential = sheathHost_.data();
-    const double* ledger =
-        potential +
-        kSheathReportFields.offset(SheathField::Ledger, sheath_.arrays.count);
-    for (int f = 0; f < kFaces; ++f) {
-      const int first = sheath_.layout.first(f);
-      const int patches = sheath_.layout.facePatches(f);
-      sums[3 * f + 2] = patches;
-      for (int k = first; k < first + patches; ++k) {
-        const double step = potential[k] / sheathThermalPotential_;
-        sums[3 * f] += ledger[k];
-        sums[3 * f + 1] += step;
-        extrema[2 * f] = std::max(extrema[2 * f], -step);
-        extrema[2 * f + 1] = std::max(extrema[2 * f + 1], step);
-      }
+  for (int f = 0; f < kFaces; ++f) {
+    const int first = layout.first(f), patches = layout.facePatches(f);
+    sums[3 * f + 2] = patches;
+    for (int k = first; k < first + patches; ++k) {
+      const double v = value[k] / unit;
+      sums[3 * f] += charge[k];
+      sums[3 * f + 1] += v;
+      extrema[2 * f] = std::max(extrema[2 * f], -v);
+      extrema[2 * f + 1] = std::max(extrema[2 * f + 1], v);
     }
   }
-  if (nprocs > 1) {
-    const auto reduce = [&](double* values, int count, MPI_Op op) {
-      MPI_Reduce(myrank == 0 ? MPI_IN_PLACE : values,
-                 myrank == 0 ? values : nullptr, count, MPI_DOUBLE, op, 0,
-                 MPIdata::get_PicGlobalComm());
-    };
-    reduce(sums.data(), sums.size(), MPI_SUM);
-    reduce(extrema.data(), extrema.size(), MPI_MAX);
-  }
-  if (myrank != 0)
+  reduceToRoot(sums.data(), sums.size(), MPI_SUM);
+  reduceToRoot(extrema.data(), extrema.size(), MPI_MAX);
+  if (MPIdata::get_rank() != 0)
     return;
-  cout << "Sheath of the open-inflow faces at cycle " << cycle
-       << " (net charge gained; step mean, least, largest in thermal "
-          "energies):";
+  cout << title << " at cycle " << cycle << " (" << columns << "):";
   for (int f = 0; f < kFaces; ++f)
     if (sums[3 * f + 2] > 0)
       cout << " " << kFaceNames[f] << " " << sums[3 * f] << " "
@@ -2555,16 +2574,24 @@ void c_Solver::reportOpenFaceSheath(int cycle) {
   cout << endl;
 }
 
-SheathCheckpoint c_Solver::sheathCheckpoint() {
-  if (sheath_.arrays.count == 0)
-    return {};
-  // The update of the last cycle is complete (MomentsAwait waited for it),
-  // and the mover that may run now only adds to the counts of its cycle,
-  // which are not saved
-  const auto values = sheathStateD2H(kSheathCheckpointFields, outputStream);
-  return {
-      sheathLayoutInts(sheath_.layout, sheathCycles_),
-      std::vector<double>(sheathHost_.begin(), sheathHost_.begin() + values)};
+void c_Solver::reportOpenFaceSheath(int cycle) {
+  // after the update of this cycle (MomentsAwait waited for it)
+  const auto host = sheath_.toHost(kSheathReportFields, streams[0]);
+  reportPatches("Sheath of the open-inflow faces", cycle,
+                "net charge gained; step mean, least, largest in thermal "
+                "energies",
+                sheath_.layout, host[SheathField::Ledger],
+                host[SheathField::Potential], sheathThermalPotential_);
+}
+
+void c_Solver::reportNeutralBand(int cycle) {
+  // after the update of this cycle, on the same stream
+  const auto host =
+      neutralBand_.toHost(kBandReportFields, EMf->gpuSolverStream());
+  reportPatches("Neutral outflow bands", cycle,
+                "net charge; copy factor mean, least, largest",
+                neutralBand_.layout, host[BandField::Charge],
+                host[BandField::Factor], 1.0);
 }
 #endif
 
@@ -2776,8 +2803,13 @@ void c_Solver::submitCheckpoint(int cycle, double planetCharge) {
   for (const auto& probes : probes_)
     if (probes)
       probes->flush();
+  // The controls of the open faces after the last cycle: MomentsAwait waited
+  // for the update of the sheath, that of the neutral bands is on the solver
+  // stream. A mover that runs now only adds to counts that are not saved.
   ioManager->writeRestart(
-      cycle, planetCharge, restartParticleCellMetadata_, sheathCheckpoint(),
+      cycle, planetCharge, restartParticleCellMetadata_,
+      {sheath_.record(outputStream),
+       neutralBand_.record(EMf->gpuSolverStream())},
       outflowCurrent_.record(moverBoundaries_.countOutflowFaces));
 }
 

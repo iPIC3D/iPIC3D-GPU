@@ -12,7 +12,7 @@ ctest --output-on-failure
 
 Tests that use the GPU run one at a time, also with `ctest -j`, and need about 3 GB of GPU memory. To run a subset, use `ctest -R <regex>`.
 
-With `BENCHMARK_MODE=0`, CTest registers 24 tests, or 25 when the 27-rank halo test is enabled. To keep MPI startup costs low, the five `solver_runs_*` smoke tests launch at most three MPI jobs each. Run them with `ctest -R '^solver_runs_' --output-on-failure`. Failed runs keep their decks and logs in `src/unitTest/solver_runs/solver_runs_work/<group>/` under the build directory until that group runs again.
+With `BENCHMARK_MODE=0`, CTest registers 24 tests, or 25 when the 27-rank halo test is enabled. To keep MPI startup costs low, the five `solver_runs_*` smoke tests launch at most four MPI jobs each. Run them with `ctest -R '^solver_runs_' --output-on-failure`. Failed runs keep their decks and logs in `src/unitTest/solver_runs/solver_runs_work/<group>/` under the build directory until that group runs again.
 
 Run `ctest -R '^solver_(config|input)$' --output-on-failure` for the two host configuration tests. Build both `solverConfigTest` and `iPIC3D` first. The second test launches five separate two-rank jobs with `--check` so a failed parse can terminate every rank.
 
@@ -31,7 +31,7 @@ This target uses the same MPI launcher, Slurm settings and I/O backends as CTest
 | Input | Numeric ranges, switches, solver options, exosphere and probe settings, grid sizes and sorting limits |
 | Reconnection | Restart equivalence, macrocell sorting, deposits, Krylov solvers, particle conservation and rank-layout comparisons |
 | Sheath | Legacy checkpoint remapping, corrupt particle counts, missing sheath state and cold reference species |
-| Outflow | Feedback and planet diagnostics across restarts, invalid outflow settings and thin subdomains |
+| Outflow | Feedback, neutral bands and planet diagnostics across restarts, the bands also on more ranks, invalid outflow settings and thin subdomains |
 | 2D cases | Remaining initial conditions, including Harris sheets and ForceFree |
 | Output | 3D initial conditions, θ below one, test particles, disabled output on restart and malformed HDF5 checkpoints |
 
@@ -107,7 +107,7 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `maxwell_solver` | 8 | Reference operator, manufactured solutions, oblique wave and node B interpolation |
 | `maxwell_boundaries` | 8 | Inflow layers, conductor walls, closed-box edges and ghost fills |
 | `maxwell_conductor_modes` | 8 | Energy conservation of a vacuum standing wave between walls |
-| `particle_faces` | 8 | Cold host/device parity, thermal statistics, batched pitch samples, refill IDs on uneven ranks, inflow bands, outflow and periodic exchange |
+| `particle_faces` | 8 | Cold host/device parity, thermal statistics, batched pitch samples, refill IDs on uneven ranks, inflow bands, neutral outflow bands that ranks cut, outflow and periodic exchange |
 | `halo_distributed` | 8 | CPU and GPU halo exchange, all four host boundary functions, mixed field and particle periodicity, edges, corners and untouched species |
 | `halo_self` | 1 | Halo exchange with the same rank and preservation of periodic ghosts by the host boundary functions |
 | `halo_distributed27` | 27 | The same on 27 ranks, registered only when `MPIEXEC_MAX_NUMPROCS` is at least 27 at configure time |
@@ -119,7 +119,7 @@ Options your site needs for `srun` go in `IPIC3D_SRUN_FLAGS`, for example `expor
 | `solver_input` | 2 | Chebyshev interval, invalid particle counts, subnormal charge-to-mass ratio, paired species, legacy warnings and zero-pass smoothing (CPU only, `BENCHMARK_MODE=0`) |
 | `solver_runs_reconnection` | 4 | GEM energy, cleaning, analysis, serial HDF5 tensor totals, particle control and restart continuity |
 | `solver_runs_sheath` | 2, 4 | Open-face sheath steps and restoration on the same and a larger rank layout |
-| `solver_runs_outflow` | 1, 4 | Zero-current face selection, injection, planet charge balance and checkpoint intervals |
+| `solver_runs_outflow` | 1, 4 | Zero-current face selection, charge of a neutral outflow band, injection, planet charge balance and checkpoint intervals |
 | `solver_runs_cases_2d` | 4 | GEM host loading, Dipole2D, invalid drift and stationary, moving and orbiting probes |
 | `solver_runs_output` | 4 | Probe comparisons with smoothing off and odd passes, tensor totals in both VTK modes and parallel HDF5, uneven-grid coverage and total current without individual currents |
 

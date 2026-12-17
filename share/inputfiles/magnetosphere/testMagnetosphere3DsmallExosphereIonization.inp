@@ -191,10 +191,10 @@ bcPfaceZleft  = 2                       # [default: 1]
 
 # Open boundary corrections. Mask order is Xleft Xright Yleft Yright Zleft Zright.
 # Set a flag to 1 to select a nonperiodic particle face of the indicated type. Leave all flags at 0 to disable.
-# For example, use 1 0 0 0 0 0 for the Xleft sheath and 0 1 0 0 0 0 for the Xright outflow.
+# The neutral band is on for every nonperiodic open outflow. For the Xleft sheath, use 1 0 0 0 0 0.
 OpenFaceSheath             = 0 0 0 0 0 0  # Sheath on open inflows (bcPface = 2) [default: 0 0 0 0 0 0]
-OpenFaceZeroCurrent        = 0 0 0 0 0 0  # Balance net current across selected open outflows (bcPface = 3) on each rank [default: 0 0 0 0 0 0]
-OpenFaceZeroCurrentCycles  = 50           # Outflow feedback relaxation time in cycles (>= 1) [default: 50]
+OpenFaceNeutralBand        = 0 1 0 0 0 0  # Keep the copy band of selected open outflows (bcPface = 3) neutral, in patches of 16 cells [default: 0 0 0 0 0 0]
+OpenFaceNeutralBandCycles  = 50           # Neutral-band relaxation time in cycles (>= 1) [default: 50]
 OpenFaceReportCycle        = 300          # Log enabled corrections every N cycles (<= 0 disables reports) [default: 300]
 
 OutflowLayerFields = solved             # Keep solved E and B on outflow layers, or use copy for fields from the interior reference plane [default: solved]

@@ -297,8 +297,10 @@ bcPfaceZright = 2                       # [default: 1]
 bcPfaceZleft  = 2                       # [default: 1]
 
 # Open boundary corrections. Mask order is Xleft Xright Yleft Yright Zleft Zright.
-# Apply the sheath on all five inflow faces. Xright is the open outflow.
+# Apply the sheath on all five inflow faces and the neutral band on Xright, the open outflow.
 OpenFaceSheath             = 1 0 1 1 1 1  # Sheath on open inflows (bcPface = 2) [default: 0 0 0 0 0 0]
+OpenFaceNeutralBand        = 0 1 0 0 0 0  # Keep the copy band of selected open outflows (bcPface = 3) neutral, in patches of 16 cells [default: 0 0 0 0 0 0]
+OpenFaceNeutralBandCycles  = 50           # Neutral-band relaxation time in cycles (>= 1) [default: 50]
 OpenFaceReportCycle        = 300          # Log enabled corrections every N cycles (<= 0 disables reports) [default: 300]
 
 OutflowLayerFields = solved             # Keep solved E and B on outflow layers, or use copy for fields from the interior reference plane [default: solved]

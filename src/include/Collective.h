@@ -126,9 +126,10 @@ private:
   /** The 0/1 flags of key, one per face (Xleft Xright Yleft Yright Zleft
    *  Zright), as a mask (bit f: face f); 0 without the key. */
   unsigned readFaceMask(const ConfigFile& config, const char* key) const;
-  /** Reads and checks OpenFaceSheath and OpenFaceZeroCurrent, and chooses
-   *  the reference species of the sheath (after the species, the cells, the
-   *  lengths, XLEN, YLEN, ZLEN, c, dt and the particle boundary codes). */
+  /** Reads and checks OpenFaceSheath, OpenFaceZeroCurrent and
+   *  OpenFaceNeutralBand, and chooses the reference species of the sheath
+   *  (after the species, the cells, the lengths, XLEN, YLEN, ZLEN, c, dt and
+   *  the particle boundary codes). */
   void readOpenFaceControls(const ConfigFile& config);
   /** Reads and checks the options of the two sets of probes (after Lx, Ly,
    *  Lz, the cells and XLEN, YLEN, ZLEN; before dx, dy, dz are set). */
@@ -316,6 +317,8 @@ public:
   /** Whether open-inflow face f has a sheath at the inner edge of its layer
    *  (OpenFaceSheath). */
   bool getOpenFaceSheath(int f) const { return openFaceSheath & (1u << f); }
+  /** Those faces (bit f: face f). */
+  unsigned getOpenFaceSheathFaces() const { return openFaceSheath; }
   /** The species whose thermal energy per charge sets the potential scale of
    *  the sheath of the open-inflow faces, and one of whose macro-particles
    *  is its least charge exchanged per cycle: the first refilled species
@@ -331,8 +334,13 @@ public:
   double getOpenFaceZeroCurrentCycles() const {
     return openFaceZeroCurrentCycles;
   }
-  /** Cycles between the log reports of the sheath and of the zero-current
-   *  outflows (OpenFaceReportCycle); <= 0: none. */
+  /** The faces selected by OpenFaceNeutralBand (bit f: face f), open
+   *  particle outflows whose bands are kept neutral, and the relaxation time
+   *  of their control in cycles (OpenFaceNeutralBandCycles). */
+  unsigned getNeutralBandFaces() const { return neutralBandFaces; }
+  double getNeutralBandCycles() const { return neutralBandCycles; }
+  /** Cycles between the log reports of the controls of the open faces
+   *  (OpenFaceReportCycle); <= 0: none. */
   int getOpenFaceReportCycle() const { return openFaceReportCycle; }
   bool getApplyInflowBcsEImage() const { return applyInflowBcsEImage; }
   bool getForceWallB() const { return forceWallB; }
@@ -690,10 +698,13 @@ private:
   unsigned openFaceSheath = 0;
   int openFaceSheathSpecies = -1;
   /*! Open outflow faces with the zero-current control (OpenFaceZeroCurrent,
-   *  bit f: face f), its relaxation time in cycles, and the cycles between
-   *  the log reports of the sheath and of this control */
+   *  bit f: face f) or with neutral bands (OpenFaceNeutralBand), the
+   *  relaxation times of these controls in cycles, and the cycles between the
+   *  log reports of the controls of the open faces */
   unsigned zeroCurrentOutflowFaces = 0;
   double openFaceZeroCurrentCycles = 0.0;
+  unsigned neutralBandFaces = 0;
+  double neutralBandCycles = 0.0;
   int openFaceReportCycle = 0;
 
   /*! Inflow rows in the Maxwell image (default true), on the field inflow

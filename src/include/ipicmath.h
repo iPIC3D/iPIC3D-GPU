@@ -25,6 +25,7 @@
 #include "cudaTypeDef.cuh" // __host__, __device__
 #include "math.h"
 #include <cstdint>
+#include <string.h> // memcpy
 
 namespace iPic3D {
 inline constexpr double FourPI = 4.0 * M_PI;
@@ -44,6 +45,18 @@ __host__ __device__ inline std::uint64_t mix64(std::uint64_t z) {
   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
   z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
   return z ^ (z >> 31);
+}
+
+/** The bits of a double. */
+__host__ __device__ inline std::uint64_t bitsOf(double x) {
+  std::uint64_t bits;
+  memcpy(&bits, &x, sizeof bits);
+  return bits;
+}
+/** A hash of a position, with a seed: 64 random bits per particle. */
+__host__ __device__ inline std::uint64_t
+hashPosition(std::uint64_t seed, double x, double y, double z) {
+  return mix64(mix64(mix64(seed ^ bitsOf(x)) ^ bitsOf(y)) ^ bitsOf(z));
 }
 } // namespace iPic3D
 

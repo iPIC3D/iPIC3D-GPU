@@ -9,7 +9,7 @@
 #ifndef IO_MANAGER_H
 #define IO_MANAGER_H
 
-#include "OpenFaceSheath.h"
+#include "OpenFacePatches.h"
 #include "OutputBackend.h"
 #include "OutputTagConfig.h"
 #include "ParticleSample.h"
@@ -100,16 +100,16 @@ public:
    *              start of the cycle, stored in the rank's checkpoint file;
    *              0 without a planet.
    * @param cells Active cell offsets and counts for all species.
-   * @param sheath This rank's sheath of the open-inflow faces, stored in
-   *              the rank's checkpoint file; empty without one.
+   * @param openFaces The records of this rank's controls of the open faces
+   *              with a state per patch (the sheath, the neutral bands),
+   *              stored in the rank's checkpoint file.
    * @param outflowCurrent The record of this rank's zero-current outflow
    *              control (OutflowCurrent::record), stored in the rank's
    *              checkpoint file; empty without one.
    */
   void writeRestart(int cycle, double planetCarriedCharge,
                     const RestartParticleCellMetadata& cells,
-                    SheathCheckpoint sheath,
-                    std::vector<double> outflowCurrent);
+                    PatchRecords openFaces, std::vector<double> outflowCurrent);
 
   /**
    * @brief Wait for the deferred outputs, complete them (the last checkpoint

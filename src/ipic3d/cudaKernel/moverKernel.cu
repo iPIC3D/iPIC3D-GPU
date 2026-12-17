@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <assert.h>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <math.h>
 
@@ -13,6 +12,8 @@
 #include "cudaTypeDef.cuh"
 #include "gridCUDA.cuh"
 #include "hashedSum.cuh"
+#include "ipicmath.h"
+#include "moverDeparture.cuh"
 #include "moverKernel.cuh"
 #include "moverPush.cuh"
 #include "particleArrayCUDA.cuh"
@@ -80,9 +81,7 @@ MoverBoundaries MoverBoundaries::build(const Collective& col,
   // the open faces (the inner edge of an inflow layer or of an outflow
   // band), and those and the rank's box
   const auto highWord = [](double x) {
-    std::int64_t bits;
-    std::memcpy(&bits, &x, sizeof bits);
-    return std::int64_t(bits >> 32);
+    return std::int64_t(iPic3D::bitsOf(x)) >> 32;
   };
   // the high words strictly between those of low and high (which a range
   // without a plane on that side replaces by the least or largest word)
@@ -144,24 +143,6 @@ MoverBoundaries MoverBoundaries::build(const Collective& col,
 }
 
 // ======= Inline mover helpers =======
-
-/**
- * @brief Mark a particle for deletion and register it in the delete hashed sum.
- *
- * The particle state itself is left untouched; only the departure metadata is
- * updated so later compaction and communication stages can remove it safely.
- *
- * @param moverParam The mover parameters of the species.
- * @param pidx Particle index in the species SoA buffer.
- */
-__device__ __forceinline__ void
-markForDeletion(const moverParameter* moverParam, uint32_t pidx) {
-  moverParam->departureArray[pidx].dest = departureArrayElementType::DELETE;
-  moverParam->departureArray[pidx].hashedId =
-      moverParam
-          ->hashedSumArray[departureArrayElementType::DELETE_HASHEDSUM_INDEX]
-          .add(pidx);
-}
 
 /**
  * @brief Clamp finite superluminal velocities and delete non-finite particles.
@@ -634,10 +615,7 @@ static __device__ int sheathPatch(int face, commonType x, commonType y,
   const int axis = faceAxis(face);
   const int b = slowAxis(axis), c = fastAxis(axis);
   const auto localPatch = [&](int d) {
-    const int cell = min(max((int)floor(at[d]), 0), layout.cells[d] - 1);
-    return sheathPatchOf(layout.cellStart[d] + cell, layout.boxStart[d],
-                         layout.boxPatches[d]) -
-           layout.patchStart[d];
+    return layout.localPatch(d, layout.cellAt(d, at[d]));
   };
   return layout.entry(moverParam->sheathFirst[face], face, localPatch(b),
                       localPatch(c));
@@ -817,109 +795,6 @@ static __device__ bool inflowDeletes(commonType pos[3],
 }
 
 /**
- * @brief The exchange destination of the particle at a position: 0 inside
- * the rank's box, DELETE beyond an EXIT face, else 1 + the face it leaves
- * through.
- *
- * On an axis where the rank is its own periodic neighbour
- * (MoverBoundaries::wrapAxes), a coordinate beyond the box is first wrapped
- * by the domain length, as the host exchange would, and written to the SoA:
- * the particle stays on the GPU.
- *
- * @param at Position of the particle, which the SoA holds.
- * @param index Particle index in the species SoA buffer.
- * @param moverParam The mover parameters of the species.
- * @param grid The grid descriptor.
- */
-static __device__ __forceinline__ uint32_t
-exchangeDestination(const commonType at[3], uint32_t index,
-                    const moverParameter* moverParam, const grid3DCUDA* grid) {
-  const commonType lo[] = {grid->xStart, grid->yStart, grid->zStart};
-  const commonType hi[] = {grid->xEnd, grid->yEnd, grid->zEnd};
-  commonType pos[] = {at[0], at[1], at[2]};
-  const auto beyond = [&](int a) {
-    return BCparticles::beyond(pos[a], lo[a], hi[a]);
-  };
-  // most particles stay in the box: one test, without selecting a face
-  if (!(beyond(0) || beyond(1) || beyond(2)))
-    return 0;
-  ParticleSoADevice* const pclsArray = moverParam->pclsArray;
-#pragma unroll
-  for (int a = 0; a < 3; a++)
-    if (((moverParam->wrapAxes >> a) & 1u) && beyond(a)) {
-      auto* const coordinate = a == 0   ? pclsArray->getX()
-                               : a == 1 ? pclsArray->getY()
-                                        : pclsArray->getZ();
-      coordinate[index] = pos[a] =
-          modulo(pos[a], moverParam->wrapLength[a], moverParam->wrapInverse[a]);
-    }
-  const uint32_t dest =
-      1 + BCparticles::departureFace(pos[0], pos[1], pos[2], lo[0], hi[0],
-                                     lo[1], hi[1], lo[2], hi[2]);
-  return (moverParam->exitDestinations & (1u << dest))
-             ? departureArrayElementType::DELETE
-             : dest;
-}
-
-/**
- * @brief Append a particle that enters through the open outflow faces, and
- * classify it for the exchange.
- *
- * @param pos Position of the new particle.
- * @param vel Velocity of the new particle.
- * @param charge Charge of the new particle.
- * @param moverParam The mover parameters of the species.
- * @param grid The grid descriptor.
- * @return False when the append tail is full (the run then aborts).
- */
-static __device__ bool appendOpenBCCopy(const commonType pos[3],
-                                        const commonType vel[3],
-                                        commonType charge,
-                                        const moverParameter* moverParam,
-                                        const grid3DCUDA* grid) {
-  ParticleSoADevice* const pclsArray = moverParam->pclsArray;
-  const uint32_t appendBase = pclsArray->getNOP();
-  const uint32_t capacity = pclsArray->getCapacity();
-  const uint32_t appendCapacity =
-      appendBase < capacity ? capacity - appendBase : 0u;
-  const uint32_t appendOffset =
-      atomicAdd(&moverParam->counters->openBCAppendCounters.accepted, 1u);
-
-  if (appendOffset >= appendCapacity) {
-    // Keep the final accepted count equal to the dense initialized
-    // append prefix. The rejected ticket is necessarily outside that
-    // prefix, so rollback cannot make a valid slot available twice.
-    atomicSub(&moverParam->counters->openBCAppendCounters.accepted, 1u);
-    atomicAdd(&moverParam->counters->openBCAppendCounters.rejected, 1u);
-    return false;
-  }
-
-  const uint32_t index = appendBase + appendOffset;
-  departureArrayElementType element;
-  // Write new particle to SoA arrays
-  pclsArray->getX()[index] = pos[0];
-  pclsArray->getY()[index] = pos[1];
-  pclsArray->getZ()[index] = pos[2];
-  pclsArray->getU()[index] = vel[0];
-  pclsArray->getV()[index] = vel[1];
-  pclsArray->getW()[index] = vel[2];
-  pclsArray->getQ()[index] = charge;
-  if (pclsArray->tracksParticleID())
-    pclsArray->getID()[index] = moverParam->particleIDGenerator.generateID();
-
-  element.dest = exchangeDestination(pos, index, moverParam, grid);
-
-  if (element.dest != 0) {
-    element.hashedId = moverParam->hashedSumArray[element.dest - 1].add(index);
-  } else {
-    element.hashedId = 0;
-  }
-
-  moverParam->departureArray[index] = element;
-  return true;
-}
-
-/**
  * @brief Delete particles beyond an open outflow face, and append the
  * particles that enter through it.
  *
@@ -1080,10 +955,9 @@ prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
                       commonType xstart, commonType ystart, commonType zstart,
                       uint32_t pidx, const moverParameter* moverParam,
                       const grid3DCUDA* grid) {
-  departureArrayElementType* const departureArray = moverParam->departureArray;
-  hashedSum* const hashedSumArray = moverParam->hashedSumArray;
-
-  departureArrayElementType element;
+  auto* const departures = moverParam->departureArray;
+  auto* const sums = moverParam->hashedSumArray;
+  uint32_t dest;
 
   do {
     // Most particles stay in the interior of the rank, where no rule of its
@@ -1096,9 +970,9 @@ prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
                      moverParam->openClearSpan);
     if (startClear & inWordRanges(xpcl, ypcl, zpcl, moverParam->interiorFirst,
                                   moverParam->interiorSpan)) {
-      element.dest = moverParam->insidePlanet(xpcl, ypcl, zpcl)
-                         ? departureArrayElementType::PLANET
-                         : 0;
+      dest = moverParam->insidePlanet(xpcl, ypcl, zpcl)
+                 ? departureArrayElementType::PLANET
+                 : 0;
       break;
     }
 
@@ -1134,35 +1008,29 @@ prepareDepartureArray(commonType xpcl, commonType ypcl, commonType zpcl,
           deleted = repopulationFace(xpcl, ypcl, zpcl, moverParam) >= 0;
         }
         if (deleted) {
-          element.dest = departureArrayElementType::DELETE;
+          dest = departureArrayElementType::DELETE;
           break;
         }
       }
 
       if constexpr (kOpenFaces) {
-        element.dest = deleteAppendOpenBCOutflow(
-            xpcl, ypcl, zpcl, xstart, ystart, zstart, pidx, moverParam, grid);
-        if (element.dest != 0)
+        dest = deleteAppendOpenBCOutflow(xpcl, ypcl, zpcl, xstart, ystart,
+                                         zstart, pidx, moverParam, grid);
+        if (dest != 0)
           break;
       }
     }
 
     if (moverParam->insidePlanet(xpcl, ypcl, zpcl)) {
-      element.dest = departureArrayElementType::PLANET;
+      dest = departureArrayElementType::PLANET;
       break;
     }
 
     const commonType pos[3] = {xpcl, ypcl, zpcl};
-    element.dest = exchangeDestination(pos, pidx, moverParam, grid);
+    dest = exchangeDestination(pos, pidx, moverParam, grid);
   } while (0);
 
-  if (element.dest != 0) {
-    element.hashedId = hashedSumArray[element.dest - 1].add(pidx);
-  } else {
-    element.hashedId = 0;
-  }
-
-  departureArray[pidx] = element;
+  recordDeparture(departures, sums, pidx, dest);
 }
 
 // ======= Sheath of the open-inflow faces =======
@@ -1208,9 +1076,8 @@ __global__ void sheathUpdateKernel(const SheathArrays sheath,
   const double level =
       fmin(fmax(sheath[SheathField::Level][i] + move, -kSheathMaxLevel),
            kSheathMaxLevel);
-  // the plain mean of the first cycles, then the running mean
-  const double weight = fmax(kSheathMeanWeight, 1.0 / (cyclesCounted + 1));
-  const double mean = before + weight * (exchange - before);
+  const double mean =
+      runningMean(before, exchange, cyclesCounted, kSheathMeanWeight);
   sheath[SheathField::Ledger][i] = ledger;
   sheath[SheathField::Mean][i] = mean;
   sheath[SheathField::Level][i] = level;

@@ -46,7 +46,7 @@ The [host exchange](../src/ipic3d/communication/Com3DNonblk.cpp) completes faces
 
 With assertions enabled (`NDEBUG` unset), the host halo temporarily selects `MPI_ERRORS_RETURN` and restores the communicator’s previous handler on exit. Otherwise the communicator’s handler applies. A fatal MPI handler can end a run before the call returns an error to the solver.
 
-[Diagnostic output](../src/ipic3d/utility/errors.cpp) reads the cached rank, formats each record in a buffer on the caller’s stack and writes it in one stream operation. Pool tasks propagate exceptions to the main thread through [awaitTask](../src/include/threadPool.hpp#L86-L106). The waiting thread formats a species, cycle or output job name only if the task fails. An exception escaping a secondary thread directly invokes the emergency termination handler. Its attempt to call `MPI_Abort` from that thread exceeds the portable guarantees of `MPI_THREAD_FUNNELED`.
+[Diagnostic output](../src/ipic3d/utility/errors.cpp) reads the cached rank, formats each record in a buffer on the caller’s stack and writes it in one stream operation. [awaitTask](../src/include/threadPool.hpp) propagates compute failures directly to the main thread. A deferred writer can fail several cycles before the main thread checks its result, so the error includes the job name. An exception escaping a secondary thread directly invokes the emergency termination handler. Its attempt to call `MPI_Abort` from that thread exceeds the portable guarantees of `MPI_THREAD_FUNNELED`.
 
 ## Time loop
 
@@ -76,7 +76,7 @@ The following steps run each cycle.
 | 14 | `CollectProbes` | Sums of the probes from the other ranks: of the moving probes, and of stationary ones whose boxes lie on several ranks |
 | 15 | `outputCopyAsync` | Particle copies and particle sums for the next cycle's output |
 
-The probe steps run only on their cycles. E(n) stays in its array through steps 5 to 11, so the output of cycle n holds E, B and particles at the same time level. The equations are in [Field solver](field-solver.md).
+The probe steps run only on their cycles. E(n) stays in its array through steps 5 to 11, so the output of cycle n holds E, B and particles at the same time level. After the loop, step 15 and then the output steps (1 to 4, 6, 7, 9, 10 and 14) run once more for the last cycle, the state the loop ends with: see [When](output.md#output-keys). The equations are in [Field solver](field-solver.md).
 
 ## GPU execution
 

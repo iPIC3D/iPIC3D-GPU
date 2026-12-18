@@ -43,11 +43,8 @@ struct ProbesInput {
   std::size_t count() const {
     return moving ? trajectories.size() : positions.size();
   }
+  /** Whether the probes sample, at the cycles of Collective::probesDue. */
   bool on() const { return cycle > 0; }
-  /** Whether the probes sample at this cycle. */
-  bool runsAt(int cycleNumber) const {
-    return on() && cycleNumber % cycle == 0;
-  }
   /** Whether a probe averages over cells along some axis; otherwise it reads
    *  the 8 nodes of its own cell. */
   bool averages() const {

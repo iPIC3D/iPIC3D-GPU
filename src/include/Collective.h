@@ -118,7 +118,6 @@ private:
                              int count, const char* whose) const;
   void readExosphere(const ConfigFile& config);
   bool checkpointInRun() const;
-  bool dueInRun(int interval) const;
 
   /** Reads and checks the data-analysis options (after ns, qom, the cells
    *  and XLEN, YLEN, ZLEN). */
@@ -469,9 +468,6 @@ public:
   bool getPoissonCorrectionExcludeOpenLayers() const {
     return poissonCorrectionExcludeOpenLayers;
   }
-  int getLast_cycle() const {
-    return restart_ ? restart_->checkpoint.cycle : -1;
-  }
   double getVinj() const { return (Vinj); }
   double getCGtol() const { return (CGtol); }
   double getGMREStol() const { return solver_.maxwell.tolerance; }
@@ -494,14 +490,9 @@ public:
   bool fieldOutputRequested() const {
     return fieldBackend_ != FieldBackend::NONE;
   }
-  bool fieldOutputDue(int cycle, int firstCycle) const {
-    return fieldOutputRequested() &&
-           (cycle == firstCycle || cycle % FieldOutputCycle == 0);
-  }
   bool calculateHeatFlux() const;
   bool writeHeatFlux() const;
   int getParticlesOutputCycle() const { return (ParticlesOutputCycle); }
-  int getRestartOutputCycle() const { return (RestartOutputCycle); }
   int getDiagnosticsOutputCycle() const { return (DiagnosticsOutputCycle); }
   int getPlanetDiagnosticsCycle() const { return (PlanetDiagnosticsCycle); }
   int getSortingCycle() const { return (SortingCycle); }
@@ -513,22 +504,57 @@ public:
   double getParticleMergingThreshold() const {
     return (ParticleMergingThreshold);
   }
-  bool finalCheckpointRequested() const;
-  int firstCycle() const { return restart_ ? getLast_cycle() : 0; }
   /** Whether the particles are written: an output cycle and an array. */
   bool particle_output_requested() const {
     return ParticlesOutputCycle > 0 && ParticlesOutputArrays.any();
   }
   bool restartOutputRequested() const { return RestartOutputCycle > 0; }
-  /** Whether the conserved-quantity diagnostics run at a cycle
-   *  (DiagnosticsOutputCycle). */
-  bool diagnostics_due(int cycle) const;
   bool testParticleOutputRequested() const {
     return nstestpart > 0 && TestParticlesOutputCycle > 0;
   }
+
+  /*! The cycles of the run and of its outputs */
+  int firstCycle() const { return restart_ ? restart_->checkpoint.cycle : 0; }
+  /** The state after the loop. With zero steps this is also firstCycle(). */
+  int lastCycle() const { return firstCycle() + ncycles; }
+  /** The rule of every output of an interval: written at the multiples of
+   *  the interval and at the first and last cycles of the run; never with an
+   *  interval <= 0. A restart from the last cycle writes its outputs again. */
+  bool outputDue(int cycle, int interval) const {
+    return interval > 0 && (cycle == firstCycle() || cycle == lastCycle() ||
+                            cycle % interval == 0);
+  }
+  // Whether each output is written, or runs, at a cycle
+  bool fieldOutputDue(int cycle) const {
+    return fieldOutputRequested() && outputDue(cycle, FieldOutputCycle);
+  }
+  bool particleOutputDue(int cycle) const {
+    return particle_output_requested() &&
+           outputDue(cycle, ParticlesOutputCycle);
+  }
   bool testParticleOutputDue(int cycle) const {
     return testParticleOutputRequested() &&
-           cycle % TestParticlesOutputCycle == 0;
+           outputDue(cycle, TestParticlesOutputCycle);
+  }
+  /** The conserved-quantity diagnostics (DiagnosticsOutputCycle). */
+  bool diagnostics_due(int cycle) const {
+    return outputDue(cycle, DiagnosticsOutputCycle);
+  }
+  /** The stationary (moving false) or the moving probes. */
+  bool probesDue(bool moving, int cycle) const {
+    return outputDue(cycle, probes_[moving].cycle);
+  }
+  /** The data analyses (DataAnalysisCycle). */
+  bool analysisDue(int cycle) const {
+    return dataAnalysis_.any() && outputDue(cycle, dataAnalysis_.cycle);
+  }
+  /** A checkpoint, by a rule of its own: at the multiples of
+   *  RestartOutputCycle, and at the last cycle only as the final checkpoint
+   *  (CallFinalize). */
+  bool checkpointDue(int cycle) const {
+    return restartOutputRequested() &&
+           (cycle == lastCycle() ? CallFinalize
+                                 : cycle % RestartOutputCycle == 0);
   }
 
   string getParaviewScriptPath() const { return ParaviewScriptPath; }
@@ -794,7 +820,7 @@ private:
   int DiagnosticsOutputCycle;
   /*! planet boundary diagnostics cycle (0 disables) */
   int PlanetDiagnosticsCycle;
-  /*! Call Finalize() at end of program execution (true by default) */
+  /*! CallFinalize: a final checkpoint at the last cycle (true by default) */
   bool CallFinalize;
 };
 typedef Collective CollectiveIO;

@@ -4,15 +4,16 @@
  */
 
 #include "restartOutputFiles.h"
+#include "OutputTagConfig.h"
 
 #ifndef NO_HDF5
 
 #include "hdf5.h"
 #include "hdf5_hl.h"
-#include "outputPrepare.h" // filesByRank
 
-#include <cstdio>
+#include <algorithm>
 #include <cstring>
+#include <string_view>
 
 namespace {
 
@@ -87,9 +88,11 @@ std::optional<bool> holdsInts(const std::string& path,
   return true;
 }
 
-/** The datasets cycle_<N>, N >= first, that H5Lvisit meets, by path. */
+/** The datasets cycle_<N> that H5Lvisit meets after the last cycle a restart
+ *  from first keeps, by path (removeCyclesAfter). */
 struct CycleDatasets {
   int first;
+  const std::vector<std::string>& writtenAgain;
   std::vector<std::string> paths;
 };
 
@@ -103,21 +106,24 @@ herr_t collectCycle(hid_t, const char* path, const H5L_info_t*, void* data) {
         path[last.size()] == '/')
       return 0;
   }
-  const char* slash = std::strrchr(path, '/');
-  int cycle = 0;
-  char rest = 0; // a name with anything after the number is another one
-  if (std::sscanf(slash ? slash + 1 : path, "cycle_%d%c", &cycle, &rest) == 1 &&
-      cycle >= found.first)
+  const std::string_view link(path);
+  const auto name = link.substr(link.rfind('/') + 1);
+  int cycle;
+  if (name.substr(0, kHdf5CyclePrefix.size()) != kHdf5CyclePrefix ||
+      !parseOutputIndex(name.substr(kHdf5CyclePrefix.size()), cycle) ||
+      cycle < found.first)
+    return 0;
+  const auto group = link.substr(0, link.find('/'));
+  const auto& groups = found.writtenAgain;
+  const bool again =
+      cycle == found.first &&
+      std::find(groups.begin(), groups.end(), group) != groups.end();
+  if (cycle > lastCycleKept(found.first, again))
     found.paths.emplace_back(path);
   return 0;
 }
 
 } // namespace
-
-std::vector<std::pair<int, std::string>>
-rankOutputFiles(const std::string& folder) {
-  return filesByRank(folder, "proc([0-9]{1,9})\\.hdf");
-}
 
 std::optional<bool> writtenAt(const std::string& path,
                               const RankTopology& topology) {
@@ -139,12 +145,13 @@ std::optional<bool> sameDecomposition(const std::string& path, int xlen,
                           {"/topology/ZLEN", {zlen}}});
 }
 
-int removeCyclesFrom(const std::string& path, int firstCycle) {
+int removeCyclesAfter(const std::string& path, int firstCycle,
+                      const std::vector<std::string>& writtenAgain) {
   const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
   if (file < 0)
     return -1;
   // collected first: no link is removed while the links are visited
-  CycleDatasets found{firstCycle, {}};
+  CycleDatasets found{firstCycle, writtenAgain, {}};
   // H5Lvisit and H5L_info_t: the versions of the HDF5 library (1.8 on)
   herr_t status =
       H5Lvisit(file, H5_INDEX_NAME, H5_ITER_NATIVE, collectCycle, &found);

@@ -344,7 +344,7 @@ public:
 */
 
   void output(const string& tag, int cycle) {
-    const auto suffix = "/cycle_" + std::to_string(cycle);
+    const auto suffix = hdf5CycleSuffix(cycle);
     const auto tags = splitTags(tag);
     auto has = [&](const char* name) { return hasTag(tags, name); };
     const int ns = _col->getNs();

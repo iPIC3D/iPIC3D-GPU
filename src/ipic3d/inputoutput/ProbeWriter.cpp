@@ -14,11 +14,12 @@
 class ProbeWriter::WriteJob final : public OutputJob {
 public:
   WriteJob(ProbeWriter& writer, const Buffer& buffer)
-      : writer_(writer), buffer_(buffer),
-        name_("probe samples of cycles " +
-              std::to_string(buffer.samples.front().cycle) + " to " +
-              std::to_string(buffer.samples.back().cycle)) {}
-  std::string name() const override { return name_; }
+      : writer_(writer), buffer_(buffer) {}
+  std::string name() const override {
+    return "probe samples of cycles " +
+           std::to_string(buffer_.samples.front().cycle) + " to " +
+           std::to_string(buffer_.samples.back().cycle);
+  }
   void write() override {
     // The records of every file, then the writes: one that fails leaves its
     // records and those of the files after it pending, each in its order
@@ -46,7 +47,6 @@ public:
 private:
   ProbeWriter& writer_;
   const Buffer& buffer_;
-  const std::string name_;
 };
 
 ProbeWriter::ProbeWriter(bool async, const std::vector<int>& ids, int values,

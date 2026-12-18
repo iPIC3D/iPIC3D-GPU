@@ -195,12 +195,6 @@ public:
    * @param cycle Current simulation cycle.
    */
   void writeParticleNum(int cycle);
-  /**
-   * @brief Write conserved-quantity diagnostics for one cycle.
-   *
-   * @param cycle Current simulation cycle.
-   */
-  void WriteConserved(int cycle);
   /** Report a due planet interval. Closing the interval at a checkpoint or
    *  run end also returns the surface charge at the start of cycle. */
   double WritePlanetDiagnostics(int cycle, bool closeInterval = false);
@@ -221,13 +215,10 @@ public:
    */
   void ScheduleHeatFlux(int cycle);
   /**
-   * @brief Schedule the GPU-to-host copies of the next cycle's outputs, and
-   * the particle sums of its energy diagnostics.
-   *
-   * @param cycle Current simulation cycle (not read with finalCheckpoint).
-   * @param finalCheckpoint Only the copy of the final checkpoint (Finalize).
+   * @brief Queue the particle copies and energy sums for the given output
+   * cycle. Return whether there is work to wait for.
    */
-  bool outputCopyAsync(int cycle, bool finalCheckpoint = false);
+  bool outputCopyAsync(int cycle);
   /**
    * @brief Write configured outputs for one cycle.
    *
@@ -256,9 +247,11 @@ public:
   void Finalize();
 
   const std::string& getSaveDirName() const { return SaveDirName; }
-  int FirstCycle() { return (first_cycle); }
+  int FirstCycle() const;
   int get_myrank() { return (myrank); }
-  int LastCycle();
+  /** The state the run ends with (Collective::lastCycle): the cycle of its
+   *  last outputs, which follows the loop. */
+  int LastCycle() const;
 
 private:
   // Plans exist only during Init. Physical species precede test species.
@@ -275,9 +268,10 @@ private:
 #endif
 
   void copyOutputFields(const FieldOutputArrays& fields);
+  /** Reduce and write the diagnostics after the particle sums are ready. */
+  void WriteConserved(int cycle);
   void pad_particle_capacities();
   void reserveParticleCapacity(int species, uint32_t needed);
-  void sortParticles(); // host cell sort (not used)
   /**
    * @brief Pack the current fields into the mover's device buffer.
    *
@@ -303,9 +297,6 @@ private:
   /** @brief Complete heat-flux D2H, halo communication, and make data writable.
    */
   void finishHeatFluxForOutput(int cycle);
-  /** @brief Return true when this cycle requests the optional heat-flux
-   * calculation. */
-  bool needsHeatFluxCalculation(int cycle) const;
 #if IPIC3D_COMPILE_DISK_OUTPUT
   /** @brief Ensure restart particle cell metadata buffers match the local grid.
    */
@@ -448,7 +439,7 @@ private:
   std::vector<DeviceArray<int>> particleFractionBlockSums; // [ns]
   DeviceArray<std::uint32_t> particleFractionIdx;
   DeviceArray<double> particleFractionStage;
-  cudaEvent_t solverDoneEvent; ///< recorded on solverStream_ after field solve
+  cudaEvent_t solverDoneEvent; ///< solver stream tail before reading fields
   cudaEvent_t momentsPipelineDoneEvt; ///< recorded on solverStream_ at end of
                                       ///< the MomentsAwait() pipeline (after
                                       ///< gpuCalculateHatFunctions); guards
@@ -482,7 +473,6 @@ private:
   string cq;
   string ds;
   int restart_status;
-  int first_cycle;
   int ns;
   int nstestpart;
   int nprocs;

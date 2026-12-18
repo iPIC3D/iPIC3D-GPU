@@ -43,7 +43,7 @@ At the end, rank 0 prints the summary:
 | `Pre-cycle setup` | Data-analysis setup and initial moments |
 | `Cycle loop` | All cycles; `avg` and `stddev` of the cycle lines |
 | `Steady state` | All cycles but the first; `avg` per cycle, `stddev`, `min`, `max` of the cycle lines, and the mean (maximum) over the ranks of each stage of the cycle line |
-| `Finalize` | Release of the data analysis, final checkpoint, output close, GPU release |
+| `Finalize` | Outputs of the last cycle with the final checkpoint, release of the data analysis, output close, GPU release |
 | `Simulation Time` | End of `Init` to the end of `Finalize` |
 
 The **steady state** leaves out the first cycle, which loads the GPU code, opens the MPI connections and runs the first data analysis. It starts after the first cycle and ends after the last one, each time once every rank has drained its GPU and all ranks have met: its interval holds all of its GPU work and is the same on every rank. A run of one cycle has no steady state. The [profiler](#profiler) records this interval apart.
@@ -140,7 +140,7 @@ Filter by `window` and `region` to compare ranks. The three windows overlap.
 | `loop` | All time steps, including the first | `Cycle` gives the mean and standard deviation including warm-up |
 | `steady` | Time steps after the first | `FieldSolveE` gives steady-state field solve statistics |
 
-The three **main-thread phases** share the run timer's timestamps. `Startup` includes initialization, analysis setup and initial moments. `CycleLoop` includes the cycles, between-step work and existing GPU drains and MPI barriers. `Finalization` includes analysis teardown and the solver's `Finalize` call. The narrower `Init` and `Finalize` regions remain available.
+The three **main-thread phases** share the run timer's timestamps. `Startup` includes initialization, analysis setup and initial moments. `CycleLoop` includes the cycles, between-step work and existing GPU drains and MPI barriers. `Finalization` includes the outputs of the last cycle, analysis teardown and the solver's `Finalize` call. The narrower `Init` and `Finalize` regions remain available.
 
 For each duration below, `*_ns` is the integer total on this rank. Each row gives two ways to measure variability.
 

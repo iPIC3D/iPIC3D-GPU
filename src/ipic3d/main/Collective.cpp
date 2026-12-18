@@ -25,7 +25,6 @@
 #include "ConfigFile.h"
 #include "EMfields3D.h"
 #include "MPIdata.h"
-#include "Parameters.h"
 #include "Particle.h"
 #include "ParticleArrayConfig.h"
 #include "ParticleGridLayout.cuh"
@@ -439,6 +438,11 @@ void Collective::ReadInput(const ConfigFile& config) try {
                  "(USE_PHDF5=ON); shdf5 writes the fields with serial HDF5, "
                  "one file per rank");
     SimName = config.read<string>("SimulationName");
+    // Both the field writers and restart cleanup use this as a file prefix.
+    requireInput(!SimName.empty() &&
+                     SimName.find_first_of("/\\") == string::npos,
+                 "SimulationName must be a nonempty filename prefix without "
+                 "directory separators. Use SaveDirName for the directory");
     const auto readCleaning = [&](const string& key,
                                   iPic3D::CleaningSchedule& schedule) {
       config.readSwitch(key, schedule.enabled, ConfigFile::BoolFormat::YesNo);
@@ -1349,10 +1353,6 @@ std::vector<ProbeOrbit> Collective::readProbeOrbits(const ConfigFile& config,
   return orbits;
 }
 
-bool Collective::diagnostics_due(int cycle) const {
-  return DiagnosticsOutputCycle > 0 && cycle % DiagnosticsOutputCycle == 0;
-}
-
 /*! constructor: parse the command line, then read the input file.
  *
  * Arguments, in any order: the input file (default "inputfile") and, for a
@@ -1437,47 +1437,42 @@ Collective::Collective(const ConfigFile& config, const std::string& input_name,
   ReadInput(config);
 }
 
-// First multiple in the half-open run interval. Never add to the cycle
-// number, which can be close to INT_MAX on restart.
-bool Collective::dueInRun(int interval) const {
-  if (interval <= 0 || !ncycles)
-    return false;
-  const int remainder = firstCycle() % interval;
-  return remainder == 0 || interval - remainder < ncycles;
-}
-
 bool Collective::calculateHeatFlux() const {
   return BenchmarkConfig::DIAGNOSTIC_CALCULATIONS_ENABLED &&
-         Parameters::get_doWriteOutput() && fieldOutputRequested() &&
-         outputConfig_.needsAnyHeatFlux();
+         fieldOutputRequested() && outputConfig_.needsAnyHeatFlux();
 }
 
 bool Collective::writeHeatFlux() const {
   return BenchmarkConfig::DISK_OUTPUT_ENABLED && calculateHeatFlux();
 }
 
-bool Collective::finalCheckpointRequested() const {
-  return CallFinalize && Parameters::get_doWriteOutput();
-}
-
+// The final checkpoint, or one at a loop cycle: a multiple of the interval
+// before the last cycle. Never add to the cycle number, which can be close
+// to INT_MAX on restart.
 bool Collective::checkpointInRun() const {
-  return BenchmarkConfig::DISK_OUTPUT_ENABLED && defaultFileBackend() &&
-         restartOutputRequested() &&
-         (finalCheckpointRequested() || dueInRun(RestartOutputCycle));
+  if (!BenchmarkConfig::DISK_OUTPUT_ENABLED || !defaultFileBackend() ||
+      !restartOutputRequested())
+    return false;
+  const int remainder = firstCycle() % RestartOutputCycle;
+  return checkpointDue(lastCycle()) ||
+         (ncycles > 0 &&
+          (remainder == 0 || RestartOutputCycle - remainder < ncycles));
 }
 
 Collective::SortDemand Collective::sortDemand(int s) const {
   if (SortingCycle > 0)
     return SortDemand::Eager;
+  // A diagnostic-only benchmark skips the post-loop output pass.
   const bool analysis = BenchmarkConfig::DIAGNOSTIC_CALCULATIONS_ENABLED &&
-                        dueInRun(dataAnalysis_.cycle) &&
+                        (ncycles > 0 || BenchmarkConfig::DISK_OUTPUT_ENABLED) &&
+                        dataAnalysis_.any() &&
                         dataAnalysis_.forSpecies(s).requiresSort;
-  const bool capped =
-      BenchmarkConfig::DISK_OUTPUT_ENABLED && defaultFileBackend() &&
-      Parameters::get_doWriteOutput() && dueInRun(ParticlesOutputCycle) &&
-      particleOutputMaxPerCell(s) > 0 && particleOutputArrays(s).any() &&
-      std::binary_search(ParticlesOutputSpecies.begin(),
-                         ParticlesOutputSpecies.end(), s);
+  const bool capped = BenchmarkConfig::DISK_OUTPUT_ENABLED &&
+                      defaultFileBackend() && particle_output_requested() &&
+                      particleOutputMaxPerCell(s) > 0 &&
+                      particleOutputArrays(s).any() &&
+                      std::binary_search(ParticlesOutputSpecies.begin(),
+                                         ParticlesOutputSpecies.end(), s);
   if (analysis || checkpointInRun() || capped) {
     // On-demand sorts skip empty species. They may fill later, and restart
     // populations are unknown until the particle data are read.

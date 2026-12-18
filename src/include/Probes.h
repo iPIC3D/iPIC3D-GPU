@@ -106,9 +106,6 @@ public:
   Probes(const Probes&) = delete;
   Probes& operator=(const Probes&) = delete;
 
-  /** Whether the probes sample at this cycle (the same on every rank). */
-  bool due(int cycle) const { return input_.runsAt(cycle); }
-
   /** Whether the ranks exchange sums, so that a sample needs collect() (the
    *  same on every rank): always for moving probes; for stationary ones never
    *  when every half-width is 0. */
@@ -125,6 +122,8 @@ public:
    *  are at the time, the same on every rank: collective when the box of one
    *  comes to other ranks. */
   void sample(int cycle, double time, cudaEvent_t ready);
+  /** Whether sample() queued work for this cycle. */
+  bool sampled(int cycle) const { return cycle_ == cycle; }
   /** Waits for the copy: the arrays may then change. Writes the values of
    *  the probes of this rank or, with exchanges(), starts the sends. */
   void sync();
@@ -154,7 +153,7 @@ private:
   const ProbeGrid grid_;
   std::vector<Probe> probes_; // where they are at the sample
   ProbePlan plan_;            // of probes_
-  int cycle_ = 0;             // of the sample
+  int cycle_ = -1;            // of the sample
   double time_ = 0.0;
 
   // ======= GPU sums, on a rank that can have pieces =======
@@ -214,8 +213,8 @@ int prepareProbeFiles(const std::string& folder, const std::string& manifest,
                       bool isRestart, int firstCycle);
 
 /** On rank 0, on a restart without probes: cuts the records of the files of
- *  the probes in folder from firstCycle on, which the restart would have
- *  written again (RecordFile::cut). */
+ *  the probes in folder after firstCycle, which the restart does not write
+ *  again (RecordFile::cut). */
 void cutProbeFiles(const std::string& folder, int firstCycle);
 
 #endif // PROBES_H

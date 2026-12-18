@@ -37,6 +37,9 @@
 
 #include "probeReference.h"
 
+#ifdef TEST_ADIOS2
+#include <adios2.h>
+#endif
 #ifdef TEST_SHDF5
 #include <hdf5.h>
 #include <hdf5_hl.h>
@@ -243,6 +246,13 @@ struct Table {
   }
   int lastCycle() const {
     return rows.empty() ? -1 : static_cast<int>(rows.back()[0]);
+  }
+  /** Whether the cycles of the rows increase: each one once. */
+  bool increasing() const {
+    return std::adjacent_find(rows.begin(), rows.end(),
+                              [](const auto& a, const auto& b) {
+                                return a[0] >= b[0];
+                              }) == rows.end();
   }
   bool finite() const {
     for (const auto& row : rows)
@@ -578,6 +588,29 @@ bool hdf5TensorTotals(const fs::path& path, bool parallel) {
   H5Fclose(file);
   return ok;
 }
+
+/** The serial-HDF5 rank file holds the field output of these cycles and,
+ *  with serial-HDF5 particles, their particle output (the datasets
+ *  <group>/cycle_<N>). */
+void checkOutputCycles(const fs::path& data, const std::string& store,
+                       std::initializer_list<int> cycles,
+                       const std::string& what) {
+  const hid_t file =
+      H5Fopen((data / "proc0.hdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+  const auto holds = [&](const std::string& group) {
+    bool all = file >= 0;
+    for (const int cycle : cycles)
+      all = all &&
+            H5Lexists(file, (group + "/cycle_" + std::to_string(cycle)).c_str(),
+                      H5P_DEFAULT) > 0;
+    return all;
+  };
+  check(holds("/fields/Bx"), "field output " + what);
+  if (store == "shdf5")
+    check(holds("/particles/species_0/x"), "particle output " + what);
+  if (file >= 0)
+    H5Fclose(file);
+}
 #endif
 
 /** The largest difference at a cycle between the values of a probe at x and
@@ -749,6 +782,25 @@ void checkRankTimers(const fs::path& data, int firstCycle, int cycles) {
 }
 #endif
 
+#ifdef TEST_ADIOS2
+void checkParticleSteps(const fs::path& data,
+                        const std::vector<int>& expected) {
+  adios2::ADIOS adios;
+  auto io = adios.DeclareIO("particle history");
+  auto reader = io.Open((data / "particle_0.bp").string(),
+                        adios2::Mode::ReadRandomAccess);
+  auto cycle = io.InquireVariable<int>("cycle");
+  std::vector<int> labels;
+  if (cycle) {
+    cycle.SetStepSelection({0, cycle.Steps()});
+    reader.Get(cycle, labels, adios2::Mode::Sync);
+  }
+  check(labels == expected && reader.Steps() == expected.size(),
+        "ADIOS2 has exactly one step per expected output cycle");
+  reader.Close();
+}
+#endif
+
 void testReconnection(const Build& build) {
   std::cout << "reconnection\n";
   const fs::path dir = build.work / "reconnection";
@@ -786,8 +838,8 @@ void testReconnection(const Build& build) {
   if (!runSolver(build, dir, kGem2D, keys, kRanks))
     return;
   const Table first = readConserved(dir);
-  check(first.finite() && first.lastCycle() == 10,
-        "diagnostics finite up to cycle 10, last " +
+  check(first.finite() && first.lastCycle() == 12,
+        "diagnostics finite up to the last cycle, 12, last " +
             std::to_string(first.lastCycle()));
   if (first.finite()) {
     const size_t gauss = first.column("Gauss_RMS");
@@ -808,9 +860,12 @@ void testReconnection(const Build& build) {
   checkRankTimers(data, 0, 12);
 #endif
 #ifdef TEST_SHDF5
-  if (build.hdf5)
+  if (build.hdf5) {
     check(hdf5TensorTotals(data / "proc0.hdf", false),
           "serial HDF5 tensor totals");
+    checkOutputCycles(data, store, {0, 4, 8, 12},
+                      "at the multiples of 4 and the last cycle, 12");
+  }
 #endif
   if (build.adios2)
     check(holdsFile(data, "particle_0.bp"), "ADIOS2 particle file");
@@ -827,10 +882,28 @@ void testReconnection(const Build& build) {
 #ifdef TEST_TIME_RANKS
   checkRankTimers(data, 12, 6);
 #endif
+#ifdef TEST_SHDF5
+  if (build.hdf5)
+    checkOutputCycles(data, store, {0, 4, 8, 12, 16, 18},
+                      "of the restart: its first cycle 12 again, 16 and its "
+                      "last cycle, 18");
+#endif
   const Table next = readConserved(dir);
-  check(next.finite() && next.lastCycle() == 16,
-        "the restart continues the diagnostics to cycle 16, last " +
+#ifdef TEST_ADIOS2
+  if (build.adios2)
+    checkParticleSteps(data, {0, 4, 8, 12, 16, 18});
+#endif
+  check(next.finite() && next.lastCycle() == 18 && next.increasing(),
+        "the restart continues the diagnostics to cycle 18, each cycle once, "
+        "last " +
             std::to_string(next.lastCycle()));
+  // a header, then the cycles 0 to 18
+  std::ifstream counts(data / "particleNum0.csv");
+  const auto lines = std::count(std::istreambuf_iterator<char>(counts),
+                                std::istreambuf_iterator<char>(), '\n');
+  check(lines == 20, "the restart continues the particle counts, each cycle "
+                     "once: " +
+                         std::to_string(lines) + " lines");
 }
 
 void testRestart(const Build& build) {
@@ -881,7 +954,8 @@ void testRestart(const Build& build) {
                        kProbeFieldColumns + 4 * kProbeSpeciesColumns;
     const ProbeSamples pa = readProbe(whole, set, 0, values),
                        pb = readProbe(cut, set, 0, values);
-    const bool cycles = holdsCycles(pa, 8) && holdsCycles(pb, 8);
+    // the cycles 0 to 8, the last one included
+    const bool cycles = holdsCycles(pa, 9) && holdsCycles(pb, 9);
     check(cycles, std::string("the restart continues the ") + set +
                       " probe, each cycle once");
     double probes = cycles ? 0 : HUGE_VAL;
@@ -1039,7 +1113,7 @@ void testDecomposition(const Build& build) {
   check(closed < kMaxDecompositionDifference,
         "closed box, 1 and 4 ranks agree at cycle 6: " + sci(closed));
   const auto counts = particleCounts(four);
-  bool kept = counts.size() == 7;
+  bool kept = counts.size() == 8; // the cycles 0 to 7, the last included
   for (const auto& [cycle, total] : counts)
     kept = kept && total == counts.begin()->second;
   check(kept, "closed box: every particle kept over the " +
@@ -1684,8 +1758,8 @@ void testMagnetosphere(const Build& build) {
     H5Fclose(fields);
 #endif
   const Table table = readConserved(dir);
-  check(table.finite() && table.lastCycle() == 4,
-        "diagnostics finite up to cycle 4, last " +
+  check(table.finite() && table.lastCycle() == 6,
+        "diagnostics finite up to the last cycle, 6, last " +
             std::to_string(table.lastCycle()));
   const Table planet = readTable(dir / "data" / "PlanetBC.txt");
   double hits = 0;
@@ -1737,8 +1811,8 @@ void testMagnetosphere(const Build& build) {
   if (before && after)
     checkBalances(resumed, (*before)[planet.column("Qres_sum")]);
   const Table next = readConserved(dir);
-  check(next.finite() && next.lastCycle() == 8,
-        "the restart in place continues to cycle 8, last " +
+  check(next.finite() && next.lastCycle() == 9,
+        "the restart in place continues to its last cycle, 9, last " +
             std::to_string(next.lastCycle()));
   // Simulate diagnostic output produced after the checkpoint being resumed.
   std::ofstream(balance, std::ios::app) << "8 1\n999999 1\n";
@@ -1797,8 +1871,8 @@ void testParallelHdf5(const Build& build) {
           "parallel HDF5 total current without individual currents");
     H5Fclose(file);
   }
-  check(hdf5TensorTotals(dir / "data" / (name + "_00002.h5"), true),
-        "parallel HDF5 tensor totals");
+  check(hdf5TensorTotals(dir / "data" / (name + "_00003.h5"), true),
+        "parallel HDF5 tensor totals at the off-interval final cycle");
 #endif
 }
 
@@ -1834,7 +1908,7 @@ void runWithProbe(const Build& build, const std::string& name,
     return;
   if (vtkWriter) {
     const auto prefix = deckValue(text, "SimulationName") + "_";
-    const auto last = std::stoi(deckValue(text, "ncycles")) - 1;
+    const auto last = std::stoi(deckValue(text, "ncycles"));
     const bool ok = tensorTotals(
         [&](const std::string& tag, int species) {
           const std::string id = species < 0 ? "_tot" : std::to_string(species);
@@ -1870,9 +1944,10 @@ void runWithProbe(const Build& build, const std::string& name,
     const int place = p > 0 ? kProbePlaceColumns : 0;
     const ProbeSamples samples =
         readProbe(dir, probes[p].set, probes[p].id, place + values);
-    double worst = holdsCycles(samples, cycles) ? 0 : HUGE_VAL;
+    // the cycles 0 to ncycles, the last one included
+    double worst = holdsCycles(samples, cycles + 1) ? 0 : HUGE_VAL;
     std::string where = "no samples of the cycles";
-    for (int cycle = 0; worst < HUGE_VAL && cycle < cycles; cycle++) {
+    for (int cycle = 0; worst < HUGE_VAL && cycle <= cycles; cycle++) {
       const std::vector<double>& row = samples[cycle].second;
       // the stationary probe is at its place; a moving one is where its
       // record has it, which is on its trajectory: its points, or its
@@ -1970,6 +2045,31 @@ void testCases2D(const Build& build) {
             "species 0: the initial state needs a drift speed of 2 c at (");
 }
 
+void testEmptyParticleRestart(const Build& build) {
+#ifdef TEST_ADIOS2
+  if (!build.adios2)
+    return;
+  const auto dir = build.work / "empty_particle_restart";
+  const auto data = dir / "data";
+  const Keys keys = gemKeys(1, 1, 1) + kQuiet +
+                    Keys{{"ParticlesWriteMethod", "adios2"},
+                         {"ParticlesOutputCycle", "3"},
+                         {"ParticlesOutputTag", "position"},
+                         {"RestartOutputCycle", "3"}};
+  if (!runSolver(build, dir, kGem2D, keys, 1))
+    return;
+  checkParticleSteps(data, {0, 1});
+  // Simulate an extra rank of an earlier run. The first restart cuts its
+  // BP5 file to zero steps. The next restart must accept that empty file.
+  fs::rename(data / "particle_0.bp", data / "particle_1.bp");
+  for (int pass = 0; pass < 2; ++pass) {
+    if (!runSolver(build, dir, kGem2D, keys + Keys{{"ncycles", "0"}}, 1, true))
+      return;
+    checkParticleSteps(data, {0});
+  }
+#endif
+}
+
 void testSerialHdf5Restart(const Build& build) {
 #ifdef TEST_SHDF5
   if (!build.hdf5)
@@ -1994,8 +2094,9 @@ void testSerialHdf5Restart(const Build& build) {
       !runSolver(build, dir, kGem2D, off, 1, true))
     return;
   const hid_t h = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-  check(h >= 0 && H5Lexists(h, "/fields/Ex/cycle_1", H5P_DEFAULT) > 0,
-        "disabled output preserves HDF5 datasets at the restart cycle");
+  check(h >= 0 && H5Lexists(h, "/fields/Ex/cycle_1", H5P_DEFAULT) > 0 &&
+            H5Lexists(h, "/fields/Ex/cycle_2", H5P_DEFAULT) == 0,
+        "disabled HDF5 output keeps the restart cycle and drops later data");
   if (h >= 0)
     H5Fclose(h);
 
@@ -2056,8 +2157,10 @@ void testCases3D(const Build& build) {
   runWithProbe(build, "case_NullPoints", "NullPoints.inp", tiny3D, false);
   runWithProbe(build, "case_TaylorGreen", "turbulence/TaylorGreen.inp", tiny3D,
                true);
+  // Open faces need at least nine cells per rank along the normal.
   runWithProbe(build, "case_Dipole",
-               "magnetosphere/testMagnetosphere3Dsmall.inp", tiny3D, true);
+               "magnetosphere/testMagnetosphere3Dsmall.inp",
+               tiny3D + Keys{{"nxc", "24"}, {"nyc", "24"}}, true);
 }
 
 /** The E that the probes read: with theta = 1 the solver swaps it at each step
@@ -2108,7 +2211,8 @@ const struct {
     {"cases_2d", {testCases2D}, {}},
     {"output",
      {testProbes, testParallelHdf5},
-     {testCases3D, testSerialHdf5Restart, testParticlesOfTestSpecies}},
+     {testCases3D, testSerialHdf5Restart, testEmptyParticleRestart,
+      testParticlesOfTestSpecies}},
 };
 
 } // namespace

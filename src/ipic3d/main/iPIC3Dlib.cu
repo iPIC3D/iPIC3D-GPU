@@ -57,7 +57,6 @@
 #include <fstream>
 #include <future>
 #include <iostream>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -100,6 +99,10 @@ constexpr cudaMomentType HEAT_FLUX_RHO_FLOOR = 1.0e-30;
 // ParticlesOutputMaxPerCell (particleOutputSelect.cuh),
 // times species + 1: the species are chosen independently.
 constexpr std::uint64_t PARTICLE_SELECT_SALT = 0x9e3779b97f4a7c15ULL;
+#if IPIC3D_COMPILE_DISK_OUTPUT
+/** The particle counts of the ranks, particleNum<rank>.csv. */
+constexpr RankFiles kParticleCounts{"particleNum", ".csv"};
+#endif
 
 // ======= What the probes sample =======
 // A field: its column and its node arrays on the GPU, the value being
@@ -226,7 +229,7 @@ static std::string printStartupReport(Collective& col, VCtopology3D& topology,
   out << "\n"
       << "Start          : ";
   if (col.getRestart_status() != 0) {
-    out << "restart at cycle " << col.getLast_cycle() << " from "
+    out << "restart at cycle " << col.firstCycle() << " from "
         << col.restartReader()->checkpoint.dataDir << "\n";
     // slot-selection notes: fallbacks and a newer slot about to be replaced
     std::istringstream notes(col.getRestartSelectionReport());
@@ -344,7 +347,7 @@ int c_Solver::Init(int argc, char** argv) {
   // Restart labels identify the loop cycle to resume. Periodic checkpoints are
   // written before that cycle completes, so a checkpoint labeled N must restart
   // by executing cycle N again. Fresh runs start at cycle 0.
-  first_cycle = col->firstCycle();
+  const int first_cycle = FirstCycle();
   // initialize the virtual cartesian topology
   vct = new VCtopology3D(*col);
   // Check if we can map the processes into a matrix ordering defined in
@@ -384,17 +387,11 @@ int c_Solver::Init(int argc, char** argv) {
     // the layer widths of every rank, before an output folder is cleared
     FieldBoundarySpec::checkLayout(*col, *vct);
 #if IPIC3D_COMPILE_DISK_OUTPUT
-    // Fresh runs clear old output. Restart runs must preserve restart files but
-    // still need writable output directories for settings/proc files.
-    if (restart_status == 0) {
-      checkOutputFolder(SaveDirName);
-      if (RestartDirName != SaveDirName)
-        checkOutputFolder(RestartDirName);
-    } else {
-      ensureOutputFolder(SaveDirName);
-      if (RestartDirName != SaveDirName)
-        ensureOutputFolder(RestartDirName);
-    }
+    std::vector<std::string> folders{SaveDirName, RestartDirName};
+    for (const auto& output : col->getDataAnalysis().outputs())
+      if (output.on)
+        folders.push_back(output.folder);
+    prepareOutputFolders(folders, col->getinputfile(), restart_status != 0);
 #endif
 
     std::string inputCopy;
@@ -423,7 +420,7 @@ int c_Solver::Init(int argc, char** argv) {
                   "restart: they are kept as *_before_cycle"
                << first_cycle << ".*" << endl;
       } else if (restart_status != 0) {
-        // the samples that the restart would write again
+        // of an earlier run with these probes: no sample after its first cycle
         cutProbeFiles(probeFolder, first_cycle);
       }
     }
@@ -514,14 +511,14 @@ int c_Solver::Init(int argc, char** argv) {
   phase.start(profiling::Region::InitOutput);
 #if IPIC3D_COMPILE_DISK_OUTPUT
   ioManager = new IOManager;
-  ioManager->init(col, vct, grid, EMf, particlesHost, testpart, first_cycle);
+  ioManager->init(col, vct, grid, EMf, particlesHost, testpart);
 
+  // The table of the energy diagnostics is opened at their first report
+  // (WriteConserved); a restart without them cuts that of an earlier run
   cq = SaveDirName + "/ConservedQuantities.txt";
-  // Restarts append to the existing file; fresh runs start a new one.
-  if (myrank == 0 && restart_status == 0) {
-    ofstream my_file(cq.c_str());
-    my_file.close();
-  }
+  if (myrank == 0 && restart_status != 0 &&
+      col->getDiagnosticsOutputCycle() <= 0)
+    cutTextTableAfter(cq, first_cycle);
 #endif
 
   // ======= Exosphere ionization source =======
@@ -554,15 +551,21 @@ int c_Solver::Init(int argc, char** argv) {
 #endif
 
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  // Create or open the particle number file csv
-  pclNumCSV = std::ofstream(SaveDirName + "/particleNum" +
-                                std::to_string(myrank) + ".csv",
-                            std::ios::app);
-  pclNumCSV << "cycle,";
-  for (int i = 0; i < ns - 1; i++) {
-    pclNumCSV << "species" << i << ",";
+  // The particle counts of this rank, a row at every cycle; on a restart
+  // rank 0 cuts those of the ranks that the run lacks too
+  {
+    std::string header = "cycle";
+    for (int i = 0; i < ns; i++)
+      header += ",species" + std::to_string(i);
+    const std::string counts = kParticleCounts.path(SaveDirName, myrank);
+    openTextTable(counts, header, restart_status != 0, first_cycle,
+                  /*writtenAgain=*/true);
+    pclNumCSV = std::ofstream(counts, std::ios::app);
+    if (myrank == 0 && restart_status != 0)
+      for (const auto& [rank, path] : kParticleCounts.in(SaveDirName))
+        if (rank >= nprocs)
+          cutTextTableAfter(path, lastCycleKept(first_cycle, true));
   }
-  pclNumCSV << "species" << ns - 1 << std::endl;
 #endif
   phase.stop();
 
@@ -570,7 +573,7 @@ int c_Solver::Init(int argc, char** argv) {
   if (auto* reader = col->restartReader())
     reader->releaseBuffers();
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  if (first_cycle < LastCycle() && outputCopyAsync(first_cycle - 1))
+  if (first_cycle < LastCycle() && outputCopyAsync(first_cycle))
     awaitOutputCopy();
   initProbes();
 #endif
@@ -611,14 +614,23 @@ void c_Solver::initProbes() {
       probes_[input.moving] = std::make_unique<Probes>(
           input, probeGrid, vct->getFieldComm(), probeColumns(ns),
           ProbeOutput{probesFolder(SaveDirName, input), members.str(),
-                      restart_status != 0, col->getAsyncOutput(), first_cycle});
+                      restart_status != 0, col->getAsyncOutput(),
+                      FirstCycle()});
 #endif
 }
 
 void c_Solver::SampleProbes(int cycle) {
-  for (const std::unique_ptr<Probes>& probes : probes_) {
-    if (!probes || !probes->due(cycle))
+  bool recorded = false;
+  for (const bool moving : {false, true}) {
+    const auto& probes = probes_[moving];
+    if (!probes || !col->probesDue(moving, cycle))
       continue;
+    // Both sets read the same solver state, after CalculateField in the
+    // loop and after the final magnetic field and moments outside it.
+    if (!recorded) {
+      cudaErrChk(cudaEventRecord(solverDoneEvent, EMf->gpuSolverStream()));
+      recorded = true;
+    }
     // E^n is where the solver has it at this cycle: with theta = 1 it swaps
     // its arrays with those of the E of the mover at each step (gpuAdvanceE)
     setProbeArrays(*EMf, ns, probes->arrays());
@@ -627,14 +639,14 @@ void c_Solver::SampleProbes(int cycle) {
 }
 
 void c_Solver::SyncProbes(int cycle) {
-  for (const std::unique_ptr<Probes>& probes : probes_)
-    if (probes && probes->due(cycle))
+  for (const auto& probes : probes_)
+    if (probes && probes->sampled(cycle))
       probes->sync();
 }
 
 void c_Solver::CollectProbes(int cycle) {
-  for (const std::unique_ptr<Probes>& probes : probes_)
-    if (probes && probes->due(cycle) && probes->exchanges())
+  for (const auto& probes : probes_)
+    if (probes && probes->sampled(cycle) && probes->exchanges())
       probes->collect();
 }
 
@@ -696,49 +708,6 @@ int c_Solver::selectDevice() {
          << " visible GPU devices: " << deviceCount << endl;
 #endif
   return 0;
-}
-
-/** A row labelled N contains hits through N-1, so it remains valid at a
- *  restart from N. Later rows belong to the abandoned run segment. */
-static void preparePlanetTable(const std::string& path,
-                               const std::string& header, bool restart,
-                               int firstCycle) {
-  if (restart && std::filesystem::exists(path)) {
-    std::ifstream in(path);
-    if (!in)
-      throw std::runtime_error("Cannot open planet diagnostics " + path);
-    std::string line;
-    if (std::getline(in, line) && line == header && !in.eof()) {
-      // Count fields as text because an interval without a cutoff writes nan.
-      const auto columns = [](std::istream& row) {
-        return std::distance(std::istream_iterator<std::string>(row), {});
-      };
-      std::istringstream names(header);
-      const auto remaining = columns(names) - 1;
-      for (;;) {
-        const auto start = in.tellg();
-        if (!std::getline(in, line)) {
-          if (in.bad())
-            throw std::runtime_error("Cannot read planet diagnostics " + path);
-          return;
-        }
-        std::istringstream row(line);
-        int cycle;
-        if (in.eof() || !(row >> cycle) || cycle > firstCycle ||
-            columns(row) != remaining) {
-          in.close();
-          std::filesystem::resize_file(path,
-                                       static_cast<std::uintmax_t>(start));
-          return;
-        }
-      }
-    }
-    if (in.bad())
-      throw std::runtime_error("Cannot read planet diagnostics " + path);
-    in.close();
-    keepAside({path}, firstCycle);
-  }
-  replaceTextFile(path, header + "\n");
 }
 
 // A restored physical species uses its actual checkpoint count. Fresh
@@ -1098,6 +1067,7 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
       planetDiagCycle = 0;
     planetDiagRankCycles = 0.0;
     planetDiagCyclesAccumulated = 0;
+    planetDiagFile = SaveDirName + "/PlanetBC.txt";
     if (planetDiagCycle > 0) {
       planetDiagHitCount.assign(ns, 0.0);
       planetDiagAbsorbedCount.assign(ns, 0.0);
@@ -1108,7 +1078,6 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
       planetSets_[1].diagCharge =
           planetDiagChargeDevice.devPtr() + 2 * planetSets_[0].species.size();
 
-      planetDiagFile = SaveDirName + "/PlanetBC.txt";
       if (myrank == 0) {
         const int cw = 16;
         std::ostringstream header;
@@ -1123,9 +1092,15 @@ void c_Solver::initCUDA(const std::vector<loading::Initial>& loads) {
               "RankCycles", "ElecLimited", "IonsOnly"})
           header << std::setw(cw) << name;
 
-        preparePlanetTable(planetDiagFile, header.str(), restart_status != 0,
-                           first_cycle);
+        // A row labelled N holds the hits through N - 1: a restart from N
+        // does not write it again
+        openTextTable(planetDiagFile, header.str(), restart_status != 0,
+                      FirstCycle(), /*writtenAgain=*/false);
       }
+    } else if (BenchmarkConfig::DISK_OUTPUT_ENABLED && myrank == 0 &&
+               restart_status != 0) {
+      // of an earlier run with these diagnostics on
+      cutTextTableAfter(planetDiagFile, FirstCycle());
     }
   }
 
@@ -1300,24 +1275,11 @@ void c_Solver::CalculateField(int cycle) {
   // E(n+theta) in d_Exth (Faraday) and, smoothed, in gpuExForPcls() (mover);
   // d_Ex keeps E^n until CalculateB
   EMf->gpuCalculateE(cycle);
-  // Record event so particle packing can wait for solver completion
-  cudaErrChk(cudaEventRecord(solverDoneEvent, EMf->gpuSolverStream()));
-}
-
-bool c_Solver::needsHeatFluxCalculation(int cycle) const {
-#if IPIC3D_COMPILE_DIAGNOSTIC_CALCULATIONS
-  if (!heatFluxCalculationEnabled_)
-    return false;
-  return col->fieldOutputDue(cycle, first_cycle);
-#else
-  (void)cycle;
-  return false;
-#endif
 }
 
 void c_Solver::ScheduleHeatFlux(int cycle) {
 #if IPIC3D_COMPILE_DIAGNOSTIC_CALCULATIONS
-  if (!needsHeatFluxCalculation(cycle)) {
+  if (!heatFluxCalculationEnabled_ || !col->fieldOutputDue(cycle)) {
     heatFluxScheduledCycle_ = -1;
     return;
   }
@@ -1398,20 +1360,8 @@ void c_Solver::refreshFieldForPclsDeviceBuffer(bool synchronize) {
   // The mover samples E(n+theta) (gpuExForPcls: smoothed when smoothing is
   // on) and B^n at the nodes plus the external field.
   //
-  // Re-record solverDoneEvent here to capture the *current* tail of
-  // solverStream_, not just the E-solver tail from the last CalculateField().
-  // This is necessary because:
-  //   - The mover path calls this after CalculateField(), so only E work is
-  //     outstanding — the re-record is a cheap no-op in that case.
-  //   - The data analysis (macrocell spectra) calls this BEFORE
-  //     CalculateField(), meaning the previous cycle's CalculateB() and
-  //     MomentsAwait() solver-stream work may still be queued. Without a fresh
-  //     record here the wait below only gates on the previous E-solve record,
-  //     letting gpuPackFieldForPclsToCenter race with writes to Bxn/Byn/Bzn
-  //     from CalculateB(prev cycle).
-  //   - On the first cycle the event has never been recorded; recording it
-  //     against the current (empty or H2D-initialized) stream makes the
-  //     wait formally safe instead of a no-op.
+  // Spectra pack before the E solve, movers after it. Wait for the
+  // current tail in both cases, including any queued updates of B.
   cudaErrChk(cudaEventRecord(solverDoneEvent, EMf->gpuSolverStream()));
   cudaErrChk(cudaStreamWaitEvent(streams[0], solverDoneEvent, 0));
   {
@@ -2004,9 +1954,7 @@ bool c_Solver::MoverAwaitAndPclExchange(int cycle) {
   {
     profiling::Range wait(profiling::Region::MoverWait);
     for (int i = 0; i < ns; i++) {
-      const int holes = awaitTask(exitingResults[i], [i] {
-        return "particle mover of species " + std::to_string(i);
-      });
+      const int holes = awaitTask(exitingResults[i]);
       const auto& appendCounters = openBCCountsHost_[i];
       if (appendCounters.rejected != 0) {
         openBCAppendRejected = true;
@@ -2602,20 +2550,13 @@ void c_Solver::reportNeutralBand(int cycle) {
  */
 void c_Solver::writeParticleNum(int cycle) {
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  if (!pclNumCSV.is_open() || !pclNumCSV.good()) {
-    // Reopen if stream is in a bad state
-    pclNumCSV.close();
-    pclNumCSV.clear();
-    pclNumCSV.open(col->getSaveDirName() + "/particleNum" +
-                       std::to_string(myrank) + ".csv",
-                   std::ios::app);
-  }
-  pclNumCSV << cycle << ",";
-  for (int i = 0; i < ns - 1; i++) {
-    pclNumCSV << pclsArrayHostPtr[i]->getNOP() << ",";
-  }
-  pclNumCSV << pclsArrayHostPtr[ns - 1]->getNOP() << std::endl;
-  pclNumCSV.flush();
+  pclNumCSV << cycle;
+  for (int i = 0; i < ns; ++i)
+    pclNumCSV << ',' << pclsArrayHostPtr[i]->getNOP();
+  pclNumCSV << std::endl;
+  if (!pclNumCSV)
+    eprintf("Cannot append particle counts to %s",
+            kParticleCounts.path(SaveDirName, myrank).c_str());
 #else
   (void)cycle;
   return;
@@ -2649,9 +2590,9 @@ void c_Solver::WriteOutput(int cycle) {
     ioManager->poll();
   }
 
-  const bool fieldOutputDue = ioManager->needsFieldOutput(cycle);
-  const bool particleOutputDue = ioManager->needsParticleOutput(cycle);
-  const bool restartOutputDue = ioManager->needsRestartOutput(cycle);
+  const auto [diagnosticsDue, restartOutputDue, particleOutputDue] =
+      ioManager->particleOutputs(cycle);
+  const bool fieldOutputDue = col->fieldOutputDue(cycle);
 
 #ifdef USE_CATALYST
   const bool catalystNeedsHostData =
@@ -2671,7 +2612,7 @@ void c_Solver::WriteOutput(int cycle) {
 #endif
     // the energy diagnostics: E, the cell B, the species density and current
     // (the bulk energy)
-    if (col->diagnostics_due(cycle))
+    if (diagnosticsDue)
       fields.E = fields.cellB = fields.speciesRho = fields.speciesJ = true;
     if (fields.any())
       copyOutputFields(fields);
@@ -2690,8 +2631,15 @@ void c_Solver::WriteOutput(int cycle) {
   double planetCharge;
   {
     profiling::Range diagnostics(profiling::Region::Diagnostics);
-    WriteConserved(cycle);
-    planetCharge = WritePlanetDiagnostics(cycle, restartOutputDue);
+    // One event covers the sums, checkpoint and particle samples.
+    if (diagnosticsDue) {
+      awaitOutputCopy();
+      WriteConserved(cycle);
+    }
+    const bool finalInterval =
+        planetDiagCyclesAccumulated > 0 && cycle == LastCycle();
+    planetCharge =
+        WritePlanetDiagnostics(cycle, restartOutputDue || finalInterval);
   }
 
   // ======= Restart checkpoint =======
@@ -2699,12 +2647,12 @@ void c_Solver::WriteOutput(int cycle) {
     // Periodic restarts are written before the current iteration is completed.
     // The checkpoint label remains the triggering loop cycle, so a checkpoint
     // labeled N restarts by executing cycle N again: it holds E^N (d_Ex is
-    // advanced only in CalculateB), B^N and the particles at N.
+    // advanced only in CalculateB), B^N and the particles at N. The final
+    // checkpoint, at the last cycle, holds the state the loop ends with.
+    if (!diagnosticsDue)
+      awaitOutputCopy();
     submitCheckpoint(cycle, planetCharge);
   }
-
-  if (!Parameters::get_doWriteOutput())
-    return;
 
   // ======= Field output =======
   if (fieldOutputDue) {
@@ -2714,10 +2662,8 @@ void c_Solver::WriteOutput(int cycle) {
 
   // ======= Particle output =======
   if (particleOutputDue) {
-    // See comment above: the event is pre-recorded so this is always safe.
-    awaitOutputCopy();
-    // SoA data is already in host vectors after outputCopyAsync — no conversion
-    // needed
+    if (!diagnosticsDue && !restartOutputDue)
+      awaitOutputCopy();
     ioManager->writeParticles(cycle);
   }
 
@@ -2733,6 +2679,8 @@ void c_Solver::WriteOutput(int cycle) {
 
 #if IPIC3D_COMPILE_DISK_OUTPUT
 void c_Solver::ensureRestartParticleCellMetadataBuffers() {
+  if (!restartGuardedCellOffsets_.empty())
+    return; // the mesh and species count are fixed for the run
   const int guardedCells = grid->sizes().cells();
   restartGuardedCellOffsets_.resize(ns);
   restartGuardedCellCounts_.resize(ns);
@@ -2767,8 +2715,6 @@ void c_Solver::copyRestartParticleCellMetadataFromDevice(int species,
 }
 
 void c_Solver::submitCheckpoint(int cycle, double planetCharge) {
-  awaitOutputCopy();
-
   const int guardedNx = grid->getNXC();
   const int guardedNy = grid->getNYC();
   const int guardedNz = grid->getNZC();
@@ -2820,26 +2766,10 @@ void c_Solver::awaitOutputCopy() {
   cudaErrChk(cudaEventSynchronize(eventOutputCopy));
 }
 
-/**
- * @brief Schedule the asynchronous GPU-to-host particle copies of the next
- * cycle's outputs, and the particle sums of its energy diagnostics.
- *
- * The main loop calls this at the end of cycle, for cycle + 1, Init for the
- * first cycle; Finalize with finalCheckpoint, for the final checkpoint only
- * (every array of every particle).
- * @param cycle Current simulation cycle (not read with finalCheckpoint).
- * @param finalCheckpoint Only the copy of the final checkpoint.
- */
-bool c_Solver::outputCopyAsync(int cycle, bool finalCheckpoint) {
+bool c_Solver::outputCopyAsync(int cycle) {
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  const int next = cycle + 1;
-  // Return before issuing any work unless the next cycle reads host
-  // particle data or the particle sums.
-  const bool diagnostics = !finalCheckpoint && col->diagnostics_due(next);
-  const bool restartSync =
-      finalCheckpoint || ioManager->needsRestartOutput(next);
-  const bool particles =
-      !finalCheckpoint && ioManager->needsParticleOutput(next);
+  const auto [diagnostics, restartSync, particles] =
+      ioManager->particleOutputs(cycle);
   if (!diagnostics && !restartSync && !particles)
     return false;
   if (restartSync || particles)
@@ -2893,7 +2823,6 @@ bool c_Solver::outputCopyAsync(int cycle, bool finalCheckpoint) {
   return true;
 #else
   (void)cycle;
-  (void)finalCheckpoint;
   return false;
 #endif
 }
@@ -3068,45 +2997,13 @@ void c_Solver::sumParticlesAsync() {
                              outputStream));
 }
 
-#if IPIC3D_COMPILE_DISK_OUTPUT
-// Check the schema once, on the first diagnostic cycle. Leave a restart
-// with no reports untouched. A failed read or backup must stop the append.
-[[gnu::cold, gnu::noinline]] static void
-openConserved(std::ofstream& out, const std::string& path,
-              const std::string& header, int cycle) {
-  bool append = false;
-  if (std::filesystem::exists(path) && std::filesystem::file_size(path)) {
-    std::ifstream in(path);
-    std::string old;
-    if (!std::getline(in, old))
-      eprintf("Cannot read conserved diagnostics %s", path.c_str());
-    append = old == header && !in.eof();
-    in.close();
-    if (!append) {
-      keepAside({path}, cycle);
-      std::cout << "Kept incompatible conserved diagnostics before cycle "
-                << cycle << std::endl;
-    }
-  }
-  out.open(path, std::ios::app);
-  if (!append)
-    out << header << '\n';
-  out << std::left << std::scientific << std::setprecision(6);
-}
-#endif
-
 /**
  * @brief Append conserved-quantity diagnostics to the rank-selected text file.
  * @param cycle Simulation cycle being written.
  */
 void c_Solver::WriteConserved(int cycle) {
 #if IPIC3D_COMPILE_DISK_OUTPUT
-  if (!col->diagnostics_due(cycle))
-    return;
-
-  // The event follows the per-species sums on outputStream. The next
-  // outputCopyAsync overwrites them, so reduce this cycle in place.
-  awaitOutputCopy();
+  // The next outputCopyAsync overwrites the sums, so reduce in place.
   auto* const sums = particleSumsHostPtr;
   MPI_Allreduce(MPI_IN_PLACE, sums, kParticleSumsValues * ns, MPI_DOUBLE,
                 MPI_SUM, vct->getParticleComm());
@@ -3156,9 +3053,13 @@ void c_Solver::WriteConserved(int cycle) {
       else
         header << (std::string(name) + "[" + std::to_string(s) + "]");
     });
-    openConserved(conserved_, cq, header.str(), cycle);
+    // the first report, at the first cycle of the run
+    openTextTable(cq, header.str(), restart_status != 0, FirstCycle(),
+                  /*writtenAgain=*/true);
+    conserved_.open(cq, std::ios::app);
+    conserved_ << std::left << std::scientific << std::setprecision(6);
   }
-  conserved_ << std::setw(8) << cycle;
+  conserved_ << std::setw(7) << cycle << ' ';
   columns([&](const char*, double value, int = -1) {
     conserved_ << std::setw(width) << value;
   });
@@ -3275,8 +3176,7 @@ double c_Solver::WritePlanetDiagnostics(int cycle, bool closeInterval) {
     my_file << '\n';
     my_file.close();
     if (!my_file)
-      throw std::runtime_error("Cannot append planet diagnostics to " +
-                               planetDiagFile);
+      eprintf("Cannot append planet diagnostics to %s", planetDiagFile.c_str());
   }
   return residual;
 #else
@@ -3316,8 +3216,10 @@ void c_Solver::WriteVelocityDistribution(int cycle) {
 }
 
 /**
- * @brief Finalize output backends, optionally write the last restart, and free
- * CUDA state.
+ * @brief Finalize output backends and free CUDA state.
+ *
+ * The outputs of the last cycle, the final checkpoint among them, are
+ * written before, by WriteOutput(LastCycle()).
  */
 void c_Solver::Finalize() {
   profiling::Range range(profiling::Region::Finalize);
@@ -3325,28 +3227,13 @@ void c_Solver::Finalize() {
 #if IPIC3D_COMPILE_DISK_OUTPUT
   pclNumCSV.close();
 
-  const int resumeCycle = LastCycle();
-  const bool finalCheckpoint = ioManager && ioManager->needsFinalCheckpoint();
-  double planetCharge = 0.0;
-  if (finalCheckpoint || planetDiagCyclesAccumulated > 0) {
-    profiling::Range diagnostics(profiling::Region::Diagnostics);
-    planetCharge = WritePlanetDiagnostics(resumeCycle, true);
-  }
-
-  // The last samples of the probes, in their files before the last
-  // checkpoint is; the probes end before MPI, the GPU streams and the events
+  // The last samples of the probes in their files; the probes end before
+  // MPI, the GPU streams and the events
   for (std::unique_ptr<Probes>& probes : probes_)
     if (probes) {
       probes->flush();
       probes.reset();
     }
-
-  if (finalCheckpoint) {
-    copyOutputFields(fieldOutputArraysOf(col->getCheckpointConfig()));
-
-    outputCopyAsync(LastCycle() - 1, true);
-    submitCheckpoint(resumeCycle, planetCharge);
-  }
 
   if (ioManager) {
     profiling::Range output(profiling::Region::FinalizeOutput);
@@ -3356,20 +3243,6 @@ void c_Solver::Finalize() {
 
   profiling::Range device(profiling::Region::FinalizeDevice);
   deInitCUDA();
-}
-
-/**
- * @brief Sort the host particle SoA of every species by cell (serial
- * counting sort).
- *
- * This path is separate from the GPU cell sorter and only touches the host
- * ParticleSoAHost containers.  Not used: the GPU cell sort orders the
- * particles.
- */
-void c_Solver::sortParticles() {
-
-  for (int species_idx = 0; species_idx < ns; species_idx++)
-    particlesHost[species_idx]->sort_particles_serial();
 }
 
 [[gnu::cold, gnu::noinline]] void c_Solver::initCellSorter(int species) {
@@ -3425,10 +3298,8 @@ void c_Solver::pad_particle_capacities() {
     testpart[i]->padCapacities();
 }
 
-/**
- * @brief Return the first cycle after the current simulation window.
- */
-int c_Solver::LastCycle() { return (col->getNcycles() + first_cycle); }
+int c_Solver::FirstCycle() const { return col->firstCycle(); }
+int c_Solver::LastCycle() const { return col->lastCycle(); }
 
 // Each planetary species owns its RNG and communication buffer. Join all
 // sampling tasks before copying the appended particles to the device.
@@ -3475,9 +3346,7 @@ void c_Solver::injectExosphereParticles() {
         });
   }
 
-  for (size_t k = 0; k < exosphereTaskFutures.size(); ++k)
-    if (exosphereTaskFutures[k].valid())
-      awaitTask(exosphereTaskFutures[k], [&] {
-        return "exosphere injection of species " + std::to_string(first + k);
-      });
+  for (auto& task : exosphereTaskFutures)
+    if (task.valid())
+      awaitTask(task);
 }

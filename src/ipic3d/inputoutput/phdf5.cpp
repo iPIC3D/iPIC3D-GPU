@@ -38,8 +38,9 @@ std::array<hsize_t, 3> h5shape(const std::array<int, 3>& shape) {
 
 void ParallelHdf5Writer::write(int cycle) {
   std::ostringstream path;
-  path << col_.getSaveDirName() << "/" << col_.getSimName() << "_"
-       << std::setfill('0') << std::setw(5) << cycle << ".h5";
+  path << cycleFilePrefix(col_.getSaveDirName(), col_.getSimName())
+       << std::setfill('0') << std::setw(kParallelHdf5CycleWidth) << cycle
+       << kParallelHdf5Extension;
   const auto filename = path.str();
   auto check = [&](auto result, const char* operation) {
     if (result < 0)

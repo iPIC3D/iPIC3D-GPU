@@ -34,6 +34,18 @@ inline constexpr bool kBuildHasAdios2 = true;
 inline constexpr bool kBuildHasAdios2 = false;
 #endif
 
+// The field outputs of one file per cycle, in the output folder:
+// <simulation>_<tag>_<cycle>.vtk and <simulation>_<cycle, 5 digits>.h5
+// (parallel HDF5). A restart removes those of the cycles after its first
+// (removeCycleFilesAfter).
+inline constexpr const char* kVtkExtension = ".vtk";
+inline constexpr const char* kParallelHdf5Extension = ".h5";
+inline constexpr int kParallelHdf5CycleWidth = 5;
+inline std::string cycleFilePrefix(const std::string& folder,
+                                   const std::string& simulation) {
+  return folder + "/" + simulation + "_";
+}
+
 // A serial BP5 engine per rank. Check the index and payloads before
 // opening a checkpoint so ADIOS2 does not wait for a missing writer.
 inline constexpr char kAdiosEngine[] = "BP5";

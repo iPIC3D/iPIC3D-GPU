@@ -4,11 +4,13 @@
 /**
  * @file restartOutputFiles.h
  * @brief The serial-HDF5 output files of a run (proc<rank>.hdf and
- * settings.hdf, OutputWrapperFPP) on a restart in its folder: the datasets of
- * the cycles the restart writes again are removed, so that each file holds
- * one history; files of another decomposition (a remapped restart) are
- * recognised, to be kept aside (keepAside).
+ * settings.hdf, OutputWrapperFPP) on a restart in its folder: the datasets
+ * after the last cycle kept are removed (lastCycleKept, outputPrepare.h), so
+ * that each file holds one history; files of another decomposition (a
+ * remapped restart) are recognised, to be kept aside (keepAside).
  */
+
+#include "outputPrepare.h" // RankFiles, lastCycleKept
 
 #include <array>
 #include <optional>
@@ -47,9 +49,8 @@ struct RankTopology {
   }
 };
 
-/** The output files proc<rank>.hdf in folder, by rank. */
-std::vector<std::pair<int, std::string>>
-rankOutputFiles(const std::string& folder);
+/** The output files of the ranks, proc<rank>.hdf. */
+inline constexpr RankFiles kRankOutputFiles{"proc", ".hdf"};
 
 /** Whether the output file at path was written by the rank at topology (its
  *  /topology datasets; no neighbour, MPI_PROC_NULL, counts as any negative
@@ -64,11 +65,14 @@ std::optional<bool> writtenAt(const std::string& path,
 std::optional<bool> sameDecomposition(const std::string& path, int xlen,
                                       int ylen, int zlen);
 
-/** Remove from the HDF5 file at path every dataset cycle_<N> with N >=
- *  firstCycle, in whatever group (a group cycle_<N> with what it holds):
- *  the outputs a restart from firstCycle writes again. HDF5 may keep the
- *  space they took (h5repack frees it).
+/** Remove from the HDF5 file at path the datasets cycle_<N> (a group
+ *  cycle_<N> with what it holds) after the last cycle that a restart from
+ *  firstCycle keeps (lastCycleKept): from firstCycle on in the top-level
+ *  groups of writtenAgain, whose outputs the restart writes at firstCycle;
+ *  after firstCycle in the other groups. HDF5 may keep the space they took
+ *  (h5repack frees it).
  *  @return how many, -1 if the file cannot be opened or a removal fails. */
-int removeCyclesFrom(const std::string& path, int firstCycle);
+int removeCyclesAfter(const std::string& path, int firstCycle,
+                      const std::vector<std::string>& writtenAgain);
 
 #endif // RESTART_OUTPUT_FILES_H

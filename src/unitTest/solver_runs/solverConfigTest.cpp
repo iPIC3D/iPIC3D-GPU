@@ -132,6 +132,26 @@ void testExosphere(ConfigFile input) {
   }
 }
 
+/** The cycles of the outputs of a run of 7 cycles: the multiples of their
+ *  interval and the first and last cycles; a checkpoint at the last cycle
+ *  only as the final one (CallFinalize). */
+void testOutputCycles(ConfigFile input) {
+  input.add("ncycles", 7);
+  input.add("DiagnosticsOutputCycle", 5);
+  input.add("RestartOutputCycle", 7);
+  input.add("CallFinalize", 0);
+  const Collective col(input);
+  check(col.firstCycle() == 0 && col.lastCycle() == 7 && col.outputDue(0, 5) &&
+            col.outputDue(5, 5) && col.outputDue(7, 5) &&
+            !col.outputDue(6, 5) && !col.outputDue(7, 0),
+        "an output at the multiples of its interval, the first and the last "
+        "cycle");
+  check(col.diagnostics_due(7) && !col.diagnostics_due(6),
+        "energy diagnostics at the last cycle");
+  check(col.checkpointDue(0) && !col.checkpointDue(7),
+        "no checkpoint at the last cycle without CallFinalize");
+}
+
 void testGridStorage() {
   // Exercise the arithmetic without allocating the large grids.
   static_assert(!CellSort::supports(0) && CellSort::supports(4194304) &&
@@ -537,6 +557,7 @@ int main(int argc, char** argv) {
   testParticleStorage();
   testInjectionLimit();
   testExosphere(input);
+  testOutputCycles(input);
   testGridStorage();
   testRestartPlan();
   testCheckpointFallback();

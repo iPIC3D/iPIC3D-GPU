@@ -67,14 +67,14 @@ void AsyncOutput::submit(OutputLane lane, std::unique_ptr<OutputJob> job,
       setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), kWriterNiceness);
     });
   }
-  OutputJob* const writer = job.get();
-  std::shared_future<void> written =
-      thread->enqueue([writer] { writeJob(*writer); }).share();
-  pending_.push_back({lane, reads, std::move(job), std::move(written)});
-}
-
-void AsyncOutput::Pending::checkWriter() const {
-  awaitTask(written, [this] { return job->name(); });
+  // Own the job before the worker can start, even if growing the queue fails.
+  pending_.push_back({lane, reads, std::move(job), {}});
+  auto& pending = pending_.back();
+  OutputJob* const writer = pending.job.get();
+  pending.written = thread
+                        ->enqueueNamed([writer] { writeJob(*writer); },
+                                       [writer] { return writer->name(); })
+                        .share();
 }
 
 void AsyncOutput::poll() {
@@ -83,7 +83,7 @@ void AsyncOutput::poll() {
     if (front.written.wait_for(std::chrono::seconds(0)) !=
         std::future_status::ready)
       return;
-    front.checkWriter();
+    awaitTask(front.written);
     if (!front.job->finish(false))
       return;
     pending_.pop_front();
@@ -126,6 +126,6 @@ void AsyncOutput::drain() {
 void AsyncOutput::await(const Pending& entry) {
   profiling::Range range(profiling::Region::OutputWait);
   const auto start = std::chrono::steady_clock::now();
-  entry.checkWriter();
+  awaitTask(entry.written);
   waited_ += secondsSince(start);
 }

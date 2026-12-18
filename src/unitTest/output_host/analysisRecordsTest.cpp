@@ -27,8 +27,6 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -50,16 +48,6 @@ constexpr int kRecordCycles[] = {0, 10, 20, 30};
 constexpr std::size_t kFailedRecordBytes = kRecordHeaderBytes + 12;
 /** The components of the test fits of a GMM record. */
 constexpr int kTestComponents = 3;
-
-std::string read(const fs::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  return std::string((std::istreambuf_iterator<char>(in)),
-                     std::istreambuf_iterator<char>());
-}
-
-void write(const fs::path& path, const std::string& text) {
-  std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
-}
 
 void testKeepAside(const fs::path& dir) {
   const std::string json = (dir / "species_0.json").string();
@@ -177,25 +165,25 @@ void testRecordFile(const fs::path& dir) {
     return bytes;
   };
   const std::string all = read(bin);
-  dropRecordsFrom(bin, kMagic, 20);
+  dropRecordsAfter(bin, kMagic, 10);
   check(read(bin) == all.substr(0, before(20)),
-        "dropRecordsFrom: the records from the cycle on");
+        "dropRecordsAfter: the records after the cycle");
   // a record cut short at every byte, or of another magic
   const std::string next = expectedRecord(20),
                     other = expectedRecord(20, kOtherMagic);
   ok = true;
   for (size_t cut = 1; cut < next.size(); cut++) {
     write(bin, all.substr(0, before(20)) + next.substr(0, cut));
-    dropRecordsFrom(bin, kMagic, 100);
+    dropRecordsAfter(bin, kMagic, 100);
     ok &= read(bin) == all.substr(0, before(20));
   }
   write(bin, all.substr(0, before(20)) + other);
-  dropRecordsFrom(bin, kMagic, 100);
+  dropRecordsAfter(bin, kMagic, 100);
   ok &= read(bin) == all.substr(0, before(20));
-  dropRecordsFrom((dir / "missing.bin").string(), kMagic, 0);
+  dropRecordsAfter((dir / "missing.bin").string(), kMagic, 0);
   ok &= !fs::exists(dir / "missing.bin");
-  check(ok, "dropRecordsFrom: a record cut short at every byte or of another "
-            "magic dropped, a missing file left so");
+  check(ok, "dropRecordsAfter: a record cut short at every byte or of "
+            "another magic dropped, a missing file left so");
 
   // a restart: the same layout continues, another is kept aside
   write(bin, all);
@@ -227,10 +215,11 @@ void testRecordFile(const fs::path& dir) {
   check(ok, "RecordFile::open on a restart: another record format, and "
             "records without their description, kept aside");
 
-  // an analysis switched off: its records cut from the cycle on, a file of
-  // another magic (format or byte order) kept aside, not emptied
+  // an analysis switched off, which does not write the cycle again: its
+  // records cut after it, a file of another magic (format or byte order)
+  // kept aside, not emptied
   write(bin, all);
-  ok = !file.cut(stem, 20) && read(bin) == all.substr(0, before(20));
+  ok = !file.cut(stem, 20) && read(bin) == all.substr(0, before(30));
   write(bin, other + all);
   ok &= file.cut(stem, 20) && !fs::exists(bin) && !fs::exists(stem + ".json") &&
         read((dir / "subDomain0_test_before_cycle20.bin").string()) ==
@@ -238,7 +227,7 @@ void testRecordFile(const fs::path& dir) {
         fs::exists(dir / "subDomain0_test_before_cycle20.json");
   ok &= !file.cut((dir / "missing").string(), 0) &&
         !fs::exists(dir / "missing.bin");
-  check(ok, "RecordFile::cut: the records from the cycle on, a file of "
+  check(ok, "RecordFile::cut: the records after the cycle, a file of "
             "another magic kept aside, a missing one left so");
 }
 

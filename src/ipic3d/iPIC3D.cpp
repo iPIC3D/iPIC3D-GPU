@@ -47,7 +47,8 @@ struct Analysis {};
  * the cycle timer opens and times, from its start to the start of the next
  * (Timing::stage).
  */
-static void runCycle(c_Solver& KCode, Analysis& DA, Timing& timing, int i) {
+static void runCycle(c_Solver& KCode, Analysis& DA, Timing& timing, int i,
+                     int lastCycle) {
   using profiling::Region;
   if (KCode.get_myrank() == 0)
     printf(" ======= Cycle %d ======= \n", i);
@@ -115,21 +116,38 @@ static void runCycle(c_Solver& KCode, Analysis& DA, Timing& timing, int i) {
 #if IPIC3D_COMPILE_DISK_OUTPUT
   timing.stage(Region::ProbeCollect);
   KCode.CollectProbes(i);
-  // There is no future cycle after the final loop iteration.  Avoid
-  // predicting and copying output for a cycle that will never be written.
-  if (i + 1 < KCode.LastCycle()) {
+  // The final copy belongs to writeLastCycle, outside the timed loop.
+  if (i + 1 < lastCycle) {
     timing.stage(Region::OutputCopy);
-    KCode.outputCopyAsync(i); // copy output data for the next cycle
+    KCode.outputCopyAsync(i + 1);
   }
 #endif
 
   timing.endCycle();
 }
 
+#if IPIC3D_COMPILE_DISK_OUTPUT
+/** Output the final state without advancing it, even for a zero-step run. */
+static void writeLastCycle(c_Solver& KCode, Analysis& DA, int cycle) {
+  KCode.outputCopyAsync(cycle);
+  KCode.writeParticleNum(cycle);
+  DA.prepareAnalysis(cycle);
+  KCode.ScheduleHeatFlux(cycle);
+  DA.startAnalysis(cycle);
+  KCode.SampleProbes(cycle);
+  DA.waitForAnalysis();
+  KCode.SyncProbes(cycle);
+  KCode.CollectProbes(cycle);
+  // submitCheckpoint flushes the samples before publishing the checkpoint.
+  KCode.WriteOutput(cycle);
+}
+#endif
+
 /**
  * The time loop with the data analysis it runs: the analysis set-up, the
- * initial moments, the cycles and, on return, the release of the analysis
- * (its thread, GPU buffers and record files), before the finalisation.
+ * initial moments, the cycles, the outputs of the last cycle and, on return,
+ * the release of the analysis (its thread, GPU buffers and record files),
+ * before the finalisation.
  */
 static void runLoop(c_Solver& KCode, Timing& timing) {
 #if IPIC3D_COMPILE_DIAGNOSTIC_CALCULATIONS
@@ -146,11 +164,14 @@ static void runLoop(c_Solver& KCode, Timing& timing) {
   const int firstCycle = KCode.FirstCycle();
   const int lastCycle = KCode.LastCycle();
   for (int i = firstCycle; i < lastCycle; i++) {
-    runCycle(KCode, DA, timing, i);
+    runCycle(KCode, DA, timing, i, lastCycle);
     if (i == firstCycle && i + 1 < lastCycle)
       timing.startSteadyState();
   }
   timing.endLoop();
+#if IPIC3D_COMPILE_DISK_OUTPUT
+  writeLastCycle(KCode, DA, lastCycle);
+#endif
 }
 
 static int runSimulation(int argc, char** argv) {

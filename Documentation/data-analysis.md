@@ -2,7 +2,7 @@
 
 [Documentation index](../README.md#documentation)
 
-Every `DataAnalysisCycle` cycles, a host thread analyses the particles while the field solver runs, on a GPU stream of the lowest priority. All analyses are off by default. The [benchmark modes](building.md#benchmark-modes) run them without writing or leave them out.
+At the cycles of `DataAnalysisCycle` (see [When](output.md#output-keys)), a host thread analyses the particles while the field solver runs, on a GPU stream of the lowest priority. All analyses are off by default. The [benchmark modes](building.md#benchmark-modes) run them without writing or leave them out.
 
 | Analysis | Switch | Result |
 |---|---|---|
@@ -20,7 +20,7 @@ Check the `Data analysis` line and the macrocell sizes printed at startup: a mis
 
 | Key | Default | Description |
 |---|---|---|
-| `DataAnalysisCycle` | `50` | Analyse every N cycles; `0` disables all analyses |
+| `DataAnalysisCycle` | `50` | Analysis interval; `0` disables all analyses |
 | `DataAnalysisOutputDir` | `./` | Parent of `velocityHistogram/`, `velocityGMM/`, `macrocellSpectra/`, relative to the current directory (not inside `SaveDirName`) |
 
 ### Histograms
@@ -85,6 +85,6 @@ Read and plot them with the [post-processing scripts](tools.md#post-processing).
 ## Restarts
 
 - A **fresh start** empties the folder of each analysis that is on, files kept aside by earlier runs included, and keeps those of an earlier run (of all its ranks) for analyses that are off as `*_before_cycle0.*`, so that a restart neither cuts nor continues them.
-- A **restart** cuts the records from its first cycle on, and any record cut short, then appends. This also applies to an analysis switched off, and with every analysis off. A file of another record format is kept aside instead.
-- A restart onto **another decomposition** (the `topology` of the `.json`), or whose regions, macrocells or bins differ from the records, warns and keeps the files (on a remap, those of every rank of the earlier run) as `*_before_cycle<N>.*`, with `_2`, `_3`, ... if such a file exists, then starts them again. On a remap, the files of analyses switched off are left as they are.
+- A **restart** cuts the records from its first cycle on, and any record cut short, then appends ([the rule](output.md#restarts-and-existing-files)). Of an analysis switched off, it cuts the records after its first cycle, which it does not write again. A file of another record format is kept aside instead.
+- A restart onto **another decomposition** (the `topology` of the `.json`), or whose regions, macrocells or bins differ from the records, warns and keeps the files (on a remap, those of every rank of the earlier run) as `*_before_cycle<N>.*`, with `_2`, `_3`, ... if such a file exists, then starts them again. On a remap, the files of analyses switched off are cut like on the same decomposition.
 - The GMM records follow the histogram regions and are kept aside with them.

@@ -53,9 +53,10 @@ void reportError(const std::string& message) {
  * @brief The serial-HDF5 output files in folder (settings.hdf and every
  * proc<rank>.hdf; ownFile the one of this rank) before a restart from
  * firstCycle writes into them (collective). Of this decomposition: every
- * rank removes from its file the datasets of firstCycle and later, which
- * the restart writes again. Of another one (settings.hdf, a file of a rank
- * this run lacks, or the topology in a rank's file says so; a remapped
+ * rank removes from its file the datasets after the last cycle kept
+ * (removeCyclesAfter), firstCycle among them in the groups of writtenAgain,
+ * which the restart writes again. Of another one (settings.hdf, a file of a
+ * rank this run lacks, or the topology in a rank's file says so; a remapped
  * restart): rank 0 keeps all of them aside as *_before_cycle<firstCycle>,
  * and the run starts new files. A rank that cannot read or rewrite a file
  * the run would continue says so and every rank stops, none while it
@@ -63,7 +64,8 @@ void reportError(const std::string& message) {
  */
 void prepareRestartOutputs(const std::string& folder,
                            const std::string& ownFile, const VCtopology3D* vct,
-                           int firstCycle) {
+                           int firstCycle,
+                           const std::vector<std::string>& writtenAgain) {
   const MPI_Comm comm = MPIdata::get_PicGlobalComm();
   const bool rank0 = MPIdata::get_rank() == 0;
   const std::string settings = folder + "/settings.hdf";
@@ -78,15 +80,14 @@ void prepareRestartOutputs(const std::string& folder,
              .value_or(true))
       state = 2;
     files.push_back(settings);
-    for (const auto& [rank, path] : rankOutputFiles(folder)) {
+    for (const auto& [rank, path] : kRankOutputFiles.in(folder)) {
       if (rank >= vct->getNprocs())
         state = 2;
       files.push_back(path);
     }
   }
   const auto mine = RankTopology::from(*vct);
-  std::error_code error;
-  const bool ownExists = std::filesystem::exists(ownFile, error);
+  const bool ownExists = outputFileExists(ownFile);
   bool unreadable = false;
   if (ownExists) {
     const std::optional<bool> written = writtenAt(ownFile, mine);
@@ -119,7 +120,8 @@ void prepareRestartOutputs(const std::string& folder,
 
   // every rank ends its removal, its file closed, before any stops: a rank
   // stopped while it rewrites its file would leave it damaged
-  const int removed = ownExists ? removeCyclesFrom(ownFile, firstCycle) : 0;
+  const int removed =
+      ownExists ? removeCyclesAfter(ownFile, firstCycle, writtenAgain) : 0;
   if (removed < 0)
     reportError("cannot remove the datasets of cycle " +
                 std::to_string(firstCycle) + " and later from " + ownFile);
@@ -137,12 +139,10 @@ void prepareRestartOutputs(const std::string& folder,
 } // namespace
 #endif // NO_HDF5
 
-void OutputWrapperFPP::init_output_files(Collective* col, VCtopology3D* vct,
-                                         Grid3DCU* grid, EMfields3D* EMf,
-                                         ParticleSoAHost** part,
-                                         ParticleSoAHost** testpart,
-                                         bool outputFiles, bool restartFiles,
-                                         int firstCycle) {
+void OutputWrapperFPP::init_output_files(
+    Collective* col, VCtopology3D* vct, Grid3DCU* grid, EMfields3D* EMf,
+    ParticleSoAHost** part, ParticleSoAHost** testpart,
+    const std::vector<std::string>& outputGroups, bool restartFiles) {
 #ifndef NO_HDF5
   // The set-up of the HDF5 library here, on the main thread: the library
   // does it at its first call, with MPI calls in a parallel HDF5, and a
@@ -153,7 +153,8 @@ void OutputWrapperFPP::init_output_files(Collective* col, VCtopology3D* vct,
   const auto& saveDir = col->getSaveDirName();
   const auto& restartDir = col->getRestartDirName();
   const bool restarting = col->getRestart_status() != 0;
-  output_file = saveDir + "/proc" + std::to_string(cartesian_rank) + ".hdf";
+  const bool outputFiles = !outputGroups.empty();
+  output_file = kRankOutputFiles.path(saveDir, cartesian_rank);
 
   // Initialize the output (simulation results and restart file)
   hdf5_agent.set_simulation_pointers(EMf, grid, vct, col);
@@ -168,7 +169,8 @@ void OutputWrapperFPP::init_output_files(Collective* col, VCtopology3D* vct,
   if (outputFiles) {
     if (restarting) {
       // Read the old decomposition before replacing settings.hdf.
-      prepareRestartOutputs(saveDir, output_file, vct, firstCycle);
+      prepareRestartOutputs(saveDir, output_file, vct, col->firstCycle(),
+                            outputGroups);
       hdf5_agent.open_append(output_file);
     } else {
       hdf5_agent.open(output_file);

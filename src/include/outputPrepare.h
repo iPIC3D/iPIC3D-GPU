@@ -1,10 +1,13 @@
 #ifndef OUTPUT_PREPARE_H
 #define OUTPUT_PREPARE_H
 
+#include "parseNumber.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -16,11 +19,15 @@ inline constexpr std::size_t kRecordHeaderBytes = 32;
 inline constexpr std::size_t kRecordSizeOffset = 24;
 inline constexpr std::size_t kRecordAlignment = 8;
 
-/** The output folder at relativePath (from the current directory), created
- *  if missing, emptied (checkOutputFolder) or kept as it is
- *  (ensureOutputFolder); an error if it is not a folder. */
-void checkOutputFolder(const std::string& relativePath);
-void ensureOutputFolder(const std::string& relativePath);
+/** Rank zero prepares all run folders before opening any output. Fresh runs
+ *  empty each root once, restarts preserve the contents. A fresh run throws
+ *  runtime_error before it deletes anything when a folder holds the working
+ *  directory or the input file. */
+void prepareOutputFolders(const std::vector<std::string>& folders,
+                          const std::string& input, bool isRestart);
+/** Check an output before modifying it in place. A symlink could redirect
+ *  a restart's truncation to another run. */
+bool outputFileExists(const std::string& path);
 /** The content of a text file; "" if it cannot be read. */
 std::string readTextFile(const std::string& path);
 /** Write text as the file at path, replaced at once (written beside it, then
@@ -32,29 +39,89 @@ void replaceTextFile(const std::string& path, const std::string& text);
  *  same suffix for all (a JSON and its binary): records that a restart does
  *  not continue are kept, never overwritten. @return whether one existed. */
 bool keepAside(const std::vector<std::string>& paths, int cycle);
-/** The files in folder whose names match pattern, a regular expression
- *  whose first group is a rank (at most 9 digits, an int), as (rank, path)
- *  sorted by rank; none if folder is missing, filesystem_error if it cannot
- *  be listed. */
-std::vector<std::pair<int, std::string>>
-filesByRank(const std::string& folder, const std::string& pattern);
+/** Accept exactly the decimal spelling of a rank, probe, species or cycle.
+ *  Only parallel HDF5 pads the number to a minimum width. */
+inline bool parseOutputIndex(std::string_view token, int& value,
+                             std::size_t width = 1) {
+  return !token.empty() && token.size() >= width && token.front() != '-' &&
+         (token.size() == width || token.front() != '0') &&
+         iPic3D::parseNumber(token, value);
+}
+
+/** The files of the ranks in a folder, <folder>/<prefix><rank><extension>:
+ *  that of a rank (path), and those that exist, by rank (in). */
+struct RankFiles {
+  const char* prefix;
+  const char* extension;
+
+  std::string path(const std::string& folder, int rank) const {
+    return folder + "/" + prefix + std::to_string(rank) + extension;
+  }
+  std::vector<std::pair<int, std::string>> in(const std::string& folder) const;
+};
 /** The records file of a rank in folder, without its extension (.json,
  *  .bin): <folder>/subDomain<rank>_<name>. */
 std::string recordsStem(const std::string& folder, const std::string& name,
                         int rank);
-/** The records files (.json or .bin) in folder whose names without the
- *  extension match stemPattern, a regular expression whose first group is a
- *  number (filesByRank): their paths without the extension, by number, each
- *  once. */
+/** Paths of <prefix><number><suffix>.json or .bin, without extension,
+ *  sorted by number and listed once per pair. */
 std::vector<std::string> recordsStemsIn(const std::string& folder,
-                                        const std::string& stemPattern);
+                                        std::string_view prefix,
+                                        std::string_view suffix = {});
+/** The records files of every rank in folder (recordsStem), without their
+ *  extension, by rank. */
+std::vector<std::string> recordsStems(const std::string& folder,
+                                      const std::string& name);
 /** Keep aside (keepAside) the .json and the .bin of each of the records
  *  files stems (paths without the extension). @return how many had one. */
 int keepAsideRecords(const std::vector<std::string>& stems, int cycle);
-/** The same for the records files of every rank in folder (recordsStem).
+/** The same for the records files of every rank in folder (recordsStems).
  *  @return the ranks that had one. */
 int keepAsideRecords(const std::string& folder, const std::string& name,
                      int cycle);
+
+// ======= A restart in the folder of the run it continues =======
+/**
+ * A restart from cycle firstCycle continues the output files of the run it
+ * resumes, so that each holds one history. Before its first cycle it removes
+ * from a file what follows the last cycle kept: every later cycle (the rest
+ * of an abandoned run), and firstCycle itself where the restart writes it
+ * again, as every output that is on does at its first cycle
+ * (Collective::outputDue). Where it does not (an output that is off, the
+ * interval rows of PlanetBC.txt), what the earlier run wrote at firstCycle
+ * stays. A file that the restart cannot continue (other columns, layout,
+ * format or decomposition) is kept aside (keepAside) and starts again.
+ *
+ * Each kind of file has its cut after a cycle: cutTextTableAfter,
+ * dropRecordsAfter and removeCycleFilesAfter here, removeCyclesAfter for the
+ * serial-HDF5 rank files (restartOutputFiles.h), ADIOS2IO::cutParticleSteps
+ * for the ADIOS2 particle files.
+ */
+inline int lastCycleKept(int firstCycle, bool writtenAgain) {
+  return firstCycle - writtenAgain;
+}
+
+// ======= Text tables =======
+// A header line, then the rows in cycle order, each starting with its cycle;
+// the columns separated by commas when the header has one, by blanks
+// otherwise.
+/** The table at path with this header, ready to be appended to. A fresh
+ *  start creates it. A restart keeps its rows up to lastCycleKept
+ *  (cutTextTableAfter) or, when its header is another one (other columns),
+ *  keeps the file aside (keepAside), warns and starts it again. Throws
+ *  runtime_error if the file cannot be read or written. */
+void openTextTable(const std::string& path, const std::string& header,
+                   bool isRestart, int firstCycle, bool writtenAgain);
+/** Cut the table at path after its rows up to cycle last: before its first
+ *  row of a later cycle, cut short (no end of line) or of another number of
+ *  columns than its header. A header repeated among the rows (by a restart
+ *  of an earlier version) is kept. A missing file is left so. */
+void cutTextTableAfter(const std::string& path, int last);
+
+// ======= One file per cycle =======
+/** Remove later VTK and parallel HDF5 outputs matching cycleFilePrefix.
+ *  Return the number of files removed. */
+int removeCycleFilesAfter(const std::string& prefix, int last);
 
 // ======= Binary records of the data analysis =======
 /** A field of a record: its name, its numpy dtype and, for an array, its
@@ -98,7 +165,7 @@ std::string describeRecords(const std::string& members, std::uint32_t magic,
  * records of the cycles before are never written again, so a run that ends
  * during a write leaves them whole, followed at most by records of that
  * cycle and one cut short, which the readers skip and a restart drops
- * (dropRecordsFrom).
+ * (dropRecordsAfter).
  */
 class RecordFile {
 public:
@@ -107,10 +174,10 @@ public:
 
   /**
    * @brief Open the file and write its description: a fresh start creates
-   * it empty; a restart keeps its records before firstCycle
-   * (dropRecordsFrom), or, when the JSON on disk lacks a part of layout or a
-   * line of the record format of json (records of another layout, format or
-   * byte order), keeps both files aside and starts again.
+   * it empty; a restart, which writes firstCycle again, keeps its records
+   * before it (lastCycleKept), or, when the JSON on disk lacks a part of
+   * layout or a line of the record format of json (records of another
+   * layout, format or byte order), keeps both files aside and starts again.
    * @param json The description, written to <stem>.json.
    * @param layout Parts of json that records of this file need.
    * @return true when a restart kept the files aside
@@ -119,9 +186,9 @@ public:
             const std::vector<std::string>& layout, bool isRestart,
             int firstCycle);
 
-  /** Of an analysis switched off: cut the records of an earlier run from
-   *  firstCycle on, which the restart would have written again
-   *  (dropRecordsFrom); a file whose first word is not the magic (another
+  /** Of an output switched off, which a restart from firstCycle does not
+   *  write again: cut the records of an earlier run after firstCycle
+   *  (lastCycleKept); a file whose first word is not the magic (another
    *  format or byte order) is kept aside instead (keepAside).
    *  @return whether it was kept aside. */
   bool cut(const std::string& stem, int firstCycle) const;
@@ -161,10 +228,9 @@ private:
   std::size_t recordStart = 0;
 };
 
-/** Cut a records file before its first record of cycle firstCycle or
- *  later, cut short or of another magic: the records a restart writes again
- *  (a missing file is left so). */
-void dropRecordsFrom(const std::string& path, std::uint32_t magic,
-                     int firstCycle);
+/** Cut a records file after its records up to cycle last: before its first
+ *  record of a later cycle, cut short or of another magic (a missing file is
+ *  left so). */
+void dropRecordsAfter(const std::string& path, std::uint32_t magic, int last);
 
 #endif // OUTPUT_PREPARE_H

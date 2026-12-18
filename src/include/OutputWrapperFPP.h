@@ -46,16 +46,19 @@ private:
   string output_file;
 
 public:
-  /** With outputFiles (fields, particles or test particles in HDF5), also
-   *  start the output file of the rank and, on rank 0, settings.hdf; a
-   *  restart from firstCycle continues the files of its folder without
-   *  their datasets of firstCycle and later, which it writes again, or keeps
-   *  the files of another decomposition aside. With restartFiles (HDF5
-   *  checkpoints), rank 0 writes settings.hdf in the restart root too. */
+  /** With outputGroups (the top-level groups of the fields, particles or
+   *  test particles that the run writes in HDF5), also start the output file
+   *  of the rank and, on rank 0, settings.hdf; a restart continues the files
+   *  of its folder without the datasets after the last cycle it keeps
+   *  (removeCyclesAfter: its first cycle goes from these groups, which it
+   *  writes again), or keeps the files of another decomposition aside. With
+   *  restartFiles (HDF5 checkpoints), rank 0 writes settings.hdf in the
+   *  restart root too. */
   void init_output_files(Collective* col, VCtopology3D* vct, Grid3DCU* grid,
                          EMfields3D* EMf, ParticleSoAHost** part,
-                         ParticleSoAHost** testpart, bool outputFiles,
-                         bool restartFiles, int firstCycle);
+                         ParticleSoAHost** testpart,
+                         const std::vector<std::string>& outputGroups,
+                         bool restartFiles);
   /** The particle arrays of arrays of the given species at a cycle, from
    *  their views (the particles the output writes), into the output file of
    *  the rank. */

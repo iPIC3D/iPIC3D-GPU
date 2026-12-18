@@ -10,6 +10,7 @@
 #include "OutputTagConfig.h"
 #include "RestartSlotManager.h"
 #include "VCtopology3D.h"
+#include "outputPrepare.h"
 #include "restartOutputFiles.h"
 
 #include "adios2.h"
@@ -22,6 +23,44 @@ namespace ADIOS2IO {
 using namespace std;
 
 namespace {
+
+/** The particle files of the ranks, particle_<rank>.bp. */
+constexpr RankFiles kParticleFiles{"particle_", ".bp"};
+// BP5 keeps the first AppendAfterSteps steps when reopening for append.
+constexpr char kStepsKept[] = "AppendAfterSteps";
+
+/** The steps of the particle file at path, and how many of them, its first
+ *  ones, are of a cycle up to last (none without the file). */
+struct Steps {
+  size_t kept = 0, all = 0;
+};
+Steps stepsThrough(adios2::ADIOS& adios, const string& path, int last) {
+  Steps steps;
+  if (!outputFileExists(path))
+    return steps;
+  const string name = "ParticleSteps " + path;
+  auto io = adios.DeclareIO(name);
+  io.SetEngine(kAdiosEngine);
+  auto engine = io.Open(path, adios2::Mode::ReadRandomAccess);
+  // Closing a writer without a put (including a cut to zero) can leave
+  // one empty BP5 step. InquireVariable throws on an empty IO.
+  if (!io.AvailableVariables().empty()) {
+    auto cycle = io.InquireVariable<int>(RestartCheckpoint::adiosCycleName);
+    steps.all = engine.Steps();
+    if (!cycle || cycle.Steps() != steps.all)
+      throw std::runtime_error("Missing particle cycle labels in " + path);
+    vector<int> cycles;
+    cycle.SetStepSelection({0, steps.all});
+    engine.Get(cycle, cycles, adios2::Mode::Sync);
+    if (cycles.size() != steps.all)
+      throw std::runtime_error("Invalid particle cycle labels in " + path);
+    while (steps.kept < steps.all && cycles[steps.kept] <= last)
+      ++steps.kept;
+  }
+  engine.Close();
+  adios.RemoveIO(name);
+  return steps;
+}
 
 /** Build identity (BuildInfo.h) as attributes of every file written by io. */
 adios2::IO createOutput(adios2::ADIOS& adios, const string& name) {
@@ -111,11 +150,17 @@ void ADIOS2Manager::initOutputFiles(bool writeParticles, Collective* col_in,
   if (!writeParticles)
     return;
   ioParticle = createOutput(adios, "ParticleOutput");
-  const auto path = col->getSaveDirName() + "/particle_" +
-                    to_string(vct->getCartesian_rank()) + ".bp";
-  engineParticle = ioParticle.Open(path, col->getRestart_status() == 0
-                                             ? adios2::Mode::Write
-                                             : adios2::Mode::Append);
+  const auto path =
+      kParticleFiles.path(col->getSaveDirName(), vct->getCartesian_rank());
+  const bool restart = col->getRestart_status() != 0;
+  // a restart writes its first cycle again: the steps before it are kept
+  if (restart) {
+    const int last = lastCycleKept(col->firstCycle(), true);
+    ioParticle.SetParameter(kStepsKept,
+                            to_string(stepsThrough(adios, path, last).kept));
+  }
+  engineParticle = ioParticle.Open(path, restart ? adios2::Mode::Append
+                                                 : adios2::Mode::Write);
   particleOpen = true;
 }
 
@@ -170,6 +215,24 @@ void ADIOS2Manager::closeOutputFiles() {
   if (particleOpen) {
     engineParticle.Close();
     particleOpen = false;
+  }
+}
+
+void cutParticleSteps(const string& folder, int firstRank, int last) {
+  adios2::ADIOS adios;
+  for (const auto& [rank, path] : kParticleFiles.in(folder)) {
+    if (rank < firstRank)
+      continue;
+    const Steps steps = stepsThrough(adios, path, last);
+    if (steps.kept == steps.all)
+      continue;
+    // opened to append after the steps kept, and closed: the others go
+    const string name = "ParticleCut";
+    auto io = adios.DeclareIO(name);
+    io.SetEngine(kAdiosEngine);
+    io.SetParameter(kStepsKept, to_string(steps.kept));
+    io.Open(path, adios2::Mode::Append).Close();
+    adios.RemoveIO(name);
   }
 }
 

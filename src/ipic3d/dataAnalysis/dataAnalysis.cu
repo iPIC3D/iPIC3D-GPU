@@ -15,6 +15,7 @@
 #include "MPIdata.h"
 #include "Profiler.h"
 #include "VCtopology3D.h"
+#include "errors.h"
 #include "iPic3D.h"
 #include "outputPrepare.h"
 #include "rankRecords.h"
@@ -78,19 +79,6 @@ struct StreamDeleter {
 using OwnedStream =
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamDeleter>;
 
-/** Rank 0 prepares the folder shared by the ranks before they write in it
- *  (an error of rank 0 ends every rank, see MPIdata): emptied on a fresh
- *  run, kept on a restart. */
-void prepareSharedFolder(const std::string& path, int rank, bool isRestart) {
-  if (rank == 0) {
-    if (isRestart)
-      ensureOutputFolder(path);
-    else
-      checkOutputFolder(path);
-  }
-  MPI_Barrier(MPIdata::get_PicGlobalComm());
-}
-
 /** Rank 0 warns of the records files that the ranks kept aside, those of
  *  `kept` ranks by this one, which are why (collective). */
 void warnKeptAside(int kept, const std::string& folder, int firstCycle,
@@ -130,7 +118,7 @@ decompositionChanged(const std::vector<std::string>& descriptions,
                    "the analysis records on another decomposition (%s): in "
                    "those folders the records files of the analyses that run "
                    "are kept as *_before_cycle%d.* and start again, those of "
-                   "the others are left as they are.\n",
+                   "the others are cut after that cycle.\n",
                    current.c_str(), others.c_str(), firstCycle);
   }
   MPI_Bcast(differs.data(), (int)differs.size(), MPI_INT, 0,
@@ -150,7 +138,7 @@ public:
 
 private:
   c_Solver& solver;
-  const DataAnalysisInput input;
+  const DataAnalysisInput& input;
   std::vector<DataAnalysisInput::Species> activeSpecies;
   // the GPU work of the analyses, below the field solve it overlaps; null
   // when no analysis is on
@@ -183,10 +171,9 @@ private:
   // null when no analysis is on
   std::unique_ptr<ThreadPool> threadPool;
 
-  void openRecords(RecordFile& file, const char* folder,
-                   const std::string& name, const std::string& json,
-                   const std::vector<std::string>& layout, bool on,
-                   bool remapped);
+  void openRecords(RecordFile& file, const DataAnalysisInput::Output& output,
+                   const std::string& json,
+                   const std::vector<std::string>& layout, bool remapped);
   macrocell::MacrocellPartition macrocellsOf(const int size[3]) const;
   void analysisEntry(int cycle);
   void initialComponents(int species, const GMMFit* last,
@@ -201,33 +188,25 @@ dataAnalysisPipelineImpl::dataAnalysisPipelineImpl(c_Solver& KCode)
     : solver(KCode), input(KCode.col->getDataAnalysis()) {
   profiling::Range range(profiling::Region::AnalysisInit);
   const bool isRestart = solver.restart_status != 0;
-  const int firstCycle = solver.first_cycle;
-  // per folder (histograms, GMM, spectra): whether its analysis runs and, on
-  // a restart, whether its records come from another decomposition, which
-  // then start again, the old ones kept aside
-  const char* folders[3] = {DAConfig::HISTOGRAM_SUBDIR, DAConfig::GMM_SUBDIR,
-                            DAConfig::MACROCELL_SPECTRA_SUBDIR};
-  const char* names[3] = {"histograms", "gmm", "spectra"};
-  const bool any = input.any();
-  const bool on[3] = {any && input.velocityHistogram, any && input.gmm,
-                      any && input.velocitySpectra};
-  std::vector<int> remapped(3, 0);
-  if (DAConfig::DATA_ANALYSIS_OUTPUT && isRestart) {
-    std::vector<std::string> descriptions(3); // of an analysis off too
-    for (int f = 0; f < 3; f++)
-      descriptions[f] =
-          recordsStem(input.outputDir + folders[f], names[f], 0) + ".json";
-    remapped = decompositionChanged(descriptions, solver.vct, firstCycle);
-  }
-  if (any)
+  const int firstCycle = solver.FirstCycle();
+  if (input.any())
     initAnalyses();
 
   // the records files (of an analysis off: those of an earlier run kept
   // aside or cut, openRecords)
   if constexpr (DAConfig::DATA_ANALYSIS_OUTPUT) {
+    const auto outputs = input.outputs();
+    std::vector<int> remapped(outputs.size(), 0);
+    if (isRestart) {
+      std::vector<std::string> descriptions;
+      for (const auto& output : outputs)
+        descriptions.push_back(recordsStem(output.folder, output.name, 0) +
+                               ".json");
+      remapped = decompositionChanged(descriptions, solver.vct, firstCycle);
+    }
     const std::string rank = rankDescription(solver.myrank, solver.vct);
-    RecordFile* files[3] = {&histogramRecords, &gmmRecords, &spectraRecords};
-    for (int f = 0; f < 3; f++) {
+    RecordFile* files[] = {&histogramRecords, &gmmRecords, &spectraRecords};
+    for (size_t f = 0; f < outputs.size(); f++) {
       std::vector<std::string> layout;
       std::string json;
       if (f == 0 && histograms)
@@ -237,8 +216,7 @@ dataAnalysisPipelineImpl::dataAnalysisPipelineImpl(c_Solver& KCode)
         json = describeGMMRecords(rank + layout[0]);
       } else if (f == 2 && macrocellHist)
         json = macrocellHist->describe(rank, layout);
-      openRecords(*files[f], folders[f], names[f], json, layout, on[f],
-                  remapped[f]);
+      openRecords(*files[f], outputs[f], json, layout, remapped[f]);
     }
   }
 }
@@ -322,24 +300,22 @@ void dataAnalysisPipelineImpl::initAnalyses() {
 
 /**
  * @brief The records file of an analysis of this rank,
- * <folder>subDomain<rank>_<name>.bin, described by its .json: rank 0
- * prepares the folder, and on a restart onto another decomposition
- * (remapped) keeps aside the records of every rank of the earlier run first;
- * the file is opened (RecordFile::open), described by json. Of an analysis
+ * <folder>/subDomain<rank>_<name>.bin, described by its .json. On a restart
+ * onto another decomposition (remapped) rank 0 keeps aside the records
+ * of every rank of the earlier run first. Of an analysis
  * that is off (on false), the records of an earlier run, of all its ranks,
  * are kept aside by rank 0 on a fresh start (a restart of this run would cut
- * or continue them), and cut from the first cycle on by a restart on the
- * same decomposition (another format kept aside). Rank 0 warns of the files
- * kept aside. Collective.
+ * or continue them), and cut by rank 0 after the first cycle of a restart,
+ * which does not write it again (another format kept aside). Rank 0 warns
+ * of the files kept aside. Collective.
  */
 void dataAnalysisPipelineImpl::openRecords(
-    RecordFile& file, const char* folder, const std::string& name,
-    const std::string& json, const std::vector<std::string>& layout, bool on,
+    RecordFile& file, const DataAnalysisInput::Output& output,
+    const std::string& json, const std::vector<std::string>& layout,
     bool remapped) {
   const bool isRestart = solver.restart_status != 0;
-  const int firstCycle = solver.first_cycle;
-  const std::string path = input.outputDir + folder;
-  const std::string stem = recordsStem(path, name, solver.myrank);
+  const int firstCycle = solver.FirstCycle();
+  const auto& [path, name, on] = output;
   if (!on) {
     if (!isRestart) // rank 0, for every rank of the earlier run
       warnKeptAside(
@@ -347,14 +323,22 @@ void dataAnalysisPipelineImpl::openRecords(
           path, firstCycle,
           "are of an earlier run, whose analysis this fresh start "
           "does not run");
-    else if (!remapped)
-      warnKeptAside(file.cut(stem, firstCycle), path, firstCycle,
+    else { // rank 0 too: the earlier run may have had other ranks
+      int aside = 0;
+      if (solver.myrank == 0)
+        for (const std::string& written : recordsStems(path, name))
+          aside += file.cut(written, firstCycle);
+      warnKeptAside(aside, path, firstCycle,
                     "have another record format than this build");
+    }
     return;
   }
-  if (remapped && solver.myrank == 0) // before any rank writes
-    keepAsideRecords(path, name, firstCycle);
-  prepareSharedFolder(path, solver.myrank, isRestart);
+  if (remapped) {
+    if (solver.myrank == 0)
+      keepAsideRecords(path, name, firstCycle);
+    MPI_Barrier(MPIdata::get_PicGlobalComm());
+  }
+  const std::string stem = recordsStem(path, name, solver.myrank);
   const bool keptAside =
       file.open(stem, json, layout, isRestart && !remapped, firstCycle);
   if (isRestart)
@@ -589,7 +573,7 @@ void dataAnalysisPipelineImpl::analysisEntry(int cycle) {
 /** Prepare cell ranges before scheduling heat flux and analysis. Spectra
  *  also need the magnetic field updated by the last CalculateB. */
 void dataAnalysisPipelineImpl::prepareAnalysis(int cycle) {
-  if (!input.runsAt(cycle))
+  if (!solver.col->analysisDue(cycle))
     return;
   for (const auto& species : activeSpecies)
     if (species.requiresSort)
@@ -600,10 +584,8 @@ void dataAnalysisPipelineImpl::prepareAnalysis(int cycle) {
 
 void dataAnalysisPipelineImpl::startAnalysis(int cycle) {
   if (analysisFuture.valid()) // its error would be lost, its reads go on
-    throw std::logic_error("startAnalysis: the analysis of cycle " +
-                           std::to_string(analysisCycle) +
-                           " was not waited for");
-  if (!input.runsAt(cycle))
+    eprintf("Still waiting for the analysis of cycle %d", analysisCycle);
+  if (!solver.col->analysisDue(cycle))
     return;
 
   if (MPIdata::get_rank() == 0)
@@ -624,9 +606,7 @@ void dataAnalysisPipelineImpl::startAnalysis(int cycle) {
  *  thrown again here, on the main thread. */
 void dataAnalysisPipelineImpl::waitForAnalysis() {
   if (analysisFuture.valid())
-    awaitTask(analysisFuture, [this] {
-      return "data analysis of cycle " + std::to_string(analysisCycle);
-    });
+    awaitTask(analysisFuture);
 }
 
 dataAnalysisPipeline::dataAnalysisPipeline(iPic3D::c_Solver& KCode)

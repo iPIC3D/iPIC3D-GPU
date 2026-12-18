@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 class ThreadPool {
@@ -61,6 +62,19 @@ public:
     return res;
   }
 
+  /** Deferred writes may fail several cycles before their result is read.
+   * Add the job name on the writer thread, only on failure. */
+  template <class F, class Name> auto enqueueNamed(F task, Name name) {
+    return enqueue(
+        [task = std::move(task), name = std::move(name)]() -> decltype(auto) {
+          try {
+            return task();
+          } catch (const std::exception& error) {
+            throw std::runtime_error(std::string(name()) + ": " + error.what());
+          }
+        });
+  }
+
   ~ThreadPool() {
     {
       std::unique_lock<std::mutex> lock(queueMutex);
@@ -83,26 +97,13 @@ private:
   std::atomic<bool> stop;
 };
 
-/**
- * Propagate a task failure to the waiting thread with its context. Pass a
- * label or a callable to avoid formatting species, cycle or job names on
- * successful waits. The callable runs synchronously, only on failure.
- */
-template <typename Future, typename Task>
-auto awaitTask(Future& future, const Task& task) -> decltype(future.get()) {
-  try {
+/** Join tasks directly. A worker failure propagates to the MPI
+ * thread through get(), with no local handler in the solver loops. */
+template <typename Future> decltype(auto) awaitTask(Future& future) {
 #if defined(IPIC3D_TIME_RANKS)
-    profiling::ActivityTimer wait(profiling::HostActivity::TaskWait);
+  profiling::ActivityTimer wait(profiling::HostActivity::TaskWait);
 #endif
-    return future.get();
-  } catch (const std::exception& error) {
-    std::string message;
-    if constexpr (std::is_invocable_v<const Task&>)
-      message = task();
-    else
-      message = task;
-    throw std::runtime_error(message.append(": ").append(error.what()));
-  }
+  return future.get();
 }
 
 #endif // THREAD_POOL_HPP

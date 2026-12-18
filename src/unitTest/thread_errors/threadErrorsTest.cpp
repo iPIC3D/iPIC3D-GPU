@@ -108,11 +108,11 @@ void raise(const std::string& kind) {
       described = true;
       return "test task";
     };
-    auto success = pool.enqueue([] { return 42; });
-    if (awaitTask(success, name) != 42 || described)
+    auto success = pool.enqueueNamed([] { return 42; }, name);
+    if (awaitTask(success) != 42 || described)
       throw std::runtime_error("successful wait formatted an error");
-    auto failure = pool.enqueue(fail);
-    awaitTask(failure, name);
+    auto failure = pool.enqueueNamed(fail, name);
+    awaitTask(failure);
   } else if (kind == "status") {
     if (fcmp(std::numeric_limits<double>::quiet_NaN(), 1., 0.) == 0 ||
         fcmp(1., 1.25, 0.25) != 0)

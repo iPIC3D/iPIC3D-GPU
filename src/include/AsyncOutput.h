@@ -35,7 +35,8 @@ enum class OutputLane { Hdf5, Adios2, Probes, Count };
 class OutputJob {
 public:
   virtual ~OutputJob() = default;
-  /** What is written, for error messages. */
+  /** What is written, for the error message: called on the writer thread if
+   *  write() fails, before the buffers are released. */
   virtual std::string name() const = 0;
   /** Writes to disk, on the job's lane: no MPI call. */
   virtual void write() = 0;
@@ -98,7 +99,6 @@ private:
     HostBuffers reads;
     std::unique_ptr<OutputJob> job;
     std::shared_future<void> written;
-    void checkWriter() const;
   };
 
   /** Waits until the job of entry has written, timed; its error is thrown

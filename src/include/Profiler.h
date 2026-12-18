@@ -129,14 +129,14 @@ enum class Region : std::uint8_t {
   InitialMoments,   ///< moments of the initial particles (CalculateMoments)
   SteadyState,      ///< the cycles after the warm-up (first) cycle
   Cycle,            ///< one cycle of the time loop, indexed by its number
-  Finalize,         ///< final diagnostics and checkpoint, output, GPU release
+  Finalize,         ///< last probe samples, output files closed, GPU release
   FinalizeOutput,   ///< deferred outputs completed, output files closed
   FinalizeDevice,   ///< GPU arrays, streams and events released (deInitCUDA)
 #if defined(IPIC3D_TIME_RANKS)
   Program,      ///< main thread through Finalize (per-rank report)
   Startup,      ///< initialization, analysis setup and initial moments
   CycleLoop,    ///< all cycles, including loop boundaries
-  Finalization, ///< analysis teardown and c_Solver::Finalize
+  Finalization, ///< last-cycle outputs, analysis teardown, c_Solver::Finalize
 #endif
   // ---- the stages of a cycle, in loop order, opened in turn by the cycle
   //      timer (Timing::stage, runCycle in iPIC3D.cpp): kept together, from

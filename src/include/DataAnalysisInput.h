@@ -1,6 +1,7 @@
 #ifndef DATA_ANALYSIS_INPUT_H
 #define DATA_ANALYSIS_INPUT_H
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -117,13 +118,25 @@ struct DataAnalysisInput {
             (histogram && histogramMacrocells) || spectra};
   }
 
-  /** True when an analysis runs at some cycle. */
+  /** True when an analysis runs at some cycle, those of
+   *  Collective::analysisDue. */
   bool any() const {
     return cycle > 0 && (velocityHistogram || velocitySpectra);
   }
-  /** True when the analyses run at this cycle. */
-  bool runsAt(int cycleNumber) const {
-    return any() && cycleNumber % cycle == 0;
+
+  /** Folder preparation and record writers must agree, including when
+   *  an analysis is off and a restart only trims its existing records. */
+  struct Output {
+    std::string folder;
+    const char* name;
+    bool on;
+  };
+  std::array<Output, 3> outputs() const {
+    return {{{outputDir + "velocityHistogram", "histograms",
+              any() && velocityHistogram},
+             {outputDir + "velocityGMM", "gmm", any() && gmm},
+             {outputDir + "macrocellSpectra", "spectra",
+              any() && velocitySpectra}}};
   }
 };
 

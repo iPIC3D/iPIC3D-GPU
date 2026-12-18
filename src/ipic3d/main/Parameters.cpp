@@ -78,5 +78,3 @@ bool Parameters::get_USING_AOS() { return USING_AOS; }
 // bool Parameters::get_SORTING_PARTICLES() { return true; }
 // bool Parameters::get_SORTING_SOA() { return true; }
 // bool Parameters::get_USING_AOS() { return true; }
-//
-bool Parameters::get_doWriteOutput() { return true; }

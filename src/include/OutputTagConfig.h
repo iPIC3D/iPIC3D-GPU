@@ -17,6 +17,20 @@
 /** The factor of the charge densities (rho) in the field output and in the
  *  probes: they are written times 4 pi, with these digits of pi. */
 inline constexpr double kOutputDensityScale = 4 * 3.1415926535897;
+/** The groups at the top of a serial-HDF5 rank file that hold the outputs of
+ *  the cycles (datasets cycle_<N>): the field quantities, the moments, the
+ *  particles and the test particles. */
+inline constexpr const char* kHdf5FieldsGroup = "fields";
+inline constexpr const char* kHdf5MomentsGroup = "moments";
+inline constexpr const char* kHdf5ParticlesGroup = "particles";
+inline constexpr const char* kHdf5TestParticlesGroup = "testparticles";
+
+inline constexpr std::string_view kHdf5CyclePrefix = "cycle_";
+inline std::string hdf5CycleSuffix(int cycle) {
+  return "/" + std::string(kHdf5CyclePrefix) + std::to_string(cycle);
+}
+
+inline constexpr std::string_view kTotalSuffix = "_tot";
 
 struct MomentSelection {
   std::set<int> species;
@@ -43,7 +57,7 @@ struct OutputVariable {
   std::string suffix(const char* separator = "") const {
     if (species >= 0)
       return separator + std::to_string(species);
-    return isField() ? "" : "_tot";
+    return isField() ? std::string{} : std::string(kTotalSuffix);
   }
   // The checkpoint reader and both dataset writers use these exact paths.
   std::string componentName(int axis) const {
@@ -55,14 +69,16 @@ struct OutputVariable {
     return key;
   }
   std::string serialPath(int axis, int cycle) const {
-    std::string path = isField() ? "/fields/" : "/moments/";
+    std::string path = "/";
+    path += isField() ? kHdf5FieldsGroup : kHdf5MomentsGroup;
+    path += "/";
     if (species >= 0)
       path += "species_" + std::to_string(species) + "/";
     path += componentName(axis);
     if (species < 0 &&
         (kind == Quantity::Pressure || kind == Quantity::HeatFlux))
       path += suffix();
-    return path + "/cycle_" + std::to_string(cycle);
+    return path + hdf5CycleSuffix(cycle);
   }
   std::string adiosName(int axis) const {
     std::string key = componentName(axis);
@@ -119,10 +135,11 @@ struct OutputTagConfig {
     return std::any_of(heatFlux.begin(), heatFlux.end(),
                        [](const auto& q) { return q.any(); });
   }
-  bool any() const {
-    return writeB || writeE || current.any() || rho.any() ||
-           needsAnyPressure() || needsAnyHeatFlux();
+  bool anyMoments() const {
+    return current.any() || rho.any() || needsAnyPressure() ||
+           needsAnyHeatFlux();
   }
+  bool any() const { return writeB || writeE || anyMoments(); }
 
   // All writers and VTK buffer sizing traverse this exact sequence. A tensor
   // total sums all species regardless of which individual species are output.
@@ -147,27 +164,29 @@ struct OutputTagConfig {
   }
 };
 
-/** Split off the optional species or total suffix once, then apply it to a
- *  single quantity or a whole tensor. Unknown names are reported by the caller.
- */
+/** Input tags and VTK filenames share the species and total suffixes. */
+inline std::string_view splitMomentSuffix(std::string_view& name) {
+  auto end = name.size();
+  if (end >= kTotalSuffix.size() &&
+      name.substr(end - kTotalSuffix.size()) == kTotalSuffix)
+    end -= kTotalSuffix.size();
+  else
+    while (end && name[end - 1] >= '0' && name[end - 1] <= '9')
+      --end;
+  const auto suffix = name.substr(end);
+  name = name.substr(0, end);
+  return suffix;
+}
+
+/** Apply the selection to a single quantity or a whole tensor. */
 inline bool parseMomentToken(const std::string& tok, int ns,
                              OutputTagConfig& cfg) {
   std::string_view name(tok);
-  const bool total = name.size() >= 4 && name.substr(name.size() - 4) == "_tot";
+  const auto suffix = splitMomentSuffix(name);
+  const bool total = suffix == kTotalSuffix;
   int species = -1;
-  bool invalid = false;
-  if (total) {
-    name.remove_suffix(4);
-  } else {
-    auto end = name.size();
-    while (end && name[end - 1] >= '0' && name[end - 1] <= '9')
-      --end;
-    if (end < name.size()) {
-      invalid =
-          !iPic3D::parseNumber(name.substr(end), species) || species >= ns;
-      name = name.substr(0, end);
-    }
-  }
+  const bool invalid = !total && !suffix.empty() &&
+                       (!iPic3D::parseNumber(suffix, species) || species >= ns);
 
   auto select = [&](MomentSelection& selection) {
     if (invalid)
@@ -285,10 +304,10 @@ struct ParticleDatasets {
   }
 
   static ParticleDatasets hdf5(int species, int cycle, bool test = false) {
-    const char* group =
-        test ? "/testparticles/species_" : "/particles/species_";
-    return {group + std::to_string(species) + "/",
-            "/cycle_" + std::to_string(cycle), "cell_offsets", "cell_counts"};
+    const char* group = test ? kHdf5TestParticlesGroup : kHdf5ParticlesGroup;
+    return {std::string("/") + group + "/species_" + std::to_string(species) +
+                "/",
+            hdf5CycleSuffix(cycle), "cell_offsets", "cell_counts"};
   }
   static ParticleDatasets adios(int species) {
     return {"part" + std::to_string(species), "", "CellOffsets", "CellCounts"};

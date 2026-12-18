@@ -7,6 +7,7 @@ set(OUTPUT_DIR ${PROJECT_ROOT}/src/ipic3d/inputoutput)
 
 add_executable(outputHostTest
                outputHostTest.cpp analysisRecordsTest.cpp asyncOutputTest.cpp
+               restartCutsTest.cpp
                ${OUTPUT_DIR}/outputPrepare.cpp ${OUTPUT_DIR}/gmmRecords.cpp
                ${OUTPUT_DIR}/sparseIndex.cpp ${OUTPUT_DIR}/AsyncOutput.cpp)
 target_compile_features(outputHostTest PRIVATE cxx_std_17)

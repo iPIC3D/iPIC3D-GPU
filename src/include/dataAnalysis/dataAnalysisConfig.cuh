@@ -33,11 +33,6 @@ inline size_t grownCapacity(size_t required,
   return required + std::min(required / 4, limit - required);
 }
 
-/** Output subfolders, inside DataAnalysisOutputDir. */
-inline constexpr const char* HISTOGRAM_SUBDIR = "velocityHistogram/";
-inline constexpr const char* GMM_SUBDIR = "velocityGMM/";
-inline constexpr const char* MACROCELL_SPECTRA_SUBDIR = "macrocellSpectra/";
-
 /** Weight of a particle in the velocity histograms and spectra: |q| times
  *  this. */
 inline constexpr double VELOCITY_WEIGHT_SCALE = 1e7;

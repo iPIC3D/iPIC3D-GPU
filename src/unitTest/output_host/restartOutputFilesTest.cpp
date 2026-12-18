@@ -1,11 +1,12 @@
 /**
  * @file restartOutputFilesTest.cpp
  * @brief The serial-HDF5 output files on a restart (restartOutputFiles):
- *        removeCyclesFrom removes the datasets cycle_<N> from the restart
- *        cycle on in every group and keeps the others; writtenAt and
+ *        removeCyclesAfter removes the datasets cycle_<N> after the last
+ *        cycle that a restart keeps in each group and keeps the others;
+ *        writtenAt and
  *        sameDecomposition recognise the topology of a rank's file and the
- *        decomposition of settings.hdf; rankOutputFiles lists the rank files
- *        of a folder. CPU only.
+ *        decomposition of settings.hdf; kRankOutputFiles lists the rank
+ *        files of a folder. CPU only.
  */
 
 #include "outputHostTest.h"
@@ -62,32 +63,45 @@ void testRemoveCycles(const fs::path& dir) {
     for (const char* path :
          {"/particles/species_0/x/cycle_0", "/particles/species_0/x/cycle_4",
           "/particles/species_0/x/cycle_8", "/particles/species_1/ID/cycle_4",
-          "/fields/Bx/cycle_12", "/moments/rho/cycle_3", "/notes/cycle_4x",
+          "/fields/Bx/cycle_4", "/fields/Bx/cycle_12", "/moments/rho/cycle_3",
+          "/notes/cycle_4x", "/notes/cycle_05", "/notes/cycle_+5",
+          "/notes/cycle_ 5", "/notes/cycle_4294967301",
           "/topology/cartesian_coord", "/other/cycle_9/cycle_10"})
       put(out.id, path, {1, 2, 3});
   }
-  check(removeCyclesFrom(file.string(), 4) == 5,
-        "removeCyclesFrom 4: the four datasets of cycles 4, 8 and 12, and the "
-        "group cycle_9 with the dataset cycle_10 in it");
+  // a restart from 4 that writes the particles again
+  check(removeCyclesAfter(file.string(), 4, {"particles"}) == 5,
+        "removeCyclesAfter 4: the two particle datasets of cycle 4, those of "
+        "cycles 8 and 12, and the group cycle_9 with the dataset cycle_10 in "
+        "it");
   check(!has(file, "/particles/species_0/x/cycle_4") &&
             !has(file, "/particles/species_0/x/cycle_8") &&
             !has(file, "/particles/species_1/ID/cycle_4") &&
             !has(file, "/fields/Bx/cycle_12") && !has(file, "/other/cycle_9"),
-        "removeCyclesFrom 4: those removed, in every group");
+        "removeCyclesAfter 4: the later cycles removed in every group, "
+        "cycle 4 in the group written again");
   check(has(file, "/particles/species_0/x/cycle_0") &&
+            has(file, "/fields/Bx/cycle_4") &&
             has(file, "/moments/rho/cycle_3") && has(file, "/notes/cycle_4x") &&
+            has(file, "/notes/cycle_05") && has(file, "/notes/cycle_+5") &&
+            has(file, "/notes/cycle_ 5") &&
+            has(file, "/notes/cycle_4294967301") &&
             has(file, "/topology/cartesian_coord"),
-        "removeCyclesFrom 4: the earlier cycles and the other datasets kept");
-  check(removeCyclesFrom(file.string(), 4) == 0,
-        "removeCyclesFrom again: nothing more");
+        "removeCyclesAfter 4: the earlier cycles, cycle 4 of a group not "
+        "written again and the other datasets kept");
+  check(removeCyclesAfter(file.string(), 4, {"particles"}) == 0 &&
+            removeCyclesAfter(file.string(), 4, {"fields", "particles"}) == 1 &&
+            !has(file, "/fields/Bx/cycle_4"),
+        "removeCyclesAfter again: nothing more, but cycle 4 of a group now "
+        "written again");
   // the failed open of the missing file not printed by HDF5 (it would be in
   // a run, before the run stops)
   H5E_auto2_t printer = nullptr;
   void* printerData = nullptr;
   H5Eget_auto2(H5E_DEFAULT, &printer, &printerData);
   H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
-  check(removeCyclesFrom((dir / "missing.hdf").string(), 0) == -1,
-        "removeCyclesFrom of a missing file: -1");
+  check(removeCyclesAfter((dir / "missing.hdf").string(), 0, {}) == -1,
+        "removeCyclesAfter of a missing file: -1");
   H5Eset_auto2(H5E_DEFAULT, printer, printerData);
 }
 
@@ -160,14 +174,18 @@ void testDecomposition(const fs::path& dir) {
 void testRankFiles(const fs::path& dir) {
   for (const char* name :
        {"proc0.hdf", "proc12.hdf", "proc3.hdf.bak", "procx.hdf", "settings.hdf",
-        "proc7_before_cycle4.hdf"})
+        "proc7_before_cycle4.hdf", "proc00.hdf", "proc-1.hdf", "proc+3.hdf",
+        "proc2147483647.hdf", "proc2147483648.hdf"})
     std::ofstream(dir / name).put('x');
   const std::vector<std::pair<int, std::string>> expected = {
-      {0, (dir / "proc0.hdf").string()}, {12, (dir / "proc12.hdf").string()}};
-  check(rankOutputFiles(dir.string()) == expected,
-        "rankOutputFiles: proc0.hdf and proc12.hdf, by rank");
-  check(rankOutputFiles((dir / "missing").string()).empty(),
-        "rankOutputFiles: a missing folder");
+      {0, (dir / "proc0.hdf").string()},
+      {12, (dir / "proc12.hdf").string()},
+      {2147483647, (dir / "proc2147483647.hdf").string()}};
+  check(kRankOutputFiles.in(dir.string()) == expected &&
+            kRankOutputFiles.path(dir.string(), 12) == expected[1].second,
+        "rank file names use unpadded nonnegative integers through INT_MAX");
+  check(kRankOutputFiles.in((dir / "missing").string()).empty(),
+        "kRankOutputFiles: a missing folder");
 }
 
 } // namespace

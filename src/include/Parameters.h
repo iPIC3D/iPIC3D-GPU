@@ -57,7 +57,6 @@ int get_multiple_of_vector_width_in_doubles();
 // blocksize and numblocks for use in BlockCommunicator
 int get_blockSize();
 int get_numBlocks();
-bool get_doWriteOutput();
 } // namespace Parameters
 
 #endif // PARAMETERS_H

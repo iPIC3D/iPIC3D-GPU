@@ -42,7 +42,9 @@ Add the GPU request your site needs, such as `--gpus-per-node=4`. With Cray MPIC
 
 ## Output folder
 
-`SaveDirName` and `RestartDirName` are relative to the current directory and created if missing. A **fresh run deletes the contents** of `SaveDirName`, of `RestartDirName` if it differs, and of the folder of each [data analysis](data-analysis.md#restarts) that is on. A restart keeps them and appends, see [what a restart does to the output](output.md#restarts-and-existing-files). The outputs are described in [Output](output.md).
+The solver creates missing output directories and resolves relative paths from the working directory. A **fresh run deletes the contents** of `SaveDirName`, `RestartDirName` and each enabled [data analysis](data-analysis.md#restarts) folder before opening any output files. These directories can coincide or be nested. A fresh run stops before cleanup if a directory contains the working directory or the input deck.
+
+A restart keeps the directories and [continues the output files from the checkpoint cycle](output.md#restarts-and-existing-files). Use a plain filename prefix for `SimulationName` and set the directory with `SaveDirName`. A restart stops if a table, binary record or rank file it needs to trim is a symbolic link.
 
 ## Build and run record
 

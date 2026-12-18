@@ -359,7 +359,7 @@ void testSamples(const Case& test, const std::string& folder) {
   }
   MPI_Barrier(MPI_COMM_WORLD);
 
-  bool dueOk = true, exchangesOk = true;
+  bool exchangesOk = true;
   calls = 0;
   countCalls = true;
   {
@@ -367,7 +367,6 @@ void testSamples(const Case& test, const std::string& folder) {
     Probes sampler(input, grid, comm, source.columns(),
                    {own, "", false, true, 0});
     exchangesOk = sampler.exchanges() == test.exchanges;
-    dueOk = sampler.due(0) && sampler.due(kCycle) && !sampler.due(kCycle + 1);
     for (int sample = 0; sample < kSamples; sample++) {
       const int cycle = sample * kCycle;
       const cudaEvent_t ready = source.fill(sample);
@@ -391,7 +390,7 @@ void testSamples(const Case& test, const std::string& folder) {
     format = format && fs::exists(probeStem(own, (int)id) + ".bin") &&
              fs::exists(probeStem(own, (int)id) + ".json");
   const std::string name = std::string(" (") + test.name + ")";
-  check(format && dueOk,
+  check(format,
         std::string("a file per probe, a record per sample") +
             (test.moving ? ", with where the probe is and its velocity" : "") +
             name);
@@ -623,7 +622,7 @@ void testFiles(const std::string& work) {
             read(files / "probes.json") == manifest,
         "records without probes.json are kept aside");
 
-  // a restart without probes: the samples from its first cycle on are cut
+  // a restart without probes: the samples after its first cycle are cut
   {
     ProbeWriter writer(false, {0, 2}, 2);
     for (int index = 0; index < 2; index++)
@@ -633,11 +632,13 @@ void testFiles(const std::string& work) {
       writer.add(cycle, 0.5 * cycle, data);
     writer.flush();
   }
+  fs::copy_file(files / "probe0.bin", files / "probe00.bin");
   cutProbeFiles(folder, 4);
   cutProbeFiles(work + "/none", 4); // no folder: nothing to cut
   const size_t record = sizeof(ProbeRecordHeader) + 2 * sizeof(double);
-  check(fs::file_size(files / "probe0.bin") == 4 * record &&
-            fs::file_size(files / "probe2.bin") == 4 * record,
+  check(fs::file_size(files / "probe0.bin") == 5 * record &&
+            fs::file_size(files / "probe00.bin") == 6 * record &&
+            fs::file_size(files / "probe2.bin") == 5 * record,
         "a restart without probes cuts the files of every probe");
 }
 

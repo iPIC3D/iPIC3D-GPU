@@ -27,6 +27,7 @@ endfunction()
 set(cheb "SolverType = Chebyshev")
 check_input("${cheb}\nChebyshevEigMin = 0\nChebyshevEigMax = 0.5" 1 "invalid Chebyshev interval")
 check_input("npcelx = 4 4 4 4.5" 1 "npcelx needs 4 values")
+check_input("SimulationName = ../old/run" 1 "SimulationName must be a nonempty filename prefix")
 # GCC 11's libstdc++ rejects this subnormal while parsing the qom list,
 # before the solver can check its reciprocal.
 check_input("qom = -64 1 -64 1e-310" 1 "finite reciprocal|qom needs 4 values")

@@ -124,7 +124,7 @@ VTKWriter::VTKWriter(Grid3DCU& grid, EMfields3D& fields, CollectiveIO& col,
       nonblocking_(col.getFieldBackend() == FieldBackend::NBCVTK),
       ns_(col.getNs()), nodes_(grid, col, topology) {
   const std::string prefix =
-      col.getSaveDirName() + "/" + col.getSimName() + "_";
+      cycleFilePrefix(col.getSaveDirName(), col.getSimName());
   std::size_t components = 0;
   col.getOutputConfig().forEach([&](OutputVariable v) {
     const std::string tag = v.name() + v.suffix();
@@ -201,7 +201,7 @@ void VTKWriter::writeVTK(Dataset& dataset, int cycle, Sample&& sample) {
 }
 
 void VTKWriter::prepareFile(Dataset& d, int cycle) {
-  const std::string path = d.prefix + std::to_string(cycle) + ".vtk";
+  const std::string path = d.prefix + std::to_string(cycle) + kVtkExtension;
   checkOutputMPI(MPI_File_open(topology_.getFieldComm(), path.c_str(),
                                MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL,
                                &d.file),

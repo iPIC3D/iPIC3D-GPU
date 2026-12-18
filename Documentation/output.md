@@ -22,7 +22,7 @@ Example for four species:
 
 ```text
 SaveDirName    = data            # output folder
-SimulationName = myrun           # prefix of VTK and parallel-HDF5 files
+SimulationName = myrun           # nonempty filename prefix without directory separators
 
 FieldWriteMethod = pvtk
 FieldOutputCycle = 100
@@ -56,7 +56,7 @@ DiagnosticsOutputCycle = 100
 | `TestPartOutputCycle` | `0` | [Test-particle](#test-particles) interval |
 | `ParaviewScriptPath` | empty | ParaView Catalyst script, with `USE_CATALYST` |
 
-**When.** An output of interval `N > 0` is written at the multiples of `N`, cycle 0 included; the field output also at the first cycle of a restart. `N <= 0` switches it off.
+**When.** Every output of an interval `N > 0` (fields and moments, particles, energy diagnostics, probes, [data analysis](data-analysis.md), test particles) is written at the multiples of `N`, cycle 0 included, and at the first and last cycles of a run. `N <= 0` switches it off. The last cycle is the state after the last loop cycle, which the final checkpoint also holds: cycle 1000 for a fresh run with `ncycles = 1000`; with `ncycles = 0` the first cycle is the last. At the last cycle E has not had the [∇·E correction](field-solver.md) of that cycle, which the next cycle or a restart applies.
 
 **What.** A tag joins tokens with `+`, and spaces around a token are ignored. An empty tag writes nothing. An unknown field or moment token, or one naming a species at or above `ns`, is ignored with a warning. An unknown particle token stops the run.
 
@@ -192,7 +192,7 @@ Fields are written on the global node grid `(nxc+1) × (nyc+1) × (nzc+1)`, exce
 | Energy diagnostics | text | `ConservedQuantities.txt` |
 | [Probes](#probes) | binary, JSON | In `probes/stationary` and `probes/moving`: `probe<id>.bin` with `.json`, `probes.json` |
 | Planet surface balance | text | `PlanetBC.txt`, see [Planet surface](boundary-conditions.md#planet-surface-dipole-dipole2d) |
-| Run record | text | `SimulationData.txt`, `particleNum<rank>.csv` (particles of each species, every cycle) |
+| Run record | text | `SimulationData.txt`, `particleNum<rank>.csv` (particles of each species at every cycle, the last included) |
 
 A species outside `ParticlesOutputSpecies` has no particle variables or datasets, and `ID` exists only for species with `TrackParticleID`.
 
@@ -215,15 +215,26 @@ Names of the field datasets:
 
 ## Restarts and existing files
 
-A restart appends to the files of the run it continues. It runs again from its checkpoint cycle, so it writes the outputs of that cycle and later again.
+A restart from cycle `N` continues the files of the run it resumes, so that each file holds one history. Before its first cycle it removes from every output file of that run:
 
-- **VTK and parallel-HDF5 files**, one per cycle, are overwritten.
-- **`particle_<rank>.bp`:** the repeated cycles are appended as further steps. The last step of a cycle is the one of the restart. This also holds on another decomposition, so a rank's file then holds steps of two subdomains.
-- **`SimulationData.txt`** is rewritten with the restart's record; `ConservedQuantities.txt` and `particleNum<rank>.csv` are appended to, see [Energy diagnostics](#energy-diagnostics).
-- **`proc<rank>.hdf`** is only opened when the resumed run writes serial HDF5 fields, particles or test particles. A disabled field schedule or an empty field and moment selection leaves existing rank files untouched if no other writer uses them. Serial HDF5 checkpoints can still write `settings.hdf` in `RestartDirName`. When the resumed run uses the rank files, the following rules apply.
-  - Before the first cycle, each rank removes its datasets `cycle_<N>` with `N` at or after the restart cycle, including those of outputs no longer written, so each file holds one history. To keep the earlier outputs, restart into another `SaveDirName`. HDF5 may keep the freed space (`h5repack` reclaims it).
-  - On another decomposition or periodicity, the files of the earlier run, `settings.hdf` included, are kept as `*_before_cycle<N>.hdf` (`_2`, `_3`, ... if such a file exists), new files start and rank 0 warns.
-  - A rank file the run would continue but cannot open or rewrite stops the run before the first cycle.
+- **what belongs to a cycle after `N`:** the remains of a run that went further, whether the restart writes that output or not;
+- **what it writes again at `N`:** an output that is on is due at the first cycle (see [When](#output-keys)), so its data of cycle `N` are replaced. An output that is off keeps what the earlier run wrote at `N`.
+
+A file that the restart cannot continue is kept as `*_before_cycle<N>*` (`_2`, `_3`, ... if such a file exists), a new one starts and the run warns. To keep everything the earlier run wrote, restart into another `SaveDirName`.
+
+| Files | Removed | Kept aside when |
+|---|---|---|
+| `ConservedQuantities.txt`, `particleNum<rank>.csv` | Rows | The columns differ |
+| `PlanetBC.txt` | Rows after `N`: the row `N` holds the interval up to `N − 1` and is not written again | The columns differ |
+| [Probes](#probes-on-a-restart) and [data-analysis](data-analysis.md#restarts) records | Records | Other probes, layout, record format or decomposition |
+| `proc<rank>.hdf` | Datasets `cycle_<N>`, those of `N` only in the groups written again (fields and moments, particles, test particles) | Another decomposition or periodicity, with `settings.hdf` |
+| VTK and parallel-HDF5 files, one per cycle | Files of the cycles after `N`; that of `N` is overwritten | |
+| `particle_<rank>.bp` | Steps | |
+
+- A file of a rank that the restart lacks is cut like the others.
+- A file that the run would continue but cannot read or cut stops the run before the first cycle.
+- HDF5 may keep the freed space (`h5repack` reclaims it). `proc<rank>.hdf` is created only when the run writes serial-HDF5 fields, particles or test particles; serial-HDF5 checkpoints write `settings.hdf` in `RestartDirName`.
+- `SimulationData.txt` is rewritten with the restart's record.
 
 ## Deferred writing
 
@@ -237,7 +248,7 @@ With `AsyncOutput = 1`, the particle outputs, checkpoints, `shdf5` field outputs
 
 ## Energy diagnostics
 
-Every `DiagnosticsOutputCycle` cycles, the last MPI rank appends a row to `ConservedQuantities.txt`, with the columns `Cycle`, `Total_Energy`, `Momentum`, `Eenergy`, `Benergy`, `Kenergy`, `Total_Charge`, then `Ke[0…ns−1]`, `BulkE[0…ns−1]`, `Mom[0…ns−1]`, `Q[0…ns−1]`, then `Px`, `Py`, `Pz` and `Gauss_RMS`. A restart appends to a matching file, so a repeated cycle appears twice. If the columns differ, the first report preserves the old file as `ConservedQuantities_before_cycle<N>.txt` (adding `_2`, `_3`, … if needed) and starts a new one. `particleNum<rank>.csv` gets a header on each restart.
+At the cycles of `DiagnosticsOutputCycle` (see [When](#output-keys)), the last MPI rank appends a row to `ConservedQuantities.txt`, with the columns `Cycle`, `Total_Energy`, `Momentum`, `Eenergy`, `Benergy`, `Kenergy`, `Total_Charge`, then `Ke[0…ns−1]`, `BulkE[0…ns−1]`, `Mom[0…ns−1]`, `Q[0…ns−1]`, then `Px`, `Py`, `Pz` and `Gauss_RMS`. On a restart the table continues with each cycle once, see [Restarts and existing files](#restarts-and-existing-files).
 
 `Gauss_RMS` is the absolute root-mean-square error in Gauss's law over all $N$ physical cells across all ranks.
 
@@ -282,7 +293,7 @@ Check the `Stationary probes` and `Moving probes` lines printed at startup: a mi
 
 | Key | Default | Description |
 |---|---|---|
-| `StationaryProbeOutputCycle`, `MovingProbeOutputCycle` | `0` | Interval in cycles. `<= 0` switches the set off, and its other keys are not read |
+| `StationaryProbeOutputCycle`, `MovingProbeOutputCycle` | `0` | Interval in cycles, see [When](#output-keys). `<= 0` switches the set off, and its other keys are not read |
 | `StationaryProbeAverageCells`, `MovingProbeAverageCells` | `0` | [Half-widths](#values-of-a-probe) `cx cy cz` in cells, or one number for the three |
 | `StationaryProbeNumber`, `MovingProbeNumber` | required | Number of probes of the set |
 | `StationaryProbePositions` | required | `x y z` of each probe, in the units of `Lx`, inside the box or on its faces |
@@ -402,9 +413,9 @@ A thread of its own appends the samples of each set, with [`AsyncOutput`](#defer
 
 The two sets restart independently, each by the same rule:
 
-- **The same probes, half-widths and species:** the samples from the restart cycle on are cut, then the files continue, with each cycle once. This holds on another decomposition too: a file belongs to its probe, whatever rank writes it. A moving probe is the same when its trajectory file has the same name, or when it is still on an orbit: the points and the orbit may change, since each record says where the probe was.
+- **The same probes, half-widths and species:** the samples from the restart cycle on are cut, then the files continue, with each cycle once ([the rule](#restarts-and-existing-files)). This holds on another decomposition too: a file belongs to its probe, whatever rank writes it. A moving probe is the same when its trajectory file has the same name, or when it is still on an orbit: the points and the orbit may change, since each record says where the probe was.
 - **Anything else:** rank 0 warns and keeps the files of every probe of the set as `*_before_cycle<N>.*`, and new ones start.
-- **Set switched off:** rank 0 cuts the samples of every probe of the set from the restart cycle on.
+- **Set switched off:** rank 0 cuts the samples of every probe of the set after the restart cycle.
 
 A checkpoint holds nothing of the probes: a moving one is where its trajectory has it at the restart cycle. At that cycle the values are those of the run without a restart. Afterwards they can differ, since a checkpoint holds only the B of the nodes, see [Restart](restart.md#checkpoint-content).
 
@@ -452,4 +463,4 @@ python plot_probe_trajectories.py run.inp data/probes/moving --probe 0 --save or
 
 ## Test particles
 
-`TestPartOutputCycle` writes their positions, velocities and IDs with the serial-HDF5 writer into `proc<rank>.hdf`, whatever the write methods. A build without HDF5 warns and does not write them. See the [limitation](particles.md#test-particles).
+`TestPartOutputCycle` (see [When](#output-keys)) writes their positions, velocities and IDs with the serial-HDF5 writer into `proc<rank>.hdf`, whatever the write methods. A build without HDF5 warns and does not write them. See the [limitation](particles.md#test-particles).

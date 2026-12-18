@@ -309,7 +309,7 @@ std::string probeObject(const ProbesInput& input, const Probe& probe, int id) {
 /** The files of the probes in folder, without their extensions (probeStem),
  *  by id. */
 std::vector<std::string> probeStemsIn(const std::string& folder) {
-  return recordsStemsIn(folder, std::string(kProbeFileName) + "([0-9]{1,9})");
+  return recordsStemsIn(folder, kProbeFileName);
 }
 
 } // namespace
@@ -373,7 +373,7 @@ std::string describeProbeRecords(const std::string& members, const Probe& probe,
 
 int prepareProbeFiles(const std::string& folder, const std::string& manifest,
                       bool isRestart, int firstCycle) {
-  ensureOutputFolder(folder);
+  fs::create_directories(folder);
   const std::string path = (fs::path(folder) / kManifestName).string();
   int aside = 0;
   if (isRestart && readTextFile(path) != manifest) {

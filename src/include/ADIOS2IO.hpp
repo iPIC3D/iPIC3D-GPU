@@ -47,6 +47,12 @@ public:
                           const CheckpointOutput& data);
 };
 
+/** On a restart, the particle files in folder that no rank opens, those of
+ *  the ranks from firstRank on: cut after their steps up to cycle last
+ *  (lastCycleKept, outputPrepare.h). A rank that writes particles cuts its
+ *  own file as it opens it (initOutputFiles). */
+void cutParticleSteps(const std::string& folder, int firstRank, int last);
+
 } // namespace ADIOS2IO
 
 #endif // ADIOS2_IO_HPP

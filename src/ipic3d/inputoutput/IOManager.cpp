@@ -13,12 +13,13 @@
 #include "MPIdata.h"
 #include "OutputTagConfig.h"
 #include "ParallelIO.h"
-#include "Parameters.h"
 #include "ParticleSoAHost.h"
 #include "Profiler.h"
 #include "RestartMeshMetadata.h"
 #include "VCtopology3D.h"
 #include "debug.h" // eprintf, warning_printf
+#include "outputPrepare.h"
+#include "restartOutputFiles.h"
 
 #include <functional>
 #include <iostream>
@@ -57,13 +58,14 @@ OutputLane laneOf(bool adios2) {
 /** An output that one function writes, complete once written. */
 class WriteJob final : public OutputJob {
 public:
-  WriteJob(string name, std::function<void()> write)
-      : name_(std::move(name)), write_(std::move(write)) {}
-  string name() const override { return name_; }
+  WriteJob(const char* kind, int cycle, std::function<void()> write)
+      : kind_(kind), cycle_(cycle), write_(std::move(write)) {}
+  string name() const override { return kind_ + std::to_string(cycle_); }
   void write() override { write_(); }
 
 private:
-  string name_;
+  const char* kind_;
+  int cycle_;
   std::function<void()> write_;
 };
 
@@ -147,7 +149,7 @@ IOManager::~IOManager() {
 
 void IOManager::init(Collective* col, VCtopology3D* vct, Grid3DCU* grid,
                      EMfields3D* EMf, ParticleSoAHost** outputPart,
-                     ParticleSoAHost** testpart, int first_cycle) {
+                     ParticleSoAHost** testpart) {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
     return;
 
@@ -156,11 +158,10 @@ void IOManager::init(Collective* col, VCtopology3D* vct, Grid3DCU* grid,
   outputPart_ = outputPart;
   const int ns = col->getNs();
   async_ = std::make_unique<AsyncOutput>(col->getAsyncOutput());
-  first_cycle_ = first_cycle;
 
   const auto fields = col->getFieldBackend();
   const bool rank0 = vct->getCartesian_rank() == 0;
-  if (col->particle_output_requested() && Parameters::get_doWriteOutput()) {
+  if (col->particle_output_requested()) {
     if (const auto* particles = chooseFileBackend(
             "ParticlesWriteMethod", col->getParticlesWriteMethod(), rank0,
             "particles")) {
@@ -199,18 +200,39 @@ void IOManager::init(Collective* col, VCtopology3D* vct, Grid3DCU* grid,
   // ======= HDF5 backend setup =======
   // test particles are written with serial HDF5 only, into the rank files
   const bool testParticleOutput = col->testParticleOutputRequested();
+  // The files of the run that a restart continues: each writer cuts the
+  // files it opens, rank 0 those that no rank opens (lastCycleKept)
+  const bool cutUnopened = rank0 && col->getRestart_status() != 0;
+  const std::string& folder = col->getSaveDirName();
+  const int firstCycle = col->firstCycle();
 #ifndef NO_HDF5
   {
-    // the rank files: serial-HDF5 fields, particles or test particles
-    const bool rankFiles = fields == FieldBackend::SHDF5 ||
-                           particleBackend_ == FileBackend::SHDF5 ||
-                           testParticleOutput;
-    if (rankFiles || restartSlots_.backend() == FileBackend::SHDF5) {
+    // the groups of the rank files that the run writes: serial-HDF5 fields,
+    // particles or test particles
+    std::vector<std::string> rankGroups;
+    if (fields == FieldBackend::SHDF5) {
+      const auto& tags = col->getOutputConfig();
+      if (tags.writeB || tags.writeE)
+        rankGroups.push_back(kHdf5FieldsGroup);
+      if (tags.anyMoments())
+        rankGroups.push_back(kHdf5MomentsGroup);
+    }
+    if (particleBackend_ == FileBackend::SHDF5)
+      rankGroups.push_back(kHdf5ParticlesGroup);
+    if (testParticleOutput)
+      rankGroups.push_back(kHdf5TestParticlesGroup);
+    if (!rankGroups.empty() || restartSlots_.backend() == FileBackend::SHDF5) {
       outputWrapperFPP_ = new OutputWrapperFPP;
       outputWrapperFPP_->init_output_files(
-          col, vct, grid, EMf, outputPart, testpart, rankFiles,
-          restartSlots_.backend() == FileBackend::SHDF5, first_cycle_);
+          col, vct, grid, EMf, outputPart, testpart, rankGroups,
+          restartSlots_.backend() == FileBackend::SHDF5);
     }
+    if (cutUnopened && rankGroups.empty())
+      for (const auto& [rank, path] : kRankOutputFiles.in(folder))
+        if (outputFileExists(path) &&
+            removeCyclesAfter(path, firstCycle, {}) < 0)
+          eprintf("cannot remove the datasets after cycle %d from %s",
+                  firstCycle, path.c_str());
   }
 #else
   if (rank0 && testParticleOutput)
@@ -226,7 +248,17 @@ void IOManager::init(Collective* col, VCtopology3D* vct, Grid3DCU* grid,
     adiosManager_ = new ADIOS2IO::ADIOS2Manager();
     adiosManager_->initOutputFiles(adiosParticles, col, vct, grid, EMf);
   }
+  // the particle files of ranks that this run lacks, or all of them when it
+  // writes none
+  if (cutUnopened)
+    ADIOS2IO::cutParticleSteps(folder, adiosParticles ? vct->getNprocs() : 0,
+                               lastCycleKept(firstCycle, adiosParticles));
 #endif
+
+  // the files of the later cycles: that of the first one is written over
+  if (cutUnopened)
+    removeCycleFilesAfter(cycleFilePrefix(folder, col->getSimName()),
+                          firstCycle);
 
   if (fields == FieldBackend::PVTK || fields == FieldBackend::NBCVTK)
     vtk_ = std::make_unique<VTKWriter>(*grid, *EMf, *col, *vct);
@@ -253,7 +285,7 @@ void IOManager::writeFields(int cycle) {
     // written
     async_->submit(OutputLane::Hdf5,
                    std::make_unique<WriteJob>(
-                       "field output of cycle " + std::to_string(cycle),
+                       "field output of cycle ", cycle,
                        [this, cycle] {
                          outputWrapperFPP_->append_field_moment_output(
                              col_->getOutputConfig(), cycle);
@@ -323,9 +355,8 @@ void IOManager::writeParticles(int cycle) {
   // written
   if (write)
     async_->submit(laneOf(particleBackend_ == FileBackend::ADIOS2),
-                   std::make_unique<WriteJob>("particle output of cycle " +
-                                                  std::to_string(cycle),
-                                              std::move(write)),
+                   std::make_unique<WriteJob>("particle output of cycle ",
+                                              cycle, std::move(write)),
                    kParticleBuffers);
 }
 
@@ -458,28 +489,12 @@ void IOManager::beforeFieldCopy() {
 
 // ======= Scheduling query =======
 
-bool IOManager::needsFieldOutput(int cycle) const {
+IOManager::ParticleOutputs IOManager::particleOutputs(int cycle) const {
   if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
-    return false;
-
-  return col_ && Parameters::get_doWriteOutput() &&
-         col_->fieldOutputDue(cycle, first_cycle_);
-}
-
-bool IOManager::needsParticleOutput(int cycle) const {
-  if constexpr (!BenchmarkConfig::DISK_OUTPUT_ENABLED)
-    return false;
-
-  return particleBackend_ != FileBackend::NONE &&
-         cycle % col_->getParticlesOutputCycle() == 0;
-}
-
-bool IOManager::needsRestartOutput(int cycle) const {
-  return restartSlots_.backend() != FileBackend::NONE &&
-         cycle % col_->getRestartOutputCycle() == 0;
-}
-
-bool IOManager::needsFinalCheckpoint() const {
-  return restartSlots_.backend() != FileBackend::NONE &&
-         col_->finalCheckpointRequested();
+    return {};
+  return {col_->diagnostics_due(cycle),
+          restartSlots_.backend() != FileBackend::NONE &&
+              col_->checkpointDue(cycle),
+          particleBackend_ != FileBackend::NONE &&
+              col_->particleOutputDue(cycle)};
 }

@@ -2,7 +2,9 @@
 #include "OutputBackend.h"
 #include "OutputTagConfig.h"
 #include <exception>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -97,6 +99,16 @@ void testOutputTags() {
 }
 } // namespace
 
+std::string read(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+}
+
+void write(const fs::path& path, const std::string& text) {
+  std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+}
+
 void check(bool ok, const std::string& what) {
   std::cout << "Test " << (ok ? "passed" : "failed") << ": " << what << "\n";
   failures += !ok;
@@ -109,6 +121,7 @@ int main() {
     testOutputTags();
     testAsyncOutput();
     testAnalysisRecords(dir);
+    testRestartCuts(dir);
 #ifdef TEST_SHDF5
     testRestartOutputFiles(dir);
 #endif

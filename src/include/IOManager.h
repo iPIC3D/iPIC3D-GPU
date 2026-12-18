@@ -61,12 +61,9 @@ public:
    * @param EMf Electromagnetic-field container.
    * @param outputPart Array of per-species host particle containers.
    * @param testpart Array of host test-particle containers.
-   * @param first_cycle First simulation cycle: for output scheduling, and
-   * on a restart the cycle from which the serial-HDF5 rank files are cut.
    */
   void init(Collective* col, VCtopology3D* vct, Grid3DCU* grid, EMfields3D* EMf,
-            ParticleSoAHost** outputPart, ParticleSoAHost** testpart,
-            int first_cycle);
+            ParticleSoAHost** outputPart, ParticleSoAHost** testpart);
 
   // ======= Write methods =======
 
@@ -153,23 +150,12 @@ public:
    *  beforeParticleCopy. */
   ParticleSample& particleSample(int species) { return samples_[species]; }
 
-  /** @brief Will this cycle write at least one configured field or moment
-   * quantity through an available backend? */
-  bool needsFieldOutput(int cycle) const;
-
-  /** @brief Will this cycle write particle data through an available backend?
+  /** Consumers of the particle copy event, with backend availability applied.
    */
-  bool needsParticleOutput(int cycle) const;
-
-  /**
-   * @brief Will the given cycle write a restart checkpoint containing
-   * particles?
-   *
-   * Used by the solver to decide whether particle data must be GPU-sorted
-   * before the host mirror is populated for restart output.
-   */
-  bool needsRestartOutput(int cycle) const;
-  bool needsFinalCheckpoint() const;
+  struct ParticleOutputs {
+    bool diagnostics, checkpoint, particles;
+  };
+  ParticleOutputs particleOutputs(int cycle) const;
 
 private:
   std::vector<ParticleOutputArrays> hostArrays_, sampleArrays_,
@@ -205,7 +191,6 @@ private:
   // the particles selected for the particle output, per species
   std::vector<ParticleSample> samples_;
   std::vector<ParticleView> particleViews_, checkpointViews_;
-  int first_cycle_ = 0;
 };
 
 #endif // IO_MANAGER_H

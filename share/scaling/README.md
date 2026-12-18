@@ -31,8 +31,8 @@ estimate of the startup report (`./iPIC3D <deck> --check`).
 |---|---|---|
 | `npcelx` x `npcely` x `npcelz` per species | 7 x 8 x 8 = 448 | 7 x 8 x 5 = 280 |
 | Particles per rank | 469 762 048 | 293 601 280 |
-| GPU memory per rank | 50.4 GB of 64 | 31.7 GB of 40 |
-| Host memory per node | 248 GB | 78 GB |
+| GPU memory per rank | 51.3 GB of 64 | 32.3 GB of 40 |
+| Host memory per node | 25 GB | 9 GB |
 
 Weak decks hold this load on every rank. Strong decks hold it at their
 smallest node count and split the same grid further. Every deck runs 101
@@ -114,7 +114,7 @@ Submit every deck of a folder, one node count, or a range of node counts:
 ```
 
 Options after `--` go to `sbatch` after the defaults of `system.sh`, so they
-override them. The time limit is 30 minutes for strong and 20 for weak jobs.
+override them. The time limit of every job is 10 minutes.
 
 ```shell
 ./submit.sh a100/weak 1 -- --qos=test --time=00:10:00

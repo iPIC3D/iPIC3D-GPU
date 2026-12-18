@@ -15,7 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Weak scaling, 1 nodes: GEM, 64x64x64 cells and a 10x10x10 domain per rank.
+# Weak scaling, 1 node: GEM, 64x64x64 cells and a 10x10x10 domain per rank.
 # 4 species of 280 particles per cell (a100).
 
 SaveDirName = data
